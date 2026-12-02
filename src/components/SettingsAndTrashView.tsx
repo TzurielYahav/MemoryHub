@@ -39,6 +39,7 @@ import {
 } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useTranslations } from '../i18n/translations';
+import { extractGoogleClientId } from '../services/googleAuthService';
 
 function parsePastedFirebaseConfig(raw: string): {
   projectId?: string;
@@ -99,6 +100,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
     testGoogleDrive,
     syncDriveFiles,
     testFirestore,
+    connectAndSyncFirestore,
     pushWorkspaceToFirestore,
     pullWorkspaceFromFirestore,
   } = useWorkspace();
@@ -106,8 +108,12 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
 
   // --- Google & Firebase Action States ---
   const [isSigningInGoogle, setIsSigningInGoogle] = useState(false);
-  const [googleSignInError, setGoogleSignInError] = useState<string | null>(null);
-  const [showGoogleHelp, setShowGoogleHelp] = useState(false);
+  const [googleStatusBanner, setGoogleStatusBanner] = useState<{
+    success: boolean;
+    message: string;
+  } | null>(null);
+  const [showGoogleHelp, setShowGoogleHelp] = useState(!state.settings.googleAccount.connected);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
 
   const [isTestingDrive, setIsTestingDrive] = useState(false);
@@ -115,13 +121,15 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [driveSyncReport, setDriveSyncReport] = useState<string | null>(null);
 
+  const [isConnectingFirestore, setIsConnectingFirestore] = useState(false);
   const [isTestingFirestore, setIsTestingFirestore] = useState(false);
   const [firestoreTestStatus, setFirestoreTestStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [isPushingFirestore, setIsPushingFirestore] = useState(false);
   const [isPullingFirestore, setIsPullingFirestore] = useState(false);
   const [firestoreSyncReport, setFirestoreSyncReport] = useState<string | null>(null);
 
-  const [showConfigPasteModal, setShowConfigPasteModal] = useState(false);
+  const [showFirebaseGuide, setShowFirebaseGuide] = useState(!state.settings.firebaseConfig.connected);
+  const [showConfigPasteModal, setShowConfigPasteModal] = useState(!state.settings.firebaseConfig.connected);
   const [rawPastedConfig, setRawPastedConfig] = useState('');
 
   // ============================================================================
@@ -319,7 +327,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
 
             <div>
               <div className="flex justify-between mb-1">
-                <span className="text-slate-500">Daily Batched Writes (2.5s Debounced)</span>
+                <span className="text-slate-500">Daily Batched Writes (5s Debounced)</span>
                 <span className="font-mono font-semibold">
                   {usageStats.writesToday.toLocaleString()} / {usageStats.writeLimit.toLocaleString()}
                 </span>
@@ -499,26 +507,198 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                   />
                 </svg>
-                Google Sign-In & Google Workspace Integration (PRD Section 6.2)
+                Google Account &amp; Workspace Sync
+                {settings.googleAccount.connected ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Connected &amp; Auto-Saving
+                  </span>
+                ) : settings.googleAccount.clientId.trim() ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                    <AlertCircle className="w-3 h-3" />
+                    Ready to Sign In
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                    Not Configured
+                  </span>
+                )}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Single Google Account powers cross-device file & audio storage (Google Drive), two-way tasks (Calendar), and allowed read-only emails (Gmail).
+                Connect your Google Account once to auto-save uploaded files &amp; meeting recordings to Google Drive, sync Google Calendar tasks, and read allowlisted Gmail messages.
               </p>
             </div>
-            {settings.googleAccount.connected ? (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Google Account Connected
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowGoogleHelp(!showGoogleHelp)}
+                className="py-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
+                {showGoogleHelp ? 'Hide Setup Guide' : 'Setup Guide'}
+              </button>
+              {settings.googleAccount.connected && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await signOutGoogle();
+                    setGoogleStatusBanner(null);
+                  }}
+                  className="py-1 px-2.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium flex items-center gap-1.5 transition"
+                >
+                  <LogOut className="w-3.5 h-3.5" /> Disconnect
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Step-by-Step Setup Guide for New Users */}
+          {showGoogleHelp && (
+            <div className="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-indigo-600" />
+                  How to connect your Google Account in 5 quick steps (Free)
+                </span>
+                <a
+                  href="https://console.cloud.google.com/apis/credentials"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                >
+                  Open Google Cloud Console <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
+                <li>
+                  Open{' '}
+                  <a
+                    href="https://console.cloud.google.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-indigo-600 dark:text-indigo-400 underline font-medium"
+                  >
+                    Google Cloud Console
+                  </a>{' '}
+                  and select your existing <strong>Firebase project</strong> (or create a new project).
+                </li>
+                <li>
+                  Go to <strong>APIs &amp; Services → Library</strong> and click <strong>Enable</strong> on <strong>Google Drive API</strong> (plus <strong>Google Calendar API</strong> &amp; <strong>Gmail API</strong> if you use them).
+                </li>
+                <li>
+                  Go to <strong>Google Auth Platform → Audience</strong> (or <strong>OAuth consent screen</strong>), choose <strong>External</strong>, and add <strong>your own Google email</strong> under <strong>Test users</strong>.
+                </li>
+                <li className="flex flex-wrap items-center gap-1.5">
+                  <span>
+                    Go to <strong>APIs &amp; Services → Credentials → Create Credentials → OAuth client ID → Web application</strong>, and under <strong>Authorized JavaScript origins</strong> add:
+                  </span>
+                  <code className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-indigo-200 dark:border-indigo-800 font-mono text-[11px]">
+                    {typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const origin =
+                        typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
+                      navigator.clipboard?.writeText(origin);
+                      setCopiedOrigin(true);
+                      window.setTimeout(() => setCopiedOrigin(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium hover:bg-indigo-100 transition"
+                  >
+                    {copiedOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedOrigin ? 'Copied' : 'Copy URL'}
+                  </button>
+                </li>
+                <li>
+                  Copy the generated <strong>Client ID</strong> (or paste the downloaded OAuth JSON) into the field below — that is the <strong>only info</strong> the app needs — then click <strong>Connect &amp; Start Syncing</strong>.
+                </li>
+              </ol>
+            </div>
+          )}
+
+          {/* Primary Connection Row: Required Client ID + One-Click Connect & Sync */}
+          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-semibold text-slate-900 dark:text-white">
+                Google OAuth 2.0 Web Client ID *
+              </label>
+              <span className="text-[11px] text-slate-400">
+                Paste either the Client ID or the full OAuth JSON snippet
               </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                <AlertCircle className="w-3.5 h-3.5" />
-                Not Signed In (Local Cache Only)
-              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={settings.googleAccount.clientId}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const extracted = extractGoogleClientId(raw);
+                  updateSettings({
+                    googleAccount: {
+                      ...settings.googleAccount,
+                      clientId: extracted || raw,
+                    },
+                  });
+                }}
+                placeholder="123456789-abcdef.apps.googleusercontent.com (or paste OAuth JSON)"
+                className="flex-1 min-w-[260px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+              />
+              <button
+                type="button"
+                disabled={isSigningInGoogle || !settings.googleAccount.clientId.trim()}
+                onClick={async () => {
+                  setIsSigningInGoogle(true);
+                  setGoogleStatusBanner(null);
+                  setDriveSyncReport(null);
+                  const res = await signInWithGoogle();
+                  setIsSigningInGoogle(false);
+                  if (res.success) {
+                    setShowGoogleHelp(false);
+                    const folderName = settings.googleAccount.driveFolderName || 'MemoryHub';
+                    const warnNote =
+                      res.driveErrors && res.driveErrors.length > 0
+                        ? ` Note: ${res.driveErrors[0]}`
+                        : '';
+                    setGoogleStatusBanner({
+                      success: true,
+                      message: `Connected as ${res.email || 'Google User'}! Linked Google Drive folder "/${folderName}", uploaded ${res.uploaded ?? 0} local files & synced ${res.downloaded ?? 0} cloud files. Future files & meeting recordings auto-save to Google Drive.${warnNote}`,
+                    });
+                  } else {
+                    setGoogleStatusBanner({
+                      success: false,
+                      message: res.error || 'Google Sign-In failed.',
+                    });
+                  }
+                }}
+                className="py-1.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition disabled:opacity-40"
+              >
+                {isSigningInGoogle ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="w-3.5 h-3.5" />
+                )}
+                {isSigningInGoogle
+                  ? 'Connecting & Syncing...'
+                  : settings.googleAccount.connected
+                  ? 'Reconnect & Sync Now'
+                  : 'Connect & Start Syncing'}
+              </button>
+            </div>
+            {googleStatusBanner && (
+              <p
+                className={`text-xs p-2.5 rounded-lg border ${
+                  googleStatusBanner.success
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {googleStatusBanner.message}
+              </p>
             )}
           </div>
 
-          {/* Account Profile Card & Sign-In Actions */}
+          {/* Account Profile, Drive Folder & Connected Capabilities */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col justify-between space-y-3">
               <div>
@@ -549,35 +729,15 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   </div>
                 ) : (
                   <div className="text-xs text-slate-500">
-                    Sign in to connect Google Drive, Calendar, and Gmail to this workspace.
+                    Enter your Client ID above and click <strong>Connect &amp; Start Syncing</strong> to sign in with Google.
                   </div>
                 )}
               </div>
-
-              {settings.googleAccount.connected ? (
-                <button
-                  onClick={signOutGoogle}
-                  className="w-full py-1.5 px-3 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-medium flex items-center justify-center gap-1.5 transition"
-                >
-                  <LogOut className="w-3.5 h-3.5" /> Disconnect Google Account
-                </button>
-              ) : (
-                <button
-                  disabled={isSigningInGoogle}
-                  onClick={async () => {
-                    setIsSigningInGoogle(true);
-                    setGoogleSignInError(null);
-                    const res = await signInWithGoogle();
-                    setIsSigningInGoogle(false);
-                    if (!res.success) {
-                      setGoogleSignInError(res.error || 'Google Sign-In failed.');
-                    }
-                  }}
-                  className="w-full py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-sm transition disabled:opacity-50"
-                >
-                  <LogIn className="w-4 h-4" />
-                  {isSigningInGoogle ? 'Signing in with Google...' : 'Sign in with Google'}
-                </button>
+              {settings.googleAccount.connected && (
+                <div className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  New files &amp; meeting audio auto-upload to Drive
+                </div>
               )}
             </div>
 
@@ -585,7 +745,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                  <Folder className="w-3.5 h-3.5 text-indigo-500" /> Google Drive Dedicated Folder
+                  <Folder className="w-3.5 h-3.5 text-indigo-500" /> Google Drive Folder
                 </span>
                 <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">
                   {settings.googleAccount.driveFolderId ? 'Folder Linked' : 'Auto-Created'}
@@ -594,7 +754,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
 
               <div>
                 <label className="text-[11px] text-slate-500 block mb-1">
-                  Target Drive Folder Name (PRD Section 5.4 & 6.2)
+                  Drive Folder Name (optional, defaults to MemoryHub)
                 </label>
                 <input
                   type="text"
@@ -630,7 +790,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   className="flex-1 py-1 px-2 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center justify-center gap-1 transition disabled:opacity-40"
                 >
                   <RefreshCw className={`w-3 h-3 ${isTestingDrive ? 'animate-spin' : ''}`} />
-                  Test Drive Folder
+                  Test Drive
                 </button>
                 <button
                   disabled={isSyncingDrive || !settings.googleAccount.connected}
@@ -647,7 +807,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   className="flex-1 py-1 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1 transition disabled:opacity-40"
                 >
                   <Upload className={`w-3 h-3 ${isSyncingDrive ? 'animate-spin' : ''}`} />
-                  Sync Drive Files
+                  Sync Drive
                 </button>
               </div>
 
@@ -668,145 +828,105 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
             {/* Google Calendar & Gmail Quick Status */}
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-                Connected Google Capabilities
+                Google Capabilities
               </span>
 
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
                   <div className="flex items-center gap-2">
-                    <Calendar className="w-3.5 h-3.5 text-indigo-500" />
-                    <span>Google Calendar (FR-8.1–FR-8.4)</span>
+                    <HardDrive className="w-3.5 h-3.5 text-blue-500" />
+                    <span>Google Drive Files &amp; Audio</span>
                   </div>
-                  <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                    2-Way Synced
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      settings.googleAccount.connected
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {settings.googleAccount.connected
+                      ? `/${settings.googleAccount.driveFolderName || 'MemoryHub'}`
+                      : 'Not Connected'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
+                  <div className="flex items-center gap-2">
+                    <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Google Calendar</span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      settings.googleAccount.connected
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {settings.googleAccount.connected ? '2-Way Ready' : 'Not Connected'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
                   <div className="flex items-center gap-2">
                     <Mail className="w-3.5 h-3.5 text-rose-500" />
-                    <span>Gmail Read-Only (FR-9.1–FR-9.4)</span>
+                    <span>Gmail Read-Only</span>
                   </div>
-                  <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                    Allowlist Filtered
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
-                  <div className="flex items-center gap-2">
-                    <HardDrive className="w-3.5 h-3.5 text-blue-500" />
-                    <span>Meeting Audio Offload (FR-6.6)</span>
-                  </div>
-                  <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                    Drive /MemoryHub
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      settings.googleAccount.connected
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {settings.googleAccount.connected ? 'Allowlist Filtered' : 'Not Connected'}
                   </span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Google OAuth Client ID Configuration & Manual Token */}
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Google OAuth 2.0 Web Client ID
-              </label>
-              <button
-                type="button"
-                onClick={() => setShowGoogleHelp(!showGoogleHelp)}
-                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
-              >
-                <HelpCircle className="w-3.5 h-3.5" />
-                {showGoogleHelp ? 'Hide Setup Guide' : 'How to get a Client ID (2 min)'}
-              </button>
-            </div>
-
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={settings.googleAccount.clientId}
-                onChange={(e) =>
-                  updateSettings({
-                    googleAccount: {
-                      ...settings.googleAccount,
-                      clientId: e.target.value,
-                    },
-                  })
-                }
-                placeholder="e.g. 123456789-abcdef.apps.googleusercontent.com"
-                className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
-              />
-            </div>
-
-            {googleSignInError && (
-              <p className="text-xs text-rose-500 bg-rose-50 dark:bg-rose-950/40 p-2 rounded-lg border border-rose-200 dark:border-rose-900">
-                {googleSignInError}
-              </p>
-            )}
-
-            {showGoogleHelp && (
-              <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-950 dark:text-indigo-200 space-y-2">
-                <p className="font-semibold flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                  Quick Google Cloud Setup for Personal Workspace:
-                </p>
-                <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed">
-                  <li>
-                    Open{' '}
-                    <a
-                      href="https://console.cloud.google.com/apis/credentials"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline font-semibold"
-                    >
-                      Google Cloud Console Credentials ↗
-                    </a>
-                  </li>
-                  <li>Click <b>Create Credentials</b> &gt; <b>OAuth client ID</b> &gt; Application type: <b>Web application</b>.</li>
-                  <li>
-                    Under <b>Authorized JavaScript origins</b>, add: <code className="bg-white/60 dark:bg-black/30 px-1 py-0.5 rounded">http://localhost:5173</code> (and your production domain).
-                  </li>
-                  <li>Copy the Client ID and paste it above, then click <b>Sign in with Google</b>.</li>
-                </ol>
+          {/* Direct Access Token for testing or offline dev */}
+          <div className="pt-1 border-t border-slate-100 dark:border-slate-800">
+            <details className="text-xs text-slate-500">
+              <summary className="cursor-pointer hover:text-slate-800 dark:hover:text-slate-200 text-[11px]">
+                Advanced: Manual Access Token (Developer Mode)
+              </summary>
+              <div className="flex gap-2 mt-2">
+                <input
+                  type="password"
+                  value={manualTokenInput}
+                  onChange={(e) => setManualTokenInput(e.target.value)}
+                  placeholder="ya29.a0A... (Paste OAuth access token directly)"
+                  className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
+                />
+                <button
+                  onClick={async () => {
+                    if (manualTokenInput.trim()) {
+                      const token = manualTokenInput.trim();
+                      updateSettings({
+                        googleAccount: {
+                          ...settings.googleAccount,
+                          connected: true,
+                          accessToken: token,
+                          displayName: settings.googleAccount.displayName || 'Authorized User',
+                          email: settings.googleAccount.email || 'user@google.com',
+                        },
+                      });
+                      setManualTokenInput('');
+                      setShowGoogleHelp(false);
+                      const syncRes = await syncDriveFiles({ accessToken: token });
+                      setGoogleStatusBanner({
+                        success: true,
+                        message: `Access token applied! Uploaded ${syncRes.uploaded} local files & synced ${syncRes.downloaded} cloud files.`,
+                      });
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-700 text-xs font-semibold hover:bg-slate-300"
+                >
+                  Apply &amp; Sync
+                </button>
               </div>
-            )}
-
-            {/* Direct Access Token for testing or offline dev */}
-            <div className="pt-2">
-              <details className="text-xs text-slate-500">
-                <summary className="cursor-pointer hover:text-slate-800 dark:hover:text-slate-200 text-[11px]">
-                  Manual Access Token (Developer Mode / Direct Token)
-                </summary>
-                <div className="flex gap-2 mt-2">
-                  <input
-                    type="password"
-                    value={manualTokenInput}
-                    onChange={(e) => setManualTokenInput(e.target.value)}
-                    placeholder="ya29.a0A... (Paste OAuth access token directly)"
-                    className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
-                  />
-                  <button
-                    onClick={() => {
-                      if (manualTokenInput.trim()) {
-                        updateSettings({
-                          googleAccount: {
-                            ...settings.googleAccount,
-                            connected: true,
-                            accessToken: manualTokenInput.trim(),
-                            displayName: settings.googleAccount.displayName || 'Authorized User',
-                            email: settings.googleAccount.email || 'user@google.com',
-                          },
-                        });
-                        setManualTokenInput('');
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-700 text-xs font-semibold hover:bg-slate-300"
-                  >
-                    Apply Token
-                  </button>
-                </div>
-              </details>
-            </div>
+            </details>
           </div>
         </div>
 
@@ -814,23 +934,48 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 md:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div>
-              <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-                <Cloud className="w-4 h-4 text-indigo-600" />
-                Firebase Firestore Multi-Device Sync (Spark $0 Free Tier — PRD Section 6.1, 6.4)
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+                  <Cloud className="w-4 h-4 text-indigo-600" />
+                  Firebase Firestore Cloud Database
+                </h3>
+                {settings.firebaseConfig.connected && settings.firebaseConfig.enabled ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Connected &amp; Auto-Saving
+                  </span>
+                ) : settings.firebaseConfig.projectId && settings.firebaseConfig.apiKey ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                    <AlertCircle className="w-3 h-3" />
+                    Not Connected Yet
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                    Not Configured
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Structured workspace data (projects, tasks, pages, subfolders, canvases, meetings) syncs across Windows and Android devices using Firestore with local IndexedDB offline cache.
+                Saves your Projects, Subfolders, Tasks, Pages, Files (metadata), Canvases, Meetings, and Routines to your own free Firebase Firestore database and syncs across devices.
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowFirebaseGuide(!showFirebaseGuide)}
+                className="py-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
+                {showFirebaseGuide ? 'Hide Setup Guide' : 'Setup Guide'}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowConfigPasteModal(!showConfigPasteModal)}
                 className="py-1 px-2.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-xs font-medium flex items-center gap-1.5 transition"
               >
                 <Code className="w-3.5 h-3.5" />
-                {showConfigPasteModal ? 'Hide Config Paste' : 'Quick Paste Firebase Config'}
+                {showConfigPasteModal ? 'Hide Snippet Paste' : 'Paste Config Snippet'}
               </button>
               <label className="flex items-center gap-2 cursor-pointer bg-slate-50 dark:bg-slate-800 px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700">
                 <input
@@ -847,139 +992,259 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   className="w-4 h-4 rounded text-indigo-600"
                 />
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Enable Firestore Cloud Sync
+                  Auto-Save Enabled
                 </span>
               </label>
             </div>
           </div>
 
-          {/* Quick Paste Firebase Config Helper Box */}
+          {/* Step-by-Step Setup Guide for New Users */}
+          {showFirebaseGuide && (
+            <div className="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-indigo-600" />
+                  How to connect Firebase in 4 quick steps (Spark $0 Free Tier)
+                </span>
+                <a
+                  href="https://console.firebase.google.com/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                >
+                  Open Firebase Console <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
+                <li>
+                  In{' '}
+                  <a
+                    href="https://console.firebase.google.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-indigo-600 dark:text-indigo-400 underline font-medium"
+                  >
+                    Firebase Console
+                  </a>
+                  , click <strong>Create a project</strong> (e.g. <code className="px-1 py-0.5 rounded bg-white/80 dark:bg-slate-800 font-mono text-[11px]">memory-hub</code>).
+                </li>
+                <li>
+                  In the left sidebar, go to <strong>Build → Firestore Database → Create database</strong>, pick any location, and choose <strong>Start in test mode</strong> (allows instant saving without extra login).
+                </li>
+                <li>
+                  Click the <strong>Settings gear</strong> (top-left) → <strong>Project settings</strong> → scroll to <strong>Your apps</strong> → click the <strong>Web (<code className="font-mono">&lt;/&gt;</code>)</strong> icon and register an app.
+                </li>
+                <li>
+                  Copy the <code className="px-1 py-0.5 rounded bg-white/80 dark:bg-slate-800 font-mono text-[11px]">firebaseConfig</code> snippet shown there and paste it below — the only required values are <strong>Project ID</strong> and <strong>Web API Key</strong>.
+                </li>
+              </ol>
+            </div>
+          )}
+
+          {/* Option A: Quick Paste Firebase Config Snippet */}
           {showConfigPasteModal && (
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2">
-              <div className="flex items-center justify-between">
+            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                  Paste Firebase Console Web App Config Snippet
+                  <Code className="w-3.5 h-3.5 text-indigo-600" />
+                  Easiest: Paste your <code className="font-mono">firebaseConfig</code> snippet from Firebase Console
                 </span>
                 <span className="text-[11px] text-slate-400">
-                  Copy from Firebase Console &gt; Project Settings &gt; General &gt; Your Apps
+                  Project Settings &rarr; General &rarr; Your apps &rarr; SDK setup
                 </span>
               </div>
               <textarea
                 rows={4}
                 value={rawPastedConfig}
                 onChange={(e) => setRawPastedConfig(e.target.value)}
-                placeholder={'const firebaseConfig = {\n  apiKey: "AIzaSy...",\n  projectId: "memory-hub-personal",\n  appId: "1:..."\n};'}
+                placeholder={'const firebaseConfig = {\n  apiKey: "AIzaSy...",\n  authDomain: "memory-hub-personal.firebaseapp.com",\n  projectId: "memory-hub-personal",\n  appId: "1:..."\n};'}
                 className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
               />
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">
+                  Automatically extracts your keys, connects to Firestore, and starts saving your data.
+                </span>
                 <button
                   type="button"
-                  onClick={() => {
+                  disabled={isConnectingFirestore || !rawPastedConfig.trim()}
+                  onClick={async () => {
                     const parsed = parsePastedFirebaseConfig(rawPastedConfig);
-                    if (parsed.projectId || parsed.apiKey) {
-                      updateSettings({
-                        firebaseConfig: {
-                          ...settings.firebaseConfig,
-                          enabled: true,
-                          projectId: parsed.projectId || settings.firebaseConfig.projectId,
-                          apiKey: parsed.apiKey || settings.firebaseConfig.apiKey,
-                          appId: parsed.appId || settings.firebaseConfig.appId,
-                          authDomain: parsed.authDomain || settings.firebaseConfig.authDomain,
-                          storageBucket: parsed.storageBucket || settings.firebaseConfig.storageBucket,
-                          messagingSenderId: parsed.messagingSenderId || settings.firebaseConfig.messagingSenderId,
-                        },
+                    if (!parsed.projectId || !parsed.apiKey) {
+                      setFirestoreTestStatus({
+                        success: false,
+                        message:
+                          'Could not find projectId and apiKey in the pasted text. Make sure you copied the full firebaseConfig object.',
                       });
+                      return;
+                    }
+                    setIsConnectingFirestore(true);
+                    setFirestoreTestStatus(null);
+                    setFirestoreSyncReport(null);
+                    const nextCfg = {
+                      ...settings.firebaseConfig,
+                      enabled: true,
+                      projectId: parsed.projectId,
+                      apiKey: parsed.apiKey,
+                      appId: parsed.appId || settings.firebaseConfig.appId,
+                      authDomain: parsed.authDomain || settings.firebaseConfig.authDomain,
+                      storageBucket: parsed.storageBucket || settings.firebaseConfig.storageBucket,
+                      messagingSenderId:
+                        parsed.messagingSenderId || settings.firebaseConfig.messagingSenderId,
+                    };
+                    updateSettings({ firebaseConfig: nextCfg });
+                    const res = await connectAndSyncFirestore(nextCfg);
+                    setIsConnectingFirestore(false);
+                    if (res.success) {
                       setShowConfigPasteModal(false);
+                      setShowFirebaseGuide(false);
                       setRawPastedConfig('');
+                      setFirestoreTestStatus({
+                        success: true,
+                        message: `Connected (${res.latencyMs ?? 0}ms)! Pulled ${res.readsCount} cloud items & saved ${res.writesCount} workspace items to Firestore. Future changes auto-save 5s after you stop editing.`,
+                      });
+                    } else {
+                      setFirestoreTestStatus({
+                        success: false,
+                        message: res.error || 'Failed to connect to Firestore.',
+                      });
                     }
                   }}
-                  className="py-1.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                  className="py-1.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 transition"
                 >
-                  <Check className="w-3.5 h-3.5" /> Parse & Apply Configuration
+                  {isConnectingFirestore ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  {isConnectingFirestore ? 'Connecting & Saving...' : 'Paste, Connect & Start Saving'}
                 </button>
               </div>
             </div>
           )}
 
-          {/* Configuration Inputs */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-            <div>
-              <label className="block text-slate-500 mb-1 font-semibold">Firebase Project ID *</label>
-              <input
-                type="text"
-                value={settings.firebaseConfig.projectId}
-                onChange={(e) =>
-                  updateSettings({
-                    firebaseConfig: {
-                      ...settings.firebaseConfig,
-                      projectId: e.target.value,
-                    },
-                  })
-                }
-                placeholder="memory-hub-personal"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
+          {/* Option B: Manual Configuration Inputs */}
+          <div className="space-y-2">
+            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+              Connection Details (Required: Project ID &amp; Web API Key)
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-600 dark:text-slate-300 mb-1 font-semibold">
+                  Project ID *
+                </label>
+                <input
+                  type="text"
+                  value={settings.firebaseConfig.projectId}
+                  onChange={(e) =>
+                    updateSettings({
+                      firebaseConfig: {
+                        ...settings.firebaseConfig,
+                        projectId: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder="memory-hub-personal"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
 
-            <div>
-              <label className="block text-slate-500 mb-1 font-semibold">Firebase Web API Key *</label>
-              <input
-                type="password"
-                value={settings.firebaseConfig.apiKey}
-                onChange={(e) =>
-                  updateSettings({
-                    firebaseConfig: {
-                      ...settings.firebaseConfig,
-                      apiKey: e.target.value,
-                    },
-                  })
-                }
-                placeholder="AIzaSy..."
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
-            </div>
+              <div>
+                <label className="block text-slate-600 dark:text-slate-300 mb-1 font-semibold">
+                  Web API Key *
+                </label>
+                <input
+                  type="password"
+                  value={settings.firebaseConfig.apiKey}
+                  onChange={(e) =>
+                    updateSettings({
+                      firebaseConfig: {
+                        ...settings.firebaseConfig,
+                        apiKey: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder="AIzaSy..."
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
 
-            <div>
-              <label className="block text-slate-500 mb-1">Firebase App ID</label>
-              <input
-                type="text"
-                value={settings.firebaseConfig.appId}
-                onChange={(e) =>
-                  updateSettings({
-                    firebaseConfig: {
-                      ...settings.firebaseConfig,
-                      appId: e.target.value,
-                    },
-                  })
-                }
-                placeholder="1:123456789:web:abcdef"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
-            </div>
+              <div>
+                <label className="block text-slate-500 mb-1">App ID (optional)</label>
+                <input
+                  type="text"
+                  value={settings.firebaseConfig.appId}
+                  onChange={(e) =>
+                    updateSettings({
+                      firebaseConfig: {
+                        ...settings.firebaseConfig,
+                        appId: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder="1:123456789:web:abcdef"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
 
-            <div>
-              <label className="block text-slate-500 mb-1">Auth Domain (optional)</label>
-              <input
-                type="text"
-                value={settings.firebaseConfig.authDomain || ''}
-                onChange={(e) =>
-                  updateSettings({
-                    firebaseConfig: {
-                      ...settings.firebaseConfig,
-                      authDomain: e.target.value,
-                    },
-                  })
-                }
-                placeholder="project-id.firebaseapp.com"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
+              <div>
+                <label className="block text-slate-500 mb-1">Auth Domain (optional)</label>
+                <input
+                  type="text"
+                  value={settings.firebaseConfig.authDomain || ''}
+                  onChange={(e) =>
+                    updateSettings({
+                      firebaseConfig: {
+                        ...settings.firebaseConfig,
+                        authDomain: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder="project-id.firebaseapp.com"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
             </div>
           </div>
 
-          {/* Sync Mode & Operations */}
+          {/* Primary Connect & Secondary Sync Operations */}
           <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                disabled={
+                  isConnectingFirestore ||
+                  !settings.firebaseConfig.projectId.trim() ||
+                  !settings.firebaseConfig.apiKey.trim()
+                }
+                onClick={async () => {
+                  setIsConnectingFirestore(true);
+                  setFirestoreTestStatus(null);
+                  setFirestoreSyncReport(null);
+                  const res = await connectAndSyncFirestore();
+                  setIsConnectingFirestore(false);
+                  if (res.success) {
+                    setShowFirebaseGuide(false);
+                    setShowConfigPasteModal(false);
+                    setFirestoreTestStatus({
+                      success: true,
+                      message: `Connected (${res.latencyMs ?? 0}ms)! Pulled ${res.readsCount} cloud items & saved ${res.writesCount} workspace items to Firestore. Future changes auto-save 5s after you stop editing.`,
+                    });
+                  } else {
+                    setFirestoreTestStatus({
+                      success: false,
+                      message: res.error || 'Connection failed.',
+                    });
+                  }
+                }}
+                className="py-1.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
+              >
+                <Cloud className={`w-3.5 h-3.5 ${isConnectingFirestore ? 'animate-pulse' : ''}`} />
+                {isConnectingFirestore
+                  ? 'Connecting & Saving...'
+                  : settings.firebaseConfig.connected
+                  ? 'Reconnect & Sync Now'
+                  : 'Connect & Start Saving'}
+              </button>
+
               <button
                 disabled={isTestingFirestore || !settings.firebaseConfig.projectId}
                 onClick={async () => {
@@ -997,7 +1262,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                 className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isTestingFirestore ? 'animate-spin' : ''}`} />
-                Test Firestore Connection
+                Test Ping
               </button>
 
               <button
@@ -1013,10 +1278,10 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       : `Push failed: ${res.error}`
                   );
                 }}
-                className="py-1.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
+                className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
               >
                 <Upload className={`w-3.5 h-3.5 ${isPushingFirestore ? 'animate-spin' : ''}`} />
-                Push Local Data to Firestore
+                Push Local Data
               </button>
 
               <button
@@ -1035,12 +1300,12 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                 className="py-1.5 px-3 rounded-xl border border-indigo-300 dark:border-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
               >
                 <Download className={`w-3.5 h-3.5 ${isPullingFirestore ? 'animate-spin' : ''}`} />
-                Pull Cloud Data from Firestore
+                Pull Cloud Data
               </button>
             </div>
 
             <div className="text-[11px] text-slate-400 font-mono">
-              Debounced 2.5s batching &bull; Last sync: {usageStats.lastSyncedAt ? new Date(usageStats.lastSyncedAt).toLocaleTimeString() : 'Never'}
+              Debounced 5s batching &bull; Last sync: {usageStats.lastSyncedAt ? new Date(usageStats.lastSyncedAt).toLocaleTimeString() : 'Never'}
             </div>
           </div>
 

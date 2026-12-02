@@ -40,9 +40,10 @@ import {
 } from '../services/syncEngine';
 import { createInitialWorkspaceState } from '../services/seedData';
 import { runAgentTurn } from '../services/aiAgentService';
-import { extractTextAndOcrFromFile, transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
+import { transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
 import { isEmailAllowedByPolicy } from '../services/searchEngine';
 import {
+  extractGoogleClientId,
   signInWithGoogleOAuth,
   validateGoogleAccessToken,
   revokeGoogleAccessToken,
@@ -52,8 +53,20 @@ import {
   uploadFileToDrive,
   downloadFileFromDrive,
   listDriveFolderFiles,
+  renameFileInDrive,
+  trashFileInDrive,
+  untrashFileInDrive,
+  deleteFilePermanentlyFromDrive,
   testGoogleDriveConnection,
 } from '../services/googleDriveService';
+import {
+  DEFAULT_EVENT_COLOR_ID,
+  getGoogleEventColorHex,
+  fetchAllowedGmailMessages,
+  fetchGoogleCalendarEvents,
+  createGoogleCalendarEvent,
+  deleteGoogleCalendarEvent,
+} from '../services/googleWorkspaceService';
 import {
   pushBatchMutationsToFirestore,
   testFirestoreConnection,
@@ -163,7 +176,15 @@ interface WorkspaceContextValue {
   deletePageToTrash: (id: string) => void;
 
   // File & OCR actions
-  uploadWorkspaceFile: (file: File, projectId: string, folderId: string | null, taskId?: string | null) => Promise<WorkspaceFile>;
+  uploadWorkspaceFile: (
+    file: File,
+    projectId: string,
+    folderId: string | null,
+    taskId?: string | null,
+    onCreated?: (placeholder: WorkspaceFile) => void
+  ) => Promise<WorkspaceFile>;
+  renameWorkspaceFile: (id: string, newName: string) => void;
+  hydrateFileFromDrive: (id: string) => Promise<{ success: boolean; error?: string }>;
   deleteFileToTrash: (id: string) => void;
 
   // Canvas actions
@@ -211,13 +232,55 @@ interface WorkspaceContextValue {
   deleteRoutine: (id: string) => void;
   executeRoutineNow: (routineId: string, simulateLateMinutes?: number, simulateDeviceName?: string) => Promise<void>;
   extractTaskFromGmailMessage: (emailId: string, targetProjectId: string) => Task | null;
+  deleteGmailMessage: (emailId: string) => void;
+  restoreDismissedGmailMessages: () => void;
+  syncGmailMessages: (override?: {
+    accessToken?: string;
+    allowedLabels?: string[];
+    allowedSenders?: string[];
+  }) => Promise<{ success: boolean; count: number; availableLabels: string[]; error?: string }>;
+  syncGoogleCalendarEvents: (options?: {
+    accessToken?: string;
+    centerDate?: Date;
+  }) => Promise<{ success: boolean; count: number; calendarsCount: number; error?: string }>;
+  createCalendarEvent: (input: {
+    title: string;
+    date: string;
+    startTime: string;
+    endTime: string;
+    colorId?: string;
+    description?: string;
+  }) => Promise<{ success: boolean; event?: CalendarEvent; error?: string }>;
+  deleteCalendarEvent: (eventId: string) => Promise<{ success: boolean; error?: string }>;
 
   // Google & Cloud Sync Actions (Google Sign-In, Google Drive, Firestore)
-  signInWithGoogle: (clientId?: string) => Promise<{ success: boolean; error?: string }>;
+  signInWithGoogle: (clientId?: string) => Promise<{
+    success: boolean;
+    email?: string;
+    displayName?: string;
+    folderId?: string;
+    uploaded?: number;
+    downloaded?: number;
+    driveErrors?: string[];
+    error?: string;
+  }>;
   signOutGoogle: () => Promise<void>;
   testGoogleDrive: () => Promise<{ success: boolean; folderId?: string; fileCount?: number; error?: string }>;
-  syncDriveFiles: () => Promise<{ uploaded: number; downloaded: number; errors: string[] }>;
+  syncDriveFiles: (override?: {
+    accessToken?: string;
+    folderId?: string;
+    folderName?: string;
+  }) => Promise<{ uploaded: number; downloaded: number; errors: string[] }>;
   testFirestore: () => Promise<{ success: boolean; latencyMs?: number; error?: string }>;
+  connectAndSyncFirestore: (
+    overrideConfig?: Partial<AppSettings['firebaseConfig']>
+  ) => Promise<{
+    success: boolean;
+    latencyMs?: number;
+    readsCount: number;
+    writesCount: number;
+    error?: string;
+  }>;
   pushWorkspaceToFirestore: () => Promise<{ success: boolean; writesCount: number; error?: string }>;
   pullWorkspaceFromFirestore: () => Promise<{ success: boolean; readsCount: number; error?: string }>;
 
@@ -226,6 +289,80 @@ interface WorkspaceContextValue {
   permanentlyPurgeTrashItem: (itemType: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting', id: string) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
   navigateToItem: (itemType: string, itemId: string, projectId?: string) => void;
+}
+
+function mergeItemsById<T extends { id: string; updatedAt?: string }>(
+  localItems: T[],
+  remoteItems?: T[],
+  preserveLocalFields?: (winner: T, local: T) => T
+): T[] {
+  if (!remoteItems || remoteItems.length === 0) return localItems;
+  const map = new Map<string, T>(localItems.map((item) => [item.id, item]));
+  for (const rem of remoteItems) {
+    const loc = map.get(rem.id);
+    if (!loc) {
+      map.set(rem.id, rem);
+    } else {
+      const winner =
+        rem.updatedAt && loc.updatedAt
+          ? rem.updatedAt > loc.updatedAt
+            ? rem
+            : loc
+          : rem;
+      map.set(rem.id, preserveLocalFields ? preserveLocalFields(winner, loc) : winner);
+    }
+  }
+  return Array.from(map.values());
+}
+
+function mergeWorkspaceWithRemote(
+  prev: WorkspaceState,
+  remote: Partial<WorkspaceState>
+): WorkspaceState {
+  let mergedPages = [...prev.pages];
+  if (remote.pages && remote.pages.length > 0) {
+    const pageMap = new Map<string, PageDocument>(prev.pages.map((p) => [p.id, p]));
+    for (const remPage of remote.pages) {
+      const locPage = pageMap.get(remPage.id);
+      pageMap.set(
+        remPage.id,
+        locPage ? resolvePageConflict(locPage, remPage) : remPage
+      );
+    }
+    mergedPages = Array.from(pageMap.values());
+  }
+
+  let mergedTasks = [...prev.tasks];
+  if (remote.tasks && remote.tasks.length > 0) {
+    const taskMap = new Map<string, Task>(prev.tasks.map((t) => [t.id, t]));
+    for (const remTask of remote.tasks) {
+      const locTask = taskMap.get(remTask.id);
+      taskMap.set(
+        remTask.id,
+        locTask ? resolveTaskConflict(locTask, remTask) : remTask
+      );
+    }
+    mergedTasks = Array.from(taskMap.values());
+  }
+
+  return {
+    ...prev,
+    projects: mergeItemsById(prev.projects, remote.projects),
+    subfolders: mergeItemsById(prev.subfolders, remote.subfolders),
+    tasks: mergedTasks,
+    pages: mergedPages,
+    // Always preserve locally cached binary dataUrl / audioDataUrl since Firestore strips heavy binaries
+    files: mergeItemsById(prev.files, remote.files, (winner, loc) => ({
+      ...winner,
+      dataUrl: winner.dataUrl || loc.dataUrl,
+    })),
+    canvases: mergeItemsById(prev.canvases, remote.canvases),
+    meetings: mergeItemsById(prev.meetings, remote.meetings, (winner, loc) => ({
+      ...winner,
+      audioDataUrl: winner.audioDataUrl || loc.audioDataUrl,
+    })),
+    routines: mergeItemsById(prev.routines, remote.routines),
+  };
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -265,6 +402,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const pendingMutationsRef = useRef<SyncMutation[]>([]);
   const debounceTimerRef = useRef<number | null>(null);
+  const didInitialCloudPullRef = useRef(false);
 
   // Load initial state from IndexedDB & handle URL query params for Android Widget quick-entry overlays (FR-12.3 - FR-12.6)
   useEffect(() => {
@@ -347,7 +485,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
     });
 
-    // Debounce cloud sync writes by 2.5 seconds (Section 6.4: no write per keystroke)
+    // Debounce cloud sync writes by 5 seconds (Section 6.4: no write per keystroke)
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current);
     }
@@ -358,15 +496,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pendingMutationsRef.current = [];
 
         const dedupedCount = new Set(batch.map((b) => `${b.collection}:${b.docId}`)).size;
-        if (state.settings.firebaseConfig.enabled && state.settings.firebaseConfig.projectId) {
-          const res = await pushBatchMutationsToFirestore(state.settings.firebaseConfig, batch);
-          if (!res.success) {
+        const fbConfig = state.settings.firebaseConfig;
+        let pushSucceeded = false;
+
+        if (fbConfig.enabled && fbConfig.projectId && fbConfig.apiKey) {
+          const res = await pushBatchMutationsToFirestore(fbConfig, batch);
+          if (res.success) {
+            pushSucceeded = true;
+          } else {
             // Fallback to REST backend
-            const backend = new FirestoreRestSyncBackend(
-              state.settings.firebaseConfig.projectId,
-              state.settings.firebaseConfig.apiKey
-            );
-            await backend.pushBatchedMutations(batch);
+            try {
+              const backend = new FirestoreRestSyncBackend(fbConfig.projectId, fbConfig.apiKey);
+              const restRes = await backend.pushBatchedMutations(batch);
+              pushSucceeded = restRes.writesCount > 0;
+            } catch {
+              pushSucceeded = false;
+            }
           }
         }
 
@@ -374,15 +519,46 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev,
           usageStats: {
             ...prev.usageStats,
-            writesToday: prev.usageStats.writesToday + Math.max(1, dedupedCount),
+            writesToday: pushSucceeded
+              ? prev.usageStats.writesToday + Math.max(1, dedupedCount)
+              : prev.usageStats.writesToday,
             pendingBatchWrites: 0,
-            lastSyncedAt: new Date().toISOString(),
-            syncState: navigator.onLine ? 'synced' : 'offline',
+            lastSyncedAt: pushSucceeded ? new Date().toISOString() : prev.usageStats.lastSyncedAt,
+            syncState: !navigator.onLine
+              ? 'offline'
+              : fbConfig.enabled && fbConfig.projectId && fbConfig.apiKey
+              ? pushSucceeded
+                ? 'synced'
+                : 'offline'
+              : prev.usageStats.syncState,
           },
         }));
-      }, 2500);
+      }, 5000);
     }
   }, [state, isLoaded]);
+
+  // Initial cloud pull on startup when Firestore sync is already enabled & connected
+  useEffect(() => {
+    if (!isLoaded || didInitialCloudPullRef.current) return;
+    const fbConfig = state.settings.firebaseConfig;
+    if (!fbConfig.enabled || !fbConfig.connected || !fbConfig.projectId || !fbConfig.apiKey) {
+      return;
+    }
+    didInitialCloudPullRef.current = true;
+    pullAllWorkspaceFromFirestore(fbConfig).then((res) => {
+      if (res.success && res.data) {
+        setState((prev) => ({
+          ...mergeWorkspaceWithRemote(prev, res.data!),
+          usageStats: {
+            ...prev.usageStats,
+            readsToday: prev.usageStats.readsToday + res.readsCount,
+            lastSyncedAt: new Date().toISOString(),
+            syncState: 'synced',
+          },
+        }));
+      }
+    });
+  }, [isLoaded, state.settings.firebaseConfig]);
 
   // Global keyboard shortcuts inside the window as well (`Ctrl+Shift+Space` -> Quick Task, `Ctrl+Shift+A` -> AI Agent, `Ctrl+K` -> Search)
   useEffect(() => {
@@ -752,7 +928,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const defaultList =
         state.taskLists.find((l) => l.projectId === input.projectId) || state.taskLists[0];
       const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const gcalEventId = input.syncToGoogleCalendar ? `gcal-${taskId}` : undefined;
 
       const newTask: Task = {
         id: taskId,
@@ -769,8 +944,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         recurrence: input.recurrence || { frequency: 'none' },
         tagIds: input.tagIds || [],
         attachmentFileIds: input.attachmentFileIds || [],
-        syncToGoogleCalendar: input.syncToGoogleCalendar || false,
-        googleCalendarEventId: gcalEventId,
+        syncToGoogleCalendar: false,
         sourceType: input.sourceType || 'user',
         sourceId: input.sourceId,
         sourceTitle: input.sourceTitle,
@@ -783,28 +957,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       queueSyncMutation('tasks', newTask.id, 'upsert', newTask);
 
-      setState((prev) => {
-        const nextCalendarEvents = [...prev.calendarEvents];
-        // FR-8.4: Create event in Google Calendar when syncToGoogleCalendar is enabled
-        if (newTask.syncToGoogleCalendar && newTask.dueDate) {
-          const startTime = newTask.dueTime || '09:00';
-          nextCalendarEvents.push({
-            id: gcalEventId!,
-            googleEventId: gcalEventId,
-            title: newTask.title,
-            description: newTask.description || 'Synced from Memory Hub Task',
-            startIso: `${newTask.dueDate}T${startTime}:00`,
-            endIso: `${newTask.dueDate}T${startTime}:00`,
-            source: 'memory_hub_task',
-            linkedTaskId: newTask.id,
-          });
-        }
-        return {
-          ...prev,
-          tasks: [newTask, ...prev.tasks],
-          calendarEvents: nextCalendarEvents,
-        };
-      });
+      setState((prev) => ({
+        ...prev,
+        tasks: [newTask, ...prev.tasks],
+      }));
 
       return newTask;
     },
@@ -815,49 +971,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     (id: string, patch: Partial<Task>) => {
       const now = new Date().toISOString();
       queueSyncMutation('tasks', id, 'upsert', patch);
-      setState((prev) => {
-        const updatedTasks = prev.tasks.map((t) => {
+      setState((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) => {
           if (t.id !== id) return t;
           const fieldTimes = { ...(t.fieldUpdatedAt || {}) };
           Object.keys(patch).forEach((k) => {
             fieldTimes[k] = now;
           });
           return { ...t, ...patch, updatedAt: now, fieldUpdatedAt: fieldTimes };
-        });
-
-        // FR-8.4: Keep linked Google Calendar event updated when task changes
-        const target = updatedTasks.find((t) => t.id === id);
-        let updatedEvents = [...prev.calendarEvents];
-        if (target) {
-          if (target.syncToGoogleCalendar && target.dueDate) {
-            const existingIdx = updatedEvents.findIndex((e) => e.linkedTaskId === target.id);
-            const startIso = `${target.dueDate}T${target.dueTime || '09:00'}:00`;
-            const evtObj: CalendarEvent = {
-              id: target.googleCalendarEventId || `gcal-${target.id}`,
-              googleEventId: target.googleCalendarEventId || `gcal-${target.id}`,
-              title: target.title,
-              description: target.description,
-              startIso,
-              endIso: startIso,
-              source: 'memory_hub_task',
-              linkedTaskId: target.id,
-            };
-            if (existingIdx >= 0) {
-              updatedEvents[existingIdx] = evtObj;
-            } else {
-              updatedEvents.push(evtObj);
-            }
-          } else if (!target.syncToGoogleCalendar) {
-            updatedEvents = updatedEvents.filter((e) => e.linkedTaskId !== target.id);
-          }
-        }
-
-        return {
-          ...prev,
-          tasks: updatedTasks,
-          calendarEvents: updatedEvents,
-        };
-      });
+        }),
+      }));
     },
     [queueSyncMutation]
   );
@@ -910,15 +1034,53 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteTaskToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
+      const targetTask = state.tasks.find((t) => t.id === id);
+      const linkedCalEvent = state.calendarEvents.find(
+        (ev) =>
+          ev.linkedTaskId === id ||
+          (targetTask?.googleCalendarEventId &&
+            ev.googleEventId === targetTask.googleCalendarEventId)
+      );
+
       queueSyncMutation('tasks', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
         tasks: prev.tasks.map((t) =>
           t.id === id ? { ...t, isDeleted: true, deletedAt: now, updatedAt: now } : t
         ),
+        calendarEvents: prev.calendarEvents.filter(
+          (ev) =>
+            ev.linkedTaskId !== id &&
+            !(
+              targetTask?.googleCalendarEventId &&
+              ev.googleEventId === targetTask.googleCalendarEventId
+            )
+        ),
       }));
+
+      // Also delete the linked event from Google Calendar if it exists
+      const realGcalId =
+        (linkedCalEvent?.googleEventId && !linkedCalEvent.googleEventId.startsWith('gcal-')
+          ? linkedCalEvent.googleEventId
+          : undefined) ||
+        (targetTask?.googleCalendarEventId &&
+        !targetTask.googleCalendarEventId.startsWith('gcal-')
+          ? targetTask.googleCalendarEventId
+          : undefined);
+
+      if (
+        realGcalId &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        deleteGoogleCalendarEvent({
+          accessToken: state.settings.googleAccount.accessToken,
+          googleEventId: realGcalId,
+          calendarId: linkedCalEvent?.calendarId || 'primary',
+        }).catch((err) => console.warn('Failed to delete linked Google Calendar event:', err));
+      }
     },
-    [queueSyncMutation]
+    [state.tasks, state.calendarEvents, state.settings.googleAccount, queueSyncMutation]
   );
 
   const createTaskList = useCallback(
@@ -1129,15 +1291,56 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [queueSyncMutation]
   );
 
-  // FR-4.1 - FR-4.3: Upload file, cache locally, sync metadata to Google Drive, and run PDF/Image OCR
+  // FR-4.1 - FR-4.2: Optimistically create file in hierarchy, then read locally & upload to Google Drive
   const uploadWorkspaceFile = useCallback(
     async (
       file: File,
       projectId: string,
       folderId: string | null,
-      taskId: string | null = null
+      taskId: string | null = null,
+      onCreated?: (placeholder: WorkspaceFile) => void
     ): Promise<WorkspaceFile> => {
       const now = new Date().toISOString();
+      const fileId = `file-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+      const placeholderFile: WorkspaceFile = {
+        id: fileId,
+        projectId,
+        folderId,
+        taskId,
+        name: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        sizeBytes: file.size,
+        dataUrl: undefined,
+        extractedText: '',
+        ocrStatus: 'none',
+        driveFileId: undefined,
+        driveWebViewLink: undefined,
+        driveSyncStatus: 'syncing',
+        isDeleted: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      // Immediately insert into state so the file appears in the hierarchy and can open with a loading screen
+      setState((prev) => ({
+        ...prev,
+        files: [placeholderFile, ...prev.files],
+        tasks: taskId
+          ? prev.tasks.map((t) =>
+              t.id === taskId
+                ? {
+                    ...t,
+                    attachmentFileIds: Array.from(new Set([...t.attachmentFileIds, fileId])),
+                    updatedAt: now,
+                  }
+                : t
+            )
+          : prev.tasks,
+      }));
+
+      onCreated?.(placeholderFile);
+
       const dataUrl: string = await new Promise((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
@@ -1145,13 +1348,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         reader.readAsDataURL(file);
       });
 
-      const fileId = `file-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      const extractedText = await extractTextAndOcrFromFile(file, dataUrl, state.settings);
+      // Only read plain text files directly; skip slow OCR/extraction for PDFs and images
+      const lowerName = file.name.toLowerCase();
+      const isPlainText =
+        file.type.startsWith('text/') ||
+        lowerName.endsWith('.md') ||
+        lowerName.endsWith('.txt') ||
+        lowerName.endsWith('.json') ||
+        lowerName.endsWith('.csv');
 
-      let driveFileId = `gdrive-${fileId}`;
+      let extractedText = '';
+      if (isPlainText) {
+        try {
+          extractedText = await file.text();
+        } catch {
+          extractedText = '';
+        }
+      }
+
+      let driveFileId: string | undefined = undefined;
       let driveWebViewLink: string | undefined = undefined;
-      let driveSyncStatus: 'local_only' | 'syncing' | 'synced' | 'error' =
-        state.settings.googleAccount.connected ? 'synced' : 'local_only';
+      let driveSyncStatus: 'local_only' | 'syncing' | 'synced' | 'error' = 'local_only';
 
       if (state.settings.googleAccount.connected && state.settings.googleAccount.accessToken) {
         try {
@@ -1180,51 +1397,126 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      const newFile: WorkspaceFile = {
-        id: fileId,
-        projectId,
-        folderId,
-        taskId,
-        name: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
+      const completedAt = new Date().toISOString();
+      const completedFile: WorkspaceFile = {
+        ...placeholderFile,
         dataUrl,
         extractedText,
-        ocrStatus: 'completed',
+        ocrStatus: isPlainText ? 'completed' : 'none',
         driveFileId,
         driveWebViewLink,
         driveSyncStatus,
-        isDeleted: false,
-        createdAt: now,
-        updatedAt: now,
+        updatedAt: completedAt,
       };
-
-      queueSyncMutation('files', newFile.id, 'upsert', { ...newFile, dataUrl: undefined });
 
       setState((prev) => ({
         ...prev,
-        files: [newFile, ...prev.files],
-        tasks: taskId
-          ? prev.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    attachmentFileIds: Array.from(new Set([...t.attachmentFileIds, newFile.id])),
-                    updatedAt: now,
-                  }
-                : t
-            )
-          : prev.tasks,
+        files: prev.files.map((f) =>
+          f.id === fileId
+            ? {
+                ...f,
+                dataUrl,
+                extractedText,
+                ocrStatus: isPlainText ? 'completed' : 'none',
+                driveFileId,
+                driveWebViewLink,
+                driveSyncStatus,
+                updatedAt: completedAt,
+              }
+            : f
+        ),
       }));
 
-      return newFile;
+      queueSyncMutation('files', completedFile.id, 'upsert', { ...completedFile, dataUrl: undefined });
+
+      return completedFile;
     },
     [state.settings, queueSyncMutation]
+  );
+
+  const renameWorkspaceFile = useCallback(
+    (id: string, newName: string) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      const now = new Date().toISOString();
+      const targetFile = state.files.find((f) => f.id === id);
+
+      setState((prev) => ({
+        ...prev,
+        files: prev.files.map((f) =>
+          f.id === id ? { ...f, name: trimmed, updatedAt: now } : f
+        ),
+      }));
+
+      queueSyncMutation('files', id, 'upsert', { name: trimmed, updatedAt: now });
+
+      if (
+        targetFile?.driveFileId &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        renameFileInDrive(
+          state.settings.googleAccount.accessToken,
+          targetFile.driveFileId,
+          trimmed
+        ).catch((err) => console.warn('Failed to rename file in Google Drive:', err));
+      }
+    },
+    [state.files, state.settings.googleAccount, queueSyncMutation]
+  );
+
+  const hydrateFileFromDrive = useCallback(
+    async (id: string): Promise<{ success: boolean; error?: string }> => {
+      const targetFile = state.files.find((f) => f.id === id);
+      if (!targetFile) {
+        return { success: false, error: 'File not found.' };
+      }
+      if (targetFile.dataUrl) {
+        return { success: true };
+      }
+      const token = state.settings.googleAccount.accessToken;
+      if (!state.settings.googleAccount.connected || !token) {
+        return {
+          success: false,
+          error: 'Sign in with Google in Settings to download this file from Google Drive.',
+        };
+      }
+      if (!targetFile.driveFileId || targetFile.driveFileId.startsWith('gdrive-')) {
+        return { success: false, error: 'This file does not have a linked Google Drive ID.' };
+      }
+
+      try {
+        const downloaded = await downloadFileFromDrive(token, targetFile.driveFileId);
+        setState((prev) => ({
+          ...prev,
+          files: prev.files.map((f) =>
+            f.id === id
+              ? {
+                  ...f,
+                  dataUrl: downloaded.dataUrl,
+                  mimeType: f.mimeType || downloaded.mimeType,
+                }
+              : f
+          ),
+        }));
+        return { success: true };
+      } catch (err: any) {
+        return {
+          success: false,
+          error:
+            err?.message ||
+            'Could not download file from Google Drive. Your Google session may have expired — try reconnecting in Settings.',
+        };
+      }
+    },
+    [state.files, state.settings.googleAccount]
   );
 
   const deleteFileToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
+      const targetFile = state.files.find((f) => f.id === id);
+
       queueSyncMutation('files', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
@@ -1232,8 +1524,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           f.id === id ? { ...f, isDeleted: true, deletedAt: now, updatedAt: now } : f
         ),
       }));
+
+      // Also move the file to Google Drive Trash so it disappears from /MemoryHub immediately
+      if (
+        targetFile?.driveFileId &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        trashFileInDrive(state.settings.googleAccount.accessToken, targetFile.driveFileId).catch(
+          (err) => console.warn('Failed to trash file in Google Drive:', err)
+        );
+      }
     },
-    [queueSyncMutation]
+    [state.files, state.settings.googleAccount, queueSyncMutation]
   );
 
   const createCanvas = useCallback(
@@ -2024,6 +2327,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       itemType: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting',
       id: string
     ) => {
+      if (itemType === 'file') {
+        const targetFile = state.files.find((f) => f.id === id);
+        if (targetFile) {
+          queueSyncMutation('files', id, 'upsert', {
+            ...targetFile,
+            dataUrl: undefined,
+            isDeleted: false,
+            deletedAt: undefined,
+            updatedAt: new Date().toISOString(),
+          });
+          if (
+            targetFile.driveFileId &&
+            state.settings.googleAccount.connected &&
+            state.settings.googleAccount.accessToken
+          ) {
+            untrashFileInDrive(
+              state.settings.googleAccount.accessToken,
+              targetFile.driveFileId
+            ).catch((err) => console.warn('Failed to restore file in Google Drive:', err));
+          }
+        }
+      }
+
       setState((prev) => {
         const restore = <T extends { id: string; isDeleted: boolean; deletedAt?: string }>(
           arr: T[]
@@ -2039,7 +2365,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return prev;
       });
     },
-    []
+    [state.files, state.settings.googleAccount, queueSyncMutation]
   );
 
   const permanentlyPurgeTrashItem = useCallback(
@@ -2047,6 +2373,32 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       itemType: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting',
       id: string
     ) => {
+      if (
+        itemType === 'file' &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        const targetFile = state.files.find((f) => f.id === id);
+        if (targetFile?.driveFileId) {
+          deleteFilePermanentlyFromDrive(
+            state.settings.googleAccount.accessToken,
+            targetFile.driveFileId
+          ).catch((err) => console.warn('Failed to permanently delete file from Drive:', err));
+        }
+      } else if (
+        itemType === 'meeting' &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        const targetMeeting = state.meetings.find((m) => m.id === id);
+        if (targetMeeting?.driveAudioFileId) {
+          deleteFilePermanentlyFromDrive(
+            state.settings.googleAccount.accessToken,
+            targetMeeting.driveAudioFileId
+          ).catch((err) => console.warn('Failed to permanently delete meeting audio from Drive:', err));
+        }
+      }
+
       setState((prev) => {
         if (itemType === 'project')
           return { ...prev, projects: prev.projects.filter((x) => x.id !== id) };
@@ -2062,7 +2414,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return prev;
       });
     },
-    []
+    [state.files, state.meetings, state.settings.googleAccount]
   );
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -2078,10 +2430,196 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // ============================================================================
   // GOOGLE SIGN-IN, GOOGLE DRIVE & FIRESTORE CLOUD METHODS
   // ============================================================================
+  const syncDriveFiles = useCallback(
+    async (override?: {
+      accessToken?: string;
+      folderId?: string;
+      folderName?: string;
+    }): Promise<{
+      uploaded: number;
+      downloaded: number;
+      errors: string[];
+    }> => {
+      const token = override?.accessToken || state.settings.googleAccount.accessToken;
+      if (!token) {
+        return {
+          uploaded: 0,
+          downloaded: 0,
+          errors: ['Google Account is not connected. Please connect in Settings.'],
+        };
+      }
+
+      const folderName = override?.folderName || state.settings.googleAccount.driveFolderName || 'MemoryHub';
+      const errors: string[] = [];
+      let uploaded = 0;
+      let downloaded = 0;
+
+      try {
+        const folderId =
+          override?.folderId ||
+          state.settings.googleAccount.driveFolderId ||
+          (await getOrCreateDriveFolder(token, folderName));
+
+        // 1. Upload local files that are not synced yet
+        const unsyncedFiles = state.files.filter(
+          (f) => !f.isDeleted && (f.driveSyncStatus !== 'synced' || !f.driveFileId) && f.dataUrl
+        );
+
+        for (const file of unsyncedFiles) {
+          try {
+            const upRes = await uploadFileToDrive({
+              accessToken: token,
+              folderId,
+              fileName: file.name,
+              mimeType: file.mimeType,
+              blobOrDataUrl: file.dataUrl!,
+            });
+
+            if (upRes.success && upRes.driveFileId) {
+              uploaded++;
+              const updatedAt = new Date().toISOString();
+              setState((prev) => ({
+                ...prev,
+                files: prev.files.map((f) =>
+                  f.id === file.id
+                    ? {
+                        ...f,
+                        driveFileId: upRes.driveFileId,
+                        driveWebViewLink: upRes.webViewLink,
+                        driveSyncStatus: 'synced',
+                        updatedAt,
+                      }
+                    : f
+                ),
+              }));
+              queueSyncMutation('files', file.id, 'upsert', {
+                driveFileId: upRes.driveFileId,
+                driveWebViewLink: upRes.webViewLink,
+                driveSyncStatus: 'synced',
+                updatedAt,
+              });
+            } else if (upRes.error) {
+              errors.push(`${file.name}: ${upRes.error}`);
+            }
+          } catch (fErr: any) {
+            errors.push(`${file.name}: ${fErr?.message || 'Upload error'}`);
+          }
+        }
+
+        // 1b. Upload any meeting recordings that have local audio not yet offloaded to Drive
+        const unsyncedMeetings = state.meetings.filter(
+          (m) => !m.isDeleted && !m.audioDeleted && !m.driveAudioFileId && m.audioDataUrl
+        );
+        for (const meeting of unsyncedMeetings) {
+          try {
+            const safeTitle = meeting.title.replace(/[^a-zA-Z0-9\u0590-\u05FF_-]+/g, '_');
+            const upRes = await uploadFileToDrive({
+              accessToken: token,
+              folderId,
+              fileName: `Meeting_${safeTitle}.webm`,
+              mimeType: meeting.audioMimeType || 'audio/webm',
+              blobOrDataUrl: meeting.audioDataUrl!,
+            });
+            if (upRes.success && upRes.driveFileId) {
+              uploaded++;
+              const updatedAt = new Date().toISOString();
+              setState((prev) => ({
+                ...prev,
+                meetings: prev.meetings.map((m) =>
+                  m.id === meeting.id
+                    ? { ...m, driveAudioFileId: upRes.driveFileId, updatedAt }
+                    : m
+                ),
+              }));
+              queueSyncMutation('meetings', meeting.id, 'upsert', {
+                driveAudioFileId: upRes.driveFileId,
+                updatedAt,
+              });
+            } else if (upRes.error) {
+              errors.push(`${meeting.title} (audio): ${upRes.error}`);
+            }
+          } catch (mErr: any) {
+            errors.push(`${meeting.title} (audio): ${mErr?.message || 'Upload error'}`);
+          }
+        }
+
+        // 2. Fetch Drive files in the folder and download any missing into local cache
+        // Also hydrate local files whose metadata exists (e.g. from Firestore) but binary dataUrl is not cached locally yet
+        const uncachedLocalFiles = state.files.filter(
+          (f) => !f.isDeleted && f.driveFileId && !f.driveFileId.startsWith('gdrive-') && !f.dataUrl
+        );
+        for (const locFile of uncachedLocalFiles) {
+          try {
+            const downloadedData = await downloadFileFromDrive(token, locFile.driveFileId!);
+            downloaded++;
+            setState((prev) => ({
+              ...prev,
+              files: prev.files.map((f) =>
+                f.id === locFile.id
+                  ? { ...f, dataUrl: downloadedData.dataUrl, mimeType: f.mimeType || downloadedData.mimeType }
+                  : f
+              ),
+            }));
+          } catch (hErr: any) {
+            errors.push(`${locFile.name}: ${hErr?.message || 'Download error'}`);
+          }
+        }
+
+        const driveFiles = await listDriveFolderFiles(token, folderId);
+        const existingDriveIds = new Set([
+          ...state.files.filter((f) => f.driveFileId).map((f) => f.driveFileId!),
+          ...state.meetings
+            .filter((m) => m.driveAudioFileId)
+            .map((m) => m.driveAudioFileId!),
+        ]);
+
+        for (const dFile of driveFiles) {
+          if (!existingDriveIds.has(dFile.id)) {
+            try {
+              const downloadedData = await downloadFileFromDrive(token, dFile.id);
+              downloaded++;
+              const newFile: WorkspaceFile = {
+                id: `file-drive-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                projectId: state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026',
+                folderId: null,
+                name: dFile.name,
+                mimeType: dFile.mimeType,
+                sizeBytes: dFile.size ? parseInt(dFile.size, 10) : downloadedData.blob.size,
+                dataUrl: downloadedData.dataUrl,
+                extractedText: '',
+                ocrStatus: 'completed',
+                driveFileId: dFile.id,
+                driveWebViewLink: dFile.webViewLink,
+                driveSyncStatus: 'synced',
+                isDeleted: false,
+                createdAt: dFile.createdTime || new Date().toISOString(),
+                updatedAt: dFile.modifiedTime || new Date().toISOString(),
+              };
+
+              setState((prev) => ({
+                ...prev,
+                files: [newFile, ...prev.files],
+              }));
+              queueSyncMutation('files', newFile.id, 'upsert', { ...newFile, dataUrl: undefined });
+            } catch (dErr: any) {
+              errors.push(`${dFile.name}: ${dErr?.message || 'Download error'}`);
+            }
+          }
+        }
+      } catch (err: any) {
+        errors.push(err?.message || 'Sync failed.');
+      }
+
+      return { uploaded, downloaded, errors };
+    },
+    [state.files, state.meetings, state.projects, state.settings.googleAccount, queueSyncMutation]
+  );
+
   const signInWithGoogle = useCallback(
-    async (customClientId?: string): Promise<{ success: boolean; error?: string }> => {
-      const clientId = customClientId || state.settings.googleAccount.clientId;
-      if (!clientId || !clientId.trim()) {
+    async (customClientId?: string) => {
+      const rawClientId = customClientId || state.settings.googleAccount.clientId;
+      const clientId = extractGoogleClientId(rawClientId) || rawClientId?.trim();
+      if (!clientId) {
         return {
           success: false,
           error: 'Please enter your Google OAuth 2.0 Web Client ID in Settings first.',
@@ -2093,13 +2631,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { success: false, error: res.error || 'Google Sign-In failed.' };
       }
 
+      const folderName = state.settings.googleAccount.driveFolderName || 'MemoryHub';
       let folderId = state.settings.googleAccount.driveFolderId;
+      let driveInitError: string | undefined;
       try {
-        folderId = await getOrCreateDriveFolder(
-          res.accessToken,
-          state.settings.googleAccount.driveFolderName || 'MemoryHub'
-        );
-      } catch (fErr) {
+        folderId = await getOrCreateDriveFolder(res.accessToken, folderName);
+      } catch (fErr: any) {
+        driveInitError = fErr?.message || 'Could not initialize Google Drive folder.';
         console.warn('Could not initialize Google Drive folder:', fErr);
       }
 
@@ -2108,18 +2646,300 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         email: res.user?.email || 'google-user@memoryhub.app',
         displayName: res.user?.name || 'Google Account Owner',
         avatarUrl: res.user?.picture,
-        clientId: clientId.trim(),
+        clientId,
         accessToken: res.accessToken,
         tokenExpiresAt: res.tokenExpiresAt,
         driveFolderId: folderId,
-        driveFolderName: state.settings.googleAccount.driveFolderName || 'MemoryHub',
+        driveFolderName: folderName,
         scopes: res.scopes,
       };
 
       updateSettings({ googleAccount: updatedGoogleAccount });
+
+      // Automatically start syncing local & cloud Drive files upon connection
+      let uploaded = 0;
+      let downloaded = 0;
+      let driveErrors: string[] = driveInitError ? [driveInitError] : [];
+      if (folderId) {
+        const syncRes = await syncDriveFiles({
+          accessToken: res.accessToken,
+          folderId,
+          folderName,
+        });
+        uploaded = syncRes.uploaded;
+        downloaded = syncRes.downloaded;
+        driveErrors = [...driveErrors, ...syncRes.errors];
+      }
+
+      return {
+        success: true,
+        email: updatedGoogleAccount.email,
+        displayName: updatedGoogleAccount.displayName,
+        folderId,
+        uploaded,
+        downloaded,
+        driveErrors,
+      };
+    },
+    [state.settings.googleAccount, updateSettings, syncDriveFiles]
+  );
+
+  const deleteGmailMessage = useCallback((emailId: string) => {
+    setState((prev) => {
+      const existingDismissed = prev.settings.gmailAllowlist.dismissedGmailIds || [];
+      const nextDismissed = existingDismissed.includes(emailId)
+        ? existingDismissed
+        : [...existingDismissed, emailId];
+      return {
+        ...prev,
+        gmailMessages: prev.gmailMessages.filter((em) => em.id !== emailId),
+        settings: {
+          ...prev.settings,
+          gmailAllowlist: {
+            ...prev.settings.gmailAllowlist,
+            dismissedGmailIds: nextDismissed,
+          },
+        },
+      };
+    });
+  }, []);
+
+  const restoreDismissedGmailMessages = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        gmailAllowlist: {
+          ...prev.settings.gmailAllowlist,
+          dismissedGmailIds: [],
+        },
+      },
+    }));
+  }, []);
+
+  const syncGmailMessages = useCallback(
+    async (override?: {
+      accessToken?: string;
+      allowedLabels?: string[];
+      allowedSenders?: string[];
+    }): Promise<{ success: boolean; count: number; availableLabels: string[]; error?: string }> => {
+      const token = override?.accessToken || state.settings.googleAccount.accessToken;
+      if (!token) {
+        return {
+          success: false,
+          count: 0,
+          availableLabels: [],
+          error: 'Google Account is not connected. Sign in with Google in Settings first.',
+        };
+      }
+
+      const allowedLabels = override?.allowedLabels ?? state.settings.gmailAllowlist.allowedLabels;
+      const allowedSenders = override?.allowedSenders ?? state.settings.gmailAllowlist.allowedSenders;
+      const dismissedIds = state.settings.gmailAllowlist.dismissedGmailIds || [];
+
+      const res = await fetchAllowedGmailMessages({
+        accessToken: token,
+        allowedLabels,
+        allowedSenders,
+        dismissedIds,
+      });
+
+      if (res.success) {
+        setState((prev) => ({
+          ...prev,
+          gmailMessages: res.messages,
+        }));
+      }
+
+      return {
+        success: res.success,
+        count: res.messages.length,
+        availableLabels: res.availableLabels,
+        error: res.error,
+      };
+    },
+    [state.settings.googleAccount.accessToken, state.settings.gmailAllowlist]
+  );
+
+  const syncGoogleCalendarEvents = useCallback(
+    async (options?: {
+      accessToken?: string;
+      centerDate?: Date;
+    }): Promise<{ success: boolean; count: number; calendarsCount: number; error?: string }> => {
+      const token = options?.accessToken || state.settings.googleAccount.accessToken;
+      if (!token) {
+        return {
+          success: false,
+          count: 0,
+          calendarsCount: 0,
+          error: 'Google Account is not connected. Sign in with Google in Settings first.',
+        };
+      }
+
+      const center = options?.centerDate ? new Date(options.centerDate) : new Date();
+      const timeMin = new Date(center.getFullYear(), center.getMonth() - 2, 1);
+      const timeMax = new Date(center.getFullYear(), center.getMonth() + 4, 0, 23, 59, 59);
+
+      const res = await fetchGoogleCalendarEvents({
+        accessToken: token,
+        timeMinIso: timeMin.toISOString(),
+        timeMaxIso: timeMax.toISOString(),
+      });
+
+      if (res.success) {
+        setState((prev) => {
+          const fetchedGcalIds = new Set(
+            res.events.map((ev) => ev.googleEventId).filter(Boolean)
+          );
+          const fetchedSignatures = new Set(
+            res.events.map(
+              (ev) => `${ev.title.trim().toLowerCase()}|${ev.startIso.slice(0, 16)}`
+            )
+          );
+
+          // Preserve offline-created app events that have not been pushed to Google Calendar yet
+          const localPendingAppEvents = prev.calendarEvents.filter((ev) => {
+            if (!ev.createdInApp) return false;
+            if (ev.googleEventId && !ev.googleEventId.startsWith('local-evt-')) return false;
+            if (ev.googleEventId && fetchedGcalIds.has(ev.googleEventId)) return false;
+            const sig = `${ev.title.trim().toLowerCase()}|${ev.startIso.slice(0, 16)}`;
+            if (fetchedSignatures.has(sig)) return false;
+            return true;
+          });
+
+          return {
+            ...prev,
+            calendarEvents: [...res.events, ...localPendingAppEvents],
+          };
+        });
+      }
+
+      return {
+        success: res.success,
+        count: res.events.length,
+        calendarsCount: res.calendarsCount,
+        error: res.error,
+      };
+    },
+    [state.settings.googleAccount.accessToken]
+  );
+
+  const createCalendarEvent = useCallback(
+    async (input: {
+      title: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      colorId?: string;
+      description?: string;
+    }): Promise<{ success: boolean; event?: CalendarEvent; error?: string }> => {
+      const cleanTitle = input.title.trim();
+      if (!cleanTitle || !input.date) {
+        return { success: false, error: 'Event title and date are required.' };
+      }
+
+      const startTime = input.startTime || '10:00';
+      let endTime = input.endTime || '';
+      if (!endTime || endTime <= startTime) {
+        const [hh, mm] = startTime.split(':').map((n) => parseInt(n, 10) || 0);
+        endTime = `${String(Math.min(23, hh + 1)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      }
+
+      const startIso = `${input.date}T${startTime}:00`;
+      const endIso = `${input.date}T${endTime}:00`;
+      const colorId = input.colorId || DEFAULT_EVENT_COLOR_ID;
+      const colorHex = getGoogleEventColorHex(colorId) || getGoogleEventColorHex(DEFAULT_EVENT_COLOR_ID);
+      const localId = `local-evt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+      const newEvent: CalendarEvent = {
+        id: localId,
+        googleEventId: localId,
+        title: cleanTitle,
+        description: input.description || 'Created in Memory Hub',
+        startIso,
+        endIso,
+        allDay: false,
+        color: colorHex,
+        colorId,
+        calendarId: 'primary',
+        calendarName: state.settings.googleAccount.email || 'Primary',
+        createdInApp: true,
+        source: 'google_calendar',
+      };
+
+      setState((prev) => ({
+        ...prev,
+        calendarEvents: [...prev.calendarEvents, newEvent],
+      }));
+
+      if (state.settings.googleAccount.connected && state.settings.googleAccount.accessToken) {
+        const gRes = await createGoogleCalendarEvent({
+          accessToken: state.settings.googleAccount.accessToken,
+          title: cleanTitle,
+          description: input.description || 'Created in Memory Hub',
+          startIso,
+          endIso,
+          allDay: false,
+          colorId,
+        });
+
+        if (gRes.success && gRes.googleEventId) {
+          const syncedEvent: CalendarEvent = {
+            ...newEvent,
+            id: `gcal-primary-${gRes.googleEventId}`,
+            googleEventId: gRes.googleEventId,
+            htmlLink: gRes.htmlLink,
+          };
+          setState((prev) => ({
+            ...prev,
+            calendarEvents: prev.calendarEvents.map((ev) =>
+              ev.id === localId ? syncedEvent : ev
+            ),
+          }));
+          return { success: true, event: syncedEvent };
+        }
+        return { success: false, event: newEvent, error: gRes.error };
+      }
+
+      return { success: true, event: newEvent };
+    },
+    [state.settings.googleAccount]
+  );
+
+  const deleteCalendarEvent = useCallback(
+    async (eventId: string): Promise<{ success: boolean; error?: string }> => {
+      const target = state.calendarEvents.find((ev) => ev.id === eventId);
+      if (!target) return { success: false, error: 'Event not found.' };
+      if (!target.createdInApp) {
+        return {
+          success: false,
+          error: 'Only events created in Memory Hub can be deleted from the app.',
+        };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        calendarEvents: prev.calendarEvents.filter((ev) => ev.id !== eventId),
+      }));
+
+      if (
+        target.googleEventId &&
+        !target.googleEventId.startsWith('gcal-') &&
+        !target.googleEventId.startsWith('local-evt-') &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        const res = await deleteGoogleCalendarEvent({
+          accessToken: state.settings.googleAccount.accessToken,
+          googleEventId: target.googleEventId,
+          calendarId: target.calendarId || 'primary',
+        });
+        return res;
+      }
+
       return { success: true };
     },
-    [state.settings.googleAccount, updateSettings]
+    [state.calendarEvents, state.settings.googleAccount]
   );
 
   const signOutGoogle = useCallback(async () => {
@@ -2156,112 +2976,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     return res;
   }, [state.settings.googleAccount, updateSettings]);
-
-  const syncDriveFiles = useCallback(async (): Promise<{
-    uploaded: number;
-    downloaded: number;
-    errors: string[];
-  }> => {
-    const token = state.settings.googleAccount.accessToken;
-    if (!token) {
-      return { uploaded: 0, downloaded: 0, errors: ['Google Account is not connected. Please connect in Settings.'] };
-    }
-
-    const errors: string[] = [];
-    let uploaded = 0;
-    let downloaded = 0;
-
-    try {
-      const folderId =
-        state.settings.googleAccount.driveFolderId ||
-        (await getOrCreateDriveFolder(
-          token,
-          state.settings.googleAccount.driveFolderName || 'MemoryHub'
-        ));
-
-      // 1. Upload local files that are not synced yet
-      const unsyncedFiles = state.files.filter(
-        (f) => !f.isDeleted && (f.driveSyncStatus !== 'synced' || !f.driveFileId) && f.dataUrl
-      );
-
-      for (const file of unsyncedFiles) {
-        try {
-          const upRes = await uploadFileToDrive({
-            accessToken: token,
-            folderId,
-            fileName: file.name,
-            mimeType: file.mimeType,
-            blobOrDataUrl: file.dataUrl!,
-          });
-
-          if (upRes.success && upRes.driveFileId) {
-            uploaded++;
-            setState((prev) => ({
-              ...prev,
-              files: prev.files.map((f) =>
-                f.id === file.id
-                  ? {
-                      ...f,
-                      driveFileId: upRes.driveFileId,
-                      driveWebViewLink: upRes.webViewLink,
-                      driveSyncStatus: 'synced',
-                      updatedAt: new Date().toISOString(),
-                    }
-                  : f
-              ),
-            }));
-          } else if (upRes.error) {
-            errors.push(`${file.name}: ${upRes.error}`);
-          }
-        } catch (fErr: any) {
-          errors.push(`${file.name}: ${fErr?.message || 'Upload error'}`);
-        }
-      }
-
-      // 2. Fetch Drive files in the folder and download any missing into local cache
-      const driveFiles = await listDriveFolderFiles(token, folderId);
-      const existingDriveIds = new Set(
-        state.files.filter((f) => !f.isDeleted && f.driveFileId).map((f) => f.driveFileId!)
-      );
-
-      for (const dFile of driveFiles) {
-        if (!existingDriveIds.has(dFile.id)) {
-          try {
-            const downloadedData = await downloadFileFromDrive(token, dFile.id);
-            downloaded++;
-            const newFile: WorkspaceFile = {
-              id: `file-drive-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              projectId: state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026',
-              folderId: null,
-              name: dFile.name,
-              mimeType: dFile.mimeType,
-              sizeBytes: dFile.size ? parseInt(dFile.size, 10) : downloadedData.blob.size,
-              dataUrl: downloadedData.dataUrl,
-              extractedText: '',
-              ocrStatus: 'completed',
-              driveFileId: dFile.id,
-              driveWebViewLink: dFile.webViewLink,
-              driveSyncStatus: 'synced',
-              isDeleted: false,
-              createdAt: dFile.createdTime || new Date().toISOString(),
-              updatedAt: dFile.modifiedTime || new Date().toISOString(),
-            };
-
-            setState((prev) => ({
-              ...prev,
-              files: [newFile, ...prev.files],
-            }));
-          } catch (dErr: any) {
-            errors.push(`${dFile.name}: ${dErr?.message || 'Download error'}`);
-          }
-        }
-      }
-    } catch (err: any) {
-      errors.push(err?.message || 'Sync failed.');
-    }
-
-    return { uploaded, downloaded, errors };
-  }, [state.files, state.projects, state.settings.googleAccount]);
 
   const testFirestore = useCallback(async () => {
     if (!state.settings.firebaseConfig.projectId || !state.settings.firebaseConfig.apiKey) {
@@ -2312,57 +3026,99 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     const res = await pullAllWorkspaceFromFirestore(state.settings.firebaseConfig);
     if (res.success && res.data) {
-      const remote = res.data;
-      setState((prev) => {
-        let mergedPages = [...prev.pages];
-        if (remote.pages && remote.pages.length > 0) {
-          const pageMap = new Map<string, PageDocument>(prev.pages.map((p) => [p.id, p]));
-          for (const remPage of remote.pages) {
-            const locPage = pageMap.get(remPage.id);
-            if (!locPage) {
-              pageMap.set(remPage.id, remPage);
-            } else {
-              pageMap.set(remPage.id, resolvePageConflict(locPage, remPage));
-            }
-          }
-          mergedPages = Array.from(pageMap.values());
-        }
-
-        let mergedTasks = [...prev.tasks];
-        if (remote.tasks && remote.tasks.length > 0) {
-          const taskMap = new Map<string, Task>(prev.tasks.map((t) => [t.id, t]));
-          for (const remTask of remote.tasks) {
-            const locTask = taskMap.get(remTask.id);
-            if (!locTask) {
-              taskMap.set(remTask.id, remTask);
-            } else {
-              taskMap.set(remTask.id, resolveTaskConflict(locTask, remTask));
-            }
-          }
-          mergedTasks = Array.from(taskMap.values());
-        }
-
-        return {
-          ...prev,
-          projects: remote.projects && remote.projects.length > 0 ? remote.projects : prev.projects,
-          subfolders: remote.subfolders && remote.subfolders.length > 0 ? remote.subfolders : prev.subfolders,
-          tasks: mergedTasks,
-          pages: mergedPages,
-          files: remote.files && remote.files.length > 0 ? remote.files : prev.files,
-          canvases: remote.canvases && remote.canvases.length > 0 ? remote.canvases : prev.canvases,
-          meetings: remote.meetings && remote.meetings.length > 0 ? remote.meetings : prev.meetings,
-          routines: remote.routines && remote.routines.length > 0 ? remote.routines : prev.routines,
-          usageStats: {
-            ...prev.usageStats,
-            readsToday: prev.usageStats.readsToday + res.readsCount,
-            lastSyncedAt: new Date().toISOString(),
-            syncState: 'synced',
-          },
-        };
-      });
+      setState((prev) => ({
+        ...mergeWorkspaceWithRemote(prev, res.data!),
+        usageStats: {
+          ...prev.usageStats,
+          readsToday: prev.usageStats.readsToday + res.readsCount,
+          lastSyncedAt: new Date().toISOString(),
+          syncState: 'synced',
+        },
+      }));
     }
     return { success: res.success, readsCount: res.readsCount, error: res.error };
   }, [state.settings.firebaseConfig]);
+
+  const connectAndSyncFirestore = useCallback(
+    async (overrideConfig?: Partial<AppSettings['firebaseConfig']>) => {
+      const targetConfig = {
+        ...state.settings.firebaseConfig,
+        ...overrideConfig,
+      };
+      if (!targetConfig.projectId?.trim() || !targetConfig.apiKey?.trim()) {
+        return {
+          success: false,
+          readsCount: 0,
+          writesCount: 0,
+          error: 'Please enter both your Firebase Project ID and Web API Key.',
+        };
+      }
+
+      const testRes = await testFirestoreConnection(targetConfig);
+      if (!testRes.success) {
+        updateSettings({
+          firebaseConfig: {
+            ...targetConfig,
+            connected: false,
+          },
+        });
+        return {
+          success: false,
+          readsCount: 0,
+          writesCount: 0,
+          error: testRes.error,
+        };
+      }
+
+      const connectedConfig = {
+        ...targetConfig,
+        enabled: true,
+        connected: true,
+        lastTestedAt: new Date().toISOString(),
+      };
+
+      // 1. Pull & merge any existing cloud data first
+      const pullRes = await pullAllWorkspaceFromFirestore(connectedConfig);
+      const mergedState =
+        pullRes.success && pullRes.data
+          ? mergeWorkspaceWithRemote(state, pullRes.data)
+          : state;
+
+      // 2. Push the merged workspace so local data is immediately saved in Firestore
+      const pushRes = await pushFullWorkspaceToFirestore(connectedConfig, mergedState);
+
+      setState((prev) => {
+        const nextMerged =
+          pullRes.success && pullRes.data
+            ? mergeWorkspaceWithRemote(prev, pullRes.data)
+            : prev;
+        return {
+          ...nextMerged,
+          settings: {
+            ...nextMerged.settings,
+            firebaseConfig: connectedConfig,
+          },
+          usageStats: {
+            ...nextMerged.usageStats,
+            readsToday: nextMerged.usageStats.readsToday + pullRes.readsCount,
+            writesToday: nextMerged.usageStats.writesToday + pushRes.writesCount,
+            pendingBatchWrites: 0,
+            lastSyncedAt: pushRes.success ? new Date().toISOString() : nextMerged.usageStats.lastSyncedAt,
+            syncState: pushRes.success ? 'synced' : 'offline',
+          },
+        };
+      });
+
+      return {
+        success: pushRes.success,
+        latencyMs: testRes.latencyMs,
+        readsCount: pullRes.readsCount,
+        writesCount: pushRes.writesCount,
+        error: pushRes.error || pullRes.error,
+      };
+    },
+    [state, updateSettings]
+  );
 
   const navigateToItem = useCallback(
     (itemType: string, itemId: string, projectId?: string) => {
@@ -2466,6 +3222,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       restorePageVersion,
       deletePageToTrash,
       uploadWorkspaceFile,
+      renameWorkspaceFile,
+      hydrateFileFromDrive,
       deleteFileToTrash,
       createCanvas,
       updateCanvas,
@@ -2486,6 +3244,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteRoutine,
       executeRoutineNow,
       extractTaskFromGmailMessage,
+      deleteGmailMessage,
+      restoreDismissedGmailMessages,
+      syncGmailMessages,
+      syncGoogleCalendarEvents,
+      createCalendarEvent,
+      deleteCalendarEvent,
       restoreTrashItem,
       permanentlyPurgeTrashItem,
       updateSettings,
@@ -2495,6 +3259,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       testGoogleDrive,
       syncDriveFiles,
       testFirestore,
+      connectAndSyncFirestore,
       pushWorkspaceToFirestore,
       pullWorkspaceFromFirestore,
     }),
@@ -2530,6 +3295,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       restorePageVersion,
       deletePageToTrash,
       uploadWorkspaceFile,
+      renameWorkspaceFile,
+      hydrateFileFromDrive,
       deleteFileToTrash,
       createCanvas,
       updateCanvas,
@@ -2550,6 +3317,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteRoutine,
       executeRoutineNow,
       extractTaskFromGmailMessage,
+      deleteGmailMessage,
+      restoreDismissedGmailMessages,
+      syncGmailMessages,
+      syncGoogleCalendarEvents,
+      createCalendarEvent,
+      deleteCalendarEvent,
       restoreTrashItem,
       permanentlyPurgeTrashItem,
       updateSettings,
@@ -2559,6 +3332,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       testGoogleDrive,
       syncDriveFiles,
       testFirestore,
+      connectAndSyncFirestore,
       pushWorkspaceToFirestore,
       pullWorkspaceFromFirestore,
     ]

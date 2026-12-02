@@ -377,6 +377,12 @@ export interface CalendarEvent {
   endIso: string;
   allDay?: boolean;
   location?: string;
+  color?: string;
+  colorId?: string;
+  calendarId?: string;
+  calendarName?: string;
+  htmlLink?: string;
+  createdInApp?: boolean;
   source: 'google_calendar' | 'memory_hub_task';
   linkedTaskId?: string;
 }
@@ -481,6 +487,7 @@ export interface AppSettings {
     // FR-9.2: Strictly limit which labels and senders the app & agent may ever read
     allowedLabels: string[];
     allowedSenders: string[];
+    dismissedGmailIds?: string[];
   };
   audioRetention: 'keep_forever' | '30_days' | '90_days' | 'delete_after_summary'; // Open Decision #8
   firebaseConfig: {

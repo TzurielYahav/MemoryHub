@@ -29,6 +29,8 @@ import {
   GripVertical,
   PanelLeftClose,
   PanelLeftOpen,
+  Loader2,
+  Pencil,
 } from 'lucide-react';
 import { PriorityLevel, Project } from '../types/domain';
 import { useWorkspace, ActiveProjectFile } from '../context/WorkspaceContext';
@@ -40,6 +42,8 @@ import { FilesAndOcrView } from './FilesAndOcrView';
 
 interface ProjectWorkspaceIdeViewProps {
   project: Project;
+  isMainSidebarCollapsed?: boolean;
+  onShowMainSidebar?: () => void;
 }
 
 interface FolderMenuState {
@@ -49,8 +53,34 @@ interface FolderMenuState {
   y: number;
 }
 
+function getFileTypeBadge(fileName: string, mimeType?: string): string {
+  const extMatch = fileName.trim().match(/\.([a-zA-Z0-9]{1,5})$/);
+  if (extMatch && extMatch[1]) {
+    return extMatch[1].toUpperCase();
+  }
+  const mime = (mimeType || '').toLowerCase();
+  if (!mime) return 'FILE';
+  if (mime === 'application/pdf') return 'PDF';
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'JPG';
+  if (mime === 'image/svg+xml') return 'SVG';
+  if (mime === 'text/plain') return 'TXT';
+  if (mime === 'text/markdown') return 'MD';
+  if (mime === 'text/csv') return 'CSV';
+  if (mime === 'application/json') return 'JSON';
+  if (mime.includes('wordprocessingml')) return 'DOCX';
+  if (mime.includes('spreadsheetml')) return 'XLSX';
+  if (mime.includes('presentationml')) return 'PPTX';
+  const subtype = mime.split('/')[1]?.split('+')[0]?.replace(/^x-/, '');
+  if (subtype && subtype.length <= 5 && /^[a-z0-9]+$/.test(subtype)) {
+    return subtype.toUpperCase();
+  }
+  return 'FILE';
+}
+
 export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = ({
   project,
+  isMainSidebarCollapsed = false,
+  onShowMainSidebar,
 }) => {
   const {
     state,
@@ -69,11 +99,15 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     toggleTaskCompletion,
     deleteTaskToTrash,
     createPage,
+    updatePage,
     deletePageToTrash,
     createCanvas,
+    updateCanvas,
     deleteCanvasToTrash,
+    updateMeetingNote,
     deleteMeetingToTrash,
     uploadWorkspaceFile,
+    renameWorkspaceFile,
     deleteFileToTrash,
     reorderProjectItems,
     navigateToItem,
@@ -100,8 +134,21 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [isRootCollapsed, setIsRootCollapsed] = useState(false);
   const [folderMenu, setFolderMenu] = useState<FolderMenuState | null>(null);
+  const [fileContextMenu, setFileContextMenu] = useState<{
+    itemType: 'page' | 'canvas' | 'meeting' | 'file';
+    id: string;
+    title: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renamingItem, setRenamingItem] = useState<{
+    itemType: 'page' | 'canvas' | 'meeting' | 'file';
+    id: string;
+    value: string;
+  } | null>(null);
   const [uploadTargetFolderId, setUploadTargetFolderId] = useState<string | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const rightPaneScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Drag-and-drop rearranging state for files & folders in the tree
   const [draggedTreeItem, setDraggedTreeItem] = useState<{
@@ -114,13 +161,33 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     position: 'before' | 'after' | 'inside-folder';
   } | null>(null);
 
-  // Close context/plus menu when clicking outside
+  // Close context/plus menus when clicking outside
   useEffect(() => {
-    if (!folderMenu) return;
-    const handleClickOutside = () => setFolderMenu(null);
+    if (!folderMenu && !fileContextMenu) return;
+    const handleClickOutside = () => {
+      setFolderMenu(null);
+      setFileContextMenu(null);
+    };
     window.addEventListener('click', handleClickOutside);
     return () => window.removeEventListener('click', handleClickOutside);
-  }, [folderMenu]);
+  }, [folderMenu, fileContextMenu]);
+
+  const commitInlineRename = () => {
+    if (!renamingItem) return;
+    const trimmed = renamingItem.value.trim();
+    if (trimmed) {
+      if (renamingItem.itemType === 'page') {
+        updatePage(renamingItem.id, { title: trimmed });
+      } else if (renamingItem.itemType === 'canvas') {
+        updateCanvas(renamingItem.id, { title: trimmed });
+      } else if (renamingItem.itemType === 'meeting') {
+        updateMeetingNote(renamingItem.id, { title: trimmed });
+      } else if (renamingItem.itemType === 'file') {
+        renameWorkspaceFile(renamingItem.id, trimmed);
+      }
+    }
+    setRenamingItem(null);
+  };
 
   // Project items
   const projectSubfolders = useMemo(
@@ -201,6 +268,13 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     projectMeetings,
     projectFiles,
   ]);
+
+  // Reset only the right viewer pane's scroll position when switching files (left hierarchy stays fixed)
+  useEffect(() => {
+    if (rightPaneScrollRef.current) {
+      rightPaneScrollRef.current.scrollTop = 0;
+    }
+  }, [resolvedActiveFile?.type, resolvedActiveFile?.id]);
 
   // Filtered tasks for this project
   const projectTasks = useMemo(() => {
@@ -342,16 +416,22 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    for (let i = 0; i < files.length; i++) {
-      const created = await uploadWorkspaceFile(
-        files[i],
-        project.id,
-        uploadTargetFolderId
-      );
-      setSelectedFileId(created.id);
-      setActiveProjectFile({ type: 'file', id: created.id });
-    }
+    const fileList = Array.from(files);
     e.target.value = '';
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      // Immediately create the file in the hierarchy and open it with its loading screen
+      await uploadWorkspaceFile(
+        f,
+        project.id,
+        uploadTargetFolderId,
+        null,
+        (placeholder) => {
+          setSelectedFileId(placeholder.id);
+          setActiveProjectFile({ type: 'file', id: placeholder.id });
+        }
+      );
+    }
   };
 
   const selectFileNode = (type: ActiveProjectFile['type'], id: string, folderId: string | null) => {
@@ -373,6 +453,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
       folderId: string | null;
       order: number;
       mimeType?: string;
+      isSyncing?: boolean;
     }> = [];
 
     projectPages
@@ -421,6 +502,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
           folderId: f.folderId ?? null,
           order: typeof f.order === 'number' ? f.order : 3000 + idx * 10,
           mimeType: f.mimeType,
+          isSyncing: f.driveSyncStatus === 'syncing',
         });
       });
 
@@ -590,12 +672,15 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               ? 'CANVAS'
               : item.itemType === 'meeting'
               ? 'MEETING'
-              : 'FILE';
+              : getFileTypeBadge(item.title, item.mimeType);
+
+          const isRenamingThis =
+            renamingItem?.itemType === item.itemType && renamingItem?.id === item.id;
 
           return (
             <div
               key={itemKey}
-              draggable={true}
+              draggable={!isRenamingThis}
               onDragStart={(e) => {
                 const payload = {
                   itemType: item.itemType,
@@ -647,8 +732,23 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                 )
               }
               style={{ paddingInlineStart: `${indentPx}px` }}
-              onClick={() => selectFileNode(item.itemType, item.id, item.folderId)}
-              title={`${item.title} — Drag to rearrange order or move between folders`}
+              onClick={() => {
+                if (renamingItem?.itemType === item.itemType && renamingItem?.id === item.id) return;
+                selectFileNode(item.itemType, item.id, item.folderId);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setFolderMenu(null);
+                setFileContextMenu({
+                  itemType: item.itemType,
+                  id: item.id,
+                  title: item.title,
+                  x: Math.min(e.clientX, window.innerWidth - 200),
+                  y: Math.min(e.clientY, window.innerHeight - 130),
+                });
+              }}
+              title={`${item.title} — Drag to rearrange • Right-click to rename`}
               className={`group relative flex items-center justify-between gap-1.5 pe-2 py-1.5 rounded-lg text-xs cursor-grab active:cursor-grabbing transition ${
                 isSelected
                   ? 'bg-indigo-600 text-white font-semibold shadow-2xs'
@@ -657,7 +757,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                 isDropAfter ? 'border-b-2 border-indigo-500' : ''
               }`}
             >
-              <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
                 <GripVertical
                   className={`w-3 h-3 shrink-0 opacity-0 group-hover:opacity-60 transition ${
                     isSelected ? 'text-indigo-200' : 'text-slate-400'
@@ -685,7 +785,13 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                   />
                 )}
                 {item.itemType === 'file' &&
-                  (isImg ? (
+                  (item.isSyncing ? (
+                    <Loader2
+                      className={`w-3.5 h-3.5 shrink-0 animate-spin ${
+                        isSelected ? 'text-white' : 'text-indigo-500'
+                      }`}
+                    />
+                  ) : isImg ? (
                     <ImageIcon
                       className={`w-3.5 h-3.5 shrink-0 ${
                         isSelected ? 'text-white' : 'text-amber-500'
@@ -698,13 +804,35 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                       }`}
                     />
                   ))}
-                <span
-                  dir={detectTextDirection(item.title)}
-                  className="truncate"
-                  title={item.title}
-                >
-                  {item.title}
-                </span>
+                {renamingItem?.itemType === item.itemType && renamingItem?.id === item.id ? (
+                  <input
+                    autoFocus
+                    type="text"
+                    value={renamingItem.value}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setRenamingItem({ ...renamingItem, value: e.target.value })
+                    }
+                    onBlur={commitInlineRename}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        commitInlineRename();
+                      } else if (e.key === 'Escape') {
+                        setRenamingItem(null);
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 text-slate-900 dark:text-white border border-indigo-400 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                ) : (
+                  <span
+                    dir={detectTextDirection(item.title)}
+                    className="truncate"
+                    title={item.title}
+                  >
+                    {item.title}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-1 shrink-0">
                 <span
@@ -881,7 +1009,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
   };
 
   return (
-    <div className={`space-y-4 mx-auto ${isProjectSidebarCollapsed ? 'w-full' : 'max-w-[1600px]'}`}>
+    <div className="flex flex-col w-full lg:h-full">
       {/* Hidden File Upload Input triggered from Folder '+' or Right-Click Menu */}
       <input
         ref={fileUploadInputRef}
@@ -891,13 +1019,23 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
         className="hidden"
       />
 
-      {/* Compact Project Header Strip */}
-      <div className="px-4 py-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
-        <div className="flex items-center gap-3 min-w-0">
+      {/* Top Project Header Bar (promoted to uppermost app bar slot for maximum workspace height) */}
+      <header className="h-14 px-5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 sticky top-0 z-20">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {isMainSidebarCollapsed && onShowMainSidebar && (
+            <button
+              type="button"
+              onClick={onShowMainSidebar}
+              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+              title="Show Main Navigation Sidebar"
+            >
+              <PanelLeftOpen className="w-4 h-4 text-indigo-600" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setIsProjectSidebarCollapsed((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition shrink-0 ${
               isProjectSidebarCollapsed
                 ? 'border-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
                 : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -920,30 +1058,32 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               </>
             )}
           </button>
-          <span className="text-2xl">{project.icon}</span>
+          <span className="text-xl shrink-0">{project.icon}</span>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2
                 dir={detectTextDirection(project.name)}
-                className="text-base font-extrabold text-slate-900 dark:text-white truncate"
+                className="text-sm font-extrabold text-slate-900 dark:text-white truncate"
               >
                 {project.name}
               </h2>
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 font-medium">
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 font-medium shrink-0">
                 {openTasksCount} tasks • {totalFilesCount} files
               </span>
             </div>
-            <p
-              dir={detectTextDirection(project.description)}
-              className="text-xs text-slate-500 truncate"
-            >
-              {project.description}
-            </p>
+            {project.description && (
+              <p
+                dir={detectTextDirection(project.description)}
+                className="text-[11px] text-slate-500 truncate hidden sm:block"
+              >
+                {project.description}
+              </p>
+            )}
           </div>
         </div>
 
         {/* Project Privacy & Delete Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() =>
               updateProject(project.id, {
@@ -960,12 +1100,12 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             {project.excludeFromAgent ? (
               <>
                 <Lock className="w-3.5 h-3.5" />
-                <span>Excluded from AI Agent</span>
+                <span className="hidden sm:inline">Excluded from AI Agent</span>
               </>
             ) : (
               <>
                 <Unlock className="w-3.5 h-3.5" />
-                <span>AI Agent Allowed</span>
+                <span className="hidden sm:inline">AI Agent Allowed</span>
               </>
             )}
           </button>
@@ -978,24 +1118,36 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
-      </div>
+      </header>
 
       {/* =======================================================================
           MAIN TWO-COLUMN IDE PROJECT WORKSPACE LAYOUT:
-          - Left Column (lg:col-span-4 xl:col-span-3):
+          - Left Column (lg:col-span-4 xl:col-span-3): Unscrollable container
               1) Top: Project Task List (distinct from files)
-              2) Under it: Collapsible IDE Folder & File Tree
+              2) Under it: Collapsible IDE Folder & File Tree (fills remaining height)
           - Right Column (lg:col-span-8 xl:col-span-9):
-              Big File Display View (without any top sub-tab bar)
+              Big File Display View (independently scrollable)
          ======================================================================= */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* LEFT COLUMN: TASKS LIST (TOP) + FOLDERS & FILES TREE (BOTTOM) */}
+      <div className="flex-1 min-h-0 p-4">
+      <div
+        className={`grid grid-cols-1 lg:grid-cols-12 gap-4 items-start lg:items-stretch h-full mx-auto ${
+          isProjectSidebarCollapsed ? 'w-full' : 'max-w-[1600px]'
+        }`}
+      >
+        {/* LEFT COLUMN: TASKS LIST (TOP) + FOLDERS & FILES TREE (BOTTOM) — UNSCROLLABLE */}
         {!isProjectSidebarCollapsed && (
-          <div className="lg:col-span-4 xl:col-span-3 space-y-4">
+          <div
+            style={{ overflowAnchor: 'none' }}
+            className="lg:col-span-4 xl:col-span-3 flex flex-col gap-3 lg:h-full lg:overflow-hidden"
+          >
           {/* -------------------------------------------------------------------
               1. TOP PANEL: PROJECT TASK LIST
              ------------------------------------------------------------------- */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs overflow-hidden">
+          <div
+            className={`bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs flex flex-col overflow-hidden shrink-0 ${
+              isTasksSectionCollapsed ? '' : 'lg:max-h-[42%]'
+            }`}
+          >
             {/* Tasks Panel Header */}
             <div className="px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <button
@@ -1042,9 +1194,9 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             </div>
 
             {!isTasksSectionCollapsed && (
-              <div className="p-3 space-y-2.5">
+              <div className="p-3 flex flex-col gap-2.5 min-h-0 flex-1 overflow-hidden">
                 {/* Quick Add Task Form */}
-                <form onSubmit={handleQuickAddTask} className="space-y-1.5">
+                <form onSubmit={handleQuickAddTask} className="space-y-1.5 shrink-0">
                   <div className="flex items-center gap-1.5">
                     <input
                       type="text"
@@ -1093,8 +1245,8 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                   )}
                 </form>
 
-                {/* Scrollable Project Tasks List */}
-                <div className="space-y-1.5 max-h-64 overflow-y-auto pe-0.5">
+                {/* Project Tasks List */}
+                <div className="space-y-1.5 flex-1 min-h-0 overflow-y-auto pe-0.5">
                   {projectTasks.length === 0 ? (
                     <p className="text-center py-4 text-xs text-slate-400">
                       No tasks in "{taskFilter}" view.
@@ -1243,11 +1395,11 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
           {/* -------------------------------------------------------------------
               2. BOTTOM PANEL (UNDER TASK LIST): IDE FOLDERS & FILES TREE
              ------------------------------------------------------------------- */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs overflow-hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs flex flex-col overflow-hidden lg:flex-1 lg:min-h-0">
             {/* Folder Explorer Header */}
             <div
               onContextMenu={(e) => openFolderActionMenu(e, null, `${project.name} (Root)`)}
-              className="px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between select-none"
+              className="px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between select-none shrink-0"
             >
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
                 <FolderTree className="w-3.5 h-3.5 text-amber-500" />
@@ -1279,7 +1431,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             </div>
 
             {/* IDE Tree Body */}
-            <div className="p-2.5 space-y-1 max-h-[520px] overflow-y-auto">
+            <div className="p-2.5 space-y-1 flex-1 min-h-0 overflow-y-auto">
               {/* Root Project Folder Node */}
               <div
                 onDragOver={(e) => {
@@ -1347,7 +1499,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               )}
 
               <p className="pt-2 px-2 text-[10px] text-slate-400 dark:text-slate-500">
-                💡 Right-click any folder or click <kbd className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">+</kbd> to add a Page, Canvas, Meeting, File, or Subfolder.
+                💡 Right-click a folder to add items, or right-click any file to rename it.
               </p>
             </div>
           </div>
@@ -1358,11 +1510,13 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             RIGHT COLUMN: BIG UNIFIED FILE DISPLAY & EDITOR VIEW (NO TOP BAR)
            ===================================================================== */}
         <div
+          ref={rightPaneScrollRef}
+          style={{ overflowAnchor: 'none' }}
           className={`${
             isProjectSidebarCollapsed
               ? 'lg:col-span-12'
               : 'lg:col-span-8 xl:col-span-9'
-          } min-w-0`}
+          } min-w-0 lg:h-full lg:overflow-y-auto lg:pe-1`}
         >
           {resolvedActiveFile ? (
             <>
@@ -1457,6 +1611,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
           )}
         </div>
       </div>
+      </div>
 
       {/* =======================================================================
           FLOATING RIGHT-CLICK / '+' MENU TO ADD NEW FILE OF EACH TYPE
@@ -1515,7 +1670,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             <Upload className="w-4 h-4 text-sky-600 shrink-0" />
             <div className="text-start">
               <div className="font-semibold">Upload File (PDF / Image)</div>
-              <div className="text-[10px] text-slate-400">Drive sync & Bilingual OCR</div>
+              <div className="text-[10px] text-slate-400">Google Drive sync & native viewer</div>
             </div>
           </button>
 
@@ -1531,6 +1686,50 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               <div className="font-semibold">New Subfolder</div>
               <div className="text-[10px] text-slate-400">Nested folder inside tree</div>
             </div>
+          </button>
+        </div>
+      )}
+
+      {/* =======================================================================
+          FLOATING RIGHT-CLICK MENU FOR FILE ITEMS IN THE HIERARCHY (RENAME / DELETE)
+         ======================================================================= */}
+      {fileContextMenu && (
+        <div
+          style={{ top: fileContextMenu.y, left: fileContextMenu.x }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl p-1.5 space-y-0.5 text-xs animate-in fade-in zoom-in-95 duration-100"
+        >
+          <div className="px-2.5 py-1 border-b border-slate-100 dark:border-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-400 truncate">
+            {fileContextMenu.title}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setRenamingItem({
+                itemType: fileContextMenu.itemType,
+                id: fileContextMenu.id,
+                value: fileContextMenu.title,
+              });
+              setFileContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-slate-700 dark:text-slate-200 font-medium transition"
+          >
+            <Pencil className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span>Rename</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (fileContextMenu.itemType === 'page') deletePageToTrash(fileContextMenu.id);
+              else if (fileContextMenu.itemType === 'canvas') deleteCanvasToTrash(fileContextMenu.id);
+              else if (fileContextMenu.itemType === 'meeting') deleteMeetingToTrash(fileContextMenu.id);
+              else if (fileContextMenu.itemType === 'file') deleteFileToTrash(fileContextMenu.id);
+              setFileContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-rose-50 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 font-medium transition"
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Move to Trash</span>
           </button>
         </div>
       )}

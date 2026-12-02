@@ -122,13 +122,55 @@ export async function fetchGoogleUserProfile(accessToken: string): Promise<Googl
 }
 
 /**
+ * Extracts a Google OAuth 2.0 Web Client ID from either:
+ * - a plain Client ID string (`123456-abc.apps.googleusercontent.com`),
+ * - a pasted Google Cloud Console JSON credentials file (`{ "web": { "client_id": "..." } }`), or
+ * - any pasted snippet containing an `.apps.googleusercontent.com` client ID.
+ */
+export function extractGoogleClientId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1. Try JSON format (downloaded client_secret_*.json from Google Cloud Console)
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const candidate =
+        parsed?.web?.client_id ||
+        parsed?.installed?.client_id ||
+        parsed?.client_id ||
+        parsed?.clientId;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    } catch {
+      // Fall through to regex extraction
+    }
+  }
+
+  // 2. Regex match standard Google OAuth Client ID pattern
+  const match = trimmed.match(/([0-9]+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com)/);
+  if (match && match[1]) {
+    return match[1].trim();
+  }
+
+  // 3. Fallback: if it looks like a single token without whitespace, return it as-is
+  if (!/\s/.test(trimmed) && trimmed.includes('.googleusercontent.com')) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+/**
  * Triggers Google Sign-In using Google Identity Services Token Client
  */
 export async function signInWithGoogleOAuth(
   clientId: string,
   customScopes?: string[]
 ): Promise<GoogleSignInResult> {
-  if (!clientId || clientId.trim() === '') {
+  const cleanClientId = extractGoogleClientId(clientId) || clientId?.trim();
+  if (!cleanClientId) {
     return {
       success: false,
       error: 'Google Client ID is missing. Please enter your OAuth 2.0 Web Client ID in Settings.',
@@ -150,14 +192,19 @@ export async function signInWithGoogleOAuth(
     return new Promise((resolve) => {
       try {
         const client = window.google!.accounts.oauth2.initTokenClient({
-          client_id: clientId.trim(),
+          client_id: cleanClientId,
           scope: scopeList,
           prompt: 'consent',
           callback: async (response) => {
             if (response.error) {
+              let friendly = `Google authorization failed: ${response.error}`;
+              if (response.error === 'access_denied') {
+                friendly =
+                  'Google Sign-In was denied. If your OAuth app is in Testing mode, add your email under Google Cloud Console → Google Auth Platform / OAuth consent screen → Test users.';
+              }
               resolve({
                 success: false,
-                error: `Google authorization failed: ${response.error}`,
+                error: friendly,
               });
               return;
             }
@@ -199,10 +246,19 @@ export async function signInWithGoogleOAuth(
               });
             }
           },
-          error_callback: (err) => {
+          error_callback: (err: any) => {
+            const errType = err?.type || '';
+            let friendly =
+              typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err);
+            if (errType === 'popup_closed') {
+              friendly = 'Google sign-in popup was closed before finishing. Please try again.';
+            } else if (errType === 'popup_failed_to_open') {
+              friendly =
+                'Google sign-in popup was blocked by your browser. Please allow popups for this site and click Connect again.';
+            }
             resolve({
               success: false,
-              error: typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err),
+              error: friendly,
             });
           },
         });

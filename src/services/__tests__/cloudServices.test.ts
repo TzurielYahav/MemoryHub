@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { GOOGLE_SCOPES } from '../googleAuthService';
+import { extractGoogleClientId, GOOGLE_SCOPES } from '../googleAuthService';
 import { dataUrlToBlob, blobToDataUrl } from '../googleDriveService';
-import { sanitizePayloadForFirestore } from '../firestoreSyncService';
+import { hydrateFromFirestore, sanitizePayloadForFirestore } from '../firestoreSyncService';
+import { buildGmailAllowlistQuery } from '../googleWorkspaceService';
 
 describe('Google Authentication & Scopes', () => {
   it('includes required Drive, Calendar, and Gmail scopes according to PRD', () => {
@@ -12,6 +13,28 @@ describe('Google Authentication & Scopes', () => {
     expect(GOOGLE_SCOPES).toContain('https://www.googleapis.com/auth/gmail.readonly');
     expect(GOOGLE_SCOPES).toContain('openid');
     expect(GOOGLE_SCOPES).toContain('https://www.googleapis.com/auth/userinfo.email');
+  });
+
+  it('extracts Google Web Client ID from plain strings or pasted OAuth JSON', () => {
+    const plain = '1234567890-abcDef123.apps.googleusercontent.com';
+    expect(extractGoogleClientId(plain)).toBe(plain);
+
+    const oauthJson = JSON.stringify({
+      web: {
+        client_id: '987654321-xyz789.apps.googleusercontent.com',
+        project_id: 'memoryhub',
+      },
+    });
+    expect(extractGoogleClientId(oauthJson)).toBe('987654321-xyz789.apps.googleusercontent.com');
+    expect(extractGoogleClientId('')).toBeNull();
+  });
+
+  it('builds strict Gmail allowlist search queries from allowed labels and senders', () => {
+    expect(buildGmailAllowlistQuery([], [])).toBe('');
+    expect(buildGmailAllowlistQuery(['MemoryHub'], [])).toBe('label:"MemoryHub"');
+    expect(
+      buildGmailAllowlistQuery(['Work', 'MemoryHub'], ['boss@company.com', '*@client.io'])
+    ).toBe('(label:"Work" OR label:"MemoryHub" OR from:boss@company.com OR from:client.io)');
   });
 });
 
@@ -62,5 +85,59 @@ describe('Firebase Firestore Spark Free-Tier Discipline (PRD Section 6.4)', () =
     expect(sanitized.audioDataUrl).toBeUndefined();
     expect(sanitized.summary).toBe('Discussed goals');
     expect(sanitized.driveAudioFileId).toBe('drive-audio-777');
+  });
+
+  it('recursively strips undefined fields so Firestore batch writes do not throw', () => {
+    const taskPayload = {
+      id: 'task-1',
+      title: 'Test task',
+      dueDate: undefined,
+      meta: {
+        tag: 'work',
+        notes: undefined,
+      },
+      items: ['a', undefined, 'b'],
+    };
+
+    const sanitized = sanitizePayloadForFirestore('tasks', taskPayload);
+    expect('dueDate' in sanitized).toBe(false);
+    expect('notes' in sanitized.meta).toBe(false);
+    expect(sanitized.meta.tag).toBe('work');
+    expect(sanitized.items).toEqual(['a', 'b']);
+  });
+
+  it('encodes nested arrays (like page table rows) for Firestore and restores them losslessly', () => {
+    const pagePayload = {
+      id: 'page-table-1',
+      title: 'Architecture Spec',
+      blocks: [
+        {
+          id: 'blk-1',
+          type: 'table',
+          content: '',
+          tableData: {
+            headers: ['Layer', 'Storage'],
+            rows: [
+              ['Projects & Tasks', 'Firestore'],
+              ['Binary Files', 'Google Drive'],
+            ],
+          },
+        },
+      ],
+    };
+
+    const sanitized = sanitizePayloadForFirestore('pages', pagePayload);
+    const encodedRows = sanitized.blocks[0].tableData.rows;
+    // Must not contain direct nested arrays
+    expect(Array.isArray(encodedRows)).toBe(true);
+    expect(Array.isArray(encodedRows[0])).toBe(false);
+    expect(encodedRows[0]).toEqual({
+      __fsNestedArray: true,
+      items: ['Projects & Tasks', 'Firestore'],
+    });
+
+    // Hydrating back must match the original nested array structure
+    const restored = hydrateFromFirestore(sanitized);
+    expect(restored).toEqual(pagePayload);
   });
 });

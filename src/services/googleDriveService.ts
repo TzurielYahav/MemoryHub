@@ -284,6 +284,125 @@ export async function listDriveFolderFiles(
 }
 
 /**
+ * Renames a file in Google Drive
+ */
+export async function renameFileInDrive(
+  accessToken: string,
+  driveFileId: string,
+  newName: string
+): Promise<{ success: boolean; error?: string }> {
+  if (!accessToken || !driveFileId || driveFileId.startsWith('gdrive-') || !newName.trim()) {
+    return { success: false, error: 'Missing access token, file ID, or new name.' };
+  }
+  try {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`;
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: newName.trim() }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      return { success: false, error: `Failed to rename file in Drive (${res.status}): ${errText}` };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error renaming file in Drive.' };
+  }
+}
+
+/**
+ * Moves a file to Google Drive Trash (removes it from /MemoryHub while still allowing Trash restore)
+ */
+export async function trashFileInDrive(
+  accessToken: string,
+  driveFileId: string
+): Promise<{ success: boolean; error?: string }> {
+  if (!accessToken || !driveFileId || driveFileId.startsWith('gdrive-')) {
+    return { success: false, error: 'Missing access token or real Google Drive file ID.' };
+  }
+  try {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`;
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trashed: true }),
+    });
+    if (!res.ok && res.status !== 404) {
+      const errText = await res.text();
+      return { success: false, error: `Failed to trash file in Drive (${res.status}): ${errText}` };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error trashing file in Drive.' };
+  }
+}
+
+/**
+ * Restores a trashed file in Google Drive (when restored from Memory Hub Trash)
+ */
+export async function untrashFileInDrive(
+  accessToken: string,
+  driveFileId: string
+): Promise<{ success: boolean; error?: string }> {
+  if (!accessToken || !driveFileId || driveFileId.startsWith('gdrive-')) {
+    return { success: false, error: 'Missing access token or real Google Drive file ID.' };
+  }
+  try {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`;
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trashed: false }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      return { success: false, error: `Failed to restore file in Drive (${res.status}): ${errText}` };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error restoring file in Drive.' };
+  }
+}
+
+/**
+ * Permanently deletes a file from Google Drive (when purged from Memory Hub Trash)
+ */
+export async function deleteFilePermanentlyFromDrive(
+  accessToken: string,
+  driveFileId: string
+): Promise<{ success: boolean; error?: string }> {
+  if (!accessToken || !driveFileId || driveFileId.startsWith('gdrive-')) {
+    return { success: false, error: 'Missing access token or real Google Drive file ID.' };
+  }
+  try {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`;
+    const res = await fetch(url, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (!res.ok && res.status !== 404) {
+      const errText = await res.text();
+      return { success: false, error: `Failed to delete file from Drive (${res.status}): ${errText}` };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error deleting file from Drive.' };
+  }
+}
+
+/**
  * Checks if the Google Drive connection is working and returns the folder metadata
  */
 export async function testGoogleDriveConnection(

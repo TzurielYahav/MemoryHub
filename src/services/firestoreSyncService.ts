@@ -8,7 +8,7 @@
  * - Supports real-time snapshot listeners for multi-device sync between Windows and Android.
  */
 
-import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
+import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import {
   getFirestore,
   Firestore,
@@ -49,31 +49,37 @@ let activeFirestore: Firestore | null = null;
 let lastConfigHash: string = '';
 
 /**
- * Initializes or reconfigures the Firebase app instance
+ * Initializes or reconfigures the Firebase app instance.
+ * Uses a named app per config hash so updating credentials in Settings takes effect immediately.
  */
 export function getOrInitFirestore(config: FirebaseConfigInput): Firestore | null {
-  if (!config.projectId || !config.apiKey) {
+  const projectId = config.projectId?.trim();
+  const apiKey = config.apiKey?.trim();
+  if (!projectId || !apiKey) {
     return null;
   }
 
-  const configHash = `${config.projectId}:${config.apiKey}:${config.appId || ''}`;
+  const appId = config.appId?.trim() || '';
+  const configHash = `mh_${projectId}_${apiKey.slice(-6)}_${appId.slice(-6)}`;
   if (activeFirestore && lastConfigHash === configHash) {
     return activeFirestore;
   }
 
   try {
-    const existingApps = getApps();
+    const existingApp = getApps().find((a) => a.name === configHash);
     const app =
-      existingApps.length > 0
-        ? getApp()
-        : initializeApp({
-            projectId: config.projectId.trim(),
-            apiKey: config.apiKey.trim(),
-            authDomain: config.authDomain?.trim() || `${config.projectId.trim()}.firebaseapp.com`,
-            storageBucket: config.storageBucket?.trim() || `${config.projectId.trim()}.appspot.com`,
-            messagingSenderId: config.messagingSenderId?.trim(),
-            appId: config.appId?.trim() || `1:${config.projectId.trim()}:web:personal`,
-          });
+      existingApp ||
+      initializeApp(
+        {
+          projectId,
+          apiKey,
+          authDomain: config.authDomain?.trim() || `${projectId}.firebaseapp.com`,
+          storageBucket: config.storageBucket?.trim() || `${projectId}.appspot.com`,
+          messagingSenderId: config.messagingSenderId?.trim() || undefined,
+          appId: appId || `1:${projectId}:web:personal`,
+        },
+        configHash
+      );
 
     activeFirebaseApp = app;
     activeFirestore = getFirestore(app);
@@ -86,8 +92,65 @@ export function getOrInitFirestore(config: FirebaseConfigInput): Firestore | nul
 }
 
 /**
- * Strips heavy binary fields (dataUrl, audioDataUrl) before saving to Firestore,
- * ensuring documents stay tiny (< 10 KB) and well within Spark 1 GiB storage & 1 MB doc limit.
+ * Recursively removes `undefined` values (Firestore throws on `undefined`)
+ * and wraps nested arrays (arrays directly inside arrays, e.g. Page table `rows: string[][]`)
+ * into `{ __fsNestedArray: true, items: [...] }` objects because Firestore does not support nested arrays.
+ */
+function encodeForFirestore(value: unknown, insideArray = false): unknown {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
+
+  if (Array.isArray(value)) {
+    const encodedItems = value
+      .map((item) => encodeForFirestore(item, true))
+      .filter((item) => item !== undefined);
+    if (insideArray) {
+      return { __fsNestedArray: true, items: encodedItems };
+    }
+    return encodedItems;
+  }
+
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) {
+      const cleanedVal = encodeForFirestore(v, false);
+      if (cleanedVal !== undefined) {
+        clean[k] = cleanedVal;
+      }
+    }
+  }
+  return clean;
+}
+
+/**
+ * Restores Firestore documents back to native workspace structures by unwrapping
+ * any `{ __fsNestedArray: true, items: [...] }` wrappers created by `encodeForFirestore`.
+ */
+export function hydrateFromFirestore(value: unknown): any {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => hydrateFromFirestore(item));
+  }
+
+  const obj = value as Record<string, unknown>;
+  if (obj.__fsNestedArray === true && Array.isArray(obj.items)) {
+    return obj.items.map((item) => hydrateFromFirestore(item));
+  }
+
+  const restored: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    restored[k] = hydrateFromFirestore(v);
+  }
+  return restored;
+}
+
+/**
+ * Strips heavy binary fields (dataUrl, audioDataUrl), removes undefined values,
+ * and encodes nested arrays before saving to Firestore,
+ * ensuring documents stay tiny (< 10 KB) and valid under Firestore rules & Spark 1 MB doc limit.
  */
 export function sanitizePayloadForFirestore(collectionName: string, payload: any): any {
   if (!payload || typeof payload !== 'object') return payload;
@@ -102,7 +165,7 @@ export function sanitizePayloadForFirestore(collectionName: string, payload: any
     delete sanitized.audioDataUrl; // Audio is stored in Google Drive
   }
 
-  return sanitized;
+  return encodeForFirestore(sanitized, false);
 }
 
 /**
@@ -195,11 +258,21 @@ export async function testFirestoreConnection(
     const latencyMs = Date.now() - startTime;
     return { success: true, latencyMs };
   } catch (err: any) {
+    const code = err?.code || '';
+    const msg = err?.message || '';
+    let friendlyError =
+      msg ||
+      'Could not connect to Firestore. Please check your Project ID, API Key, and Firestore Security Rules.';
+    if (code === 'permission-denied' || msg.includes('PERMISSION_DENIED') || msg.includes('Missing or insufficient permissions')) {
+      friendlyError =
+        'Permission denied by Firestore Security Rules. In Firebase Console → Firestore Database → Rules, make sure Test Mode (or open read/write rules) is published.';
+    } else if (code === 'not-found' || msg.includes('NOT_FOUND') || msg.includes('database (default) does not exist')) {
+      friendlyError =
+        'Firestore database not found for this Project ID. In Firebase Console → Build → Firestore Database, click "Create database" first.';
+    }
     return {
       success: false,
-      error:
-        err?.message ||
-        'Could not connect to Firestore. Please check your Project ID, API Key, and Firestore Security Rules.',
+      error: friendlyError,
     };
   }
 }
@@ -238,7 +311,7 @@ export async function pullAllWorkspaceFromFirestore(
     for (const colName of collectionsToFetch) {
       const snap = await getDocs(collection(db, colName));
       totalReads += snap.size;
-      const docs = snap.docs.map((d) => d.data());
+      const docs = snap.docs.map((d) => hydrateFromFirestore(d.data()));
 
       switch (colName) {
         case 'projects':
@@ -356,7 +429,7 @@ export function subscribeToFirestoreSync(
       colRef,
       (snapshot) => {
         snapshot.docChanges().forEach((change) => {
-          onRemoteDocChange(change.doc.id, change.doc.data(), change.type);
+          onRemoteDocChange(change.doc.id, hydrateFromFirestore(change.doc.data()), change.type);
         });
       },
       (err) => {

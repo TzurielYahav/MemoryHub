@@ -62,7 +62,6 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
   const [recurrenceFreq, setRecurrenceFreq] = useState<RecurrenceRule['frequency']>('none');
   const [customIntervalDays, setCustomIntervalDays] = useState<number>(3);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  const [syncToCalendar, setSyncToCalendar] = useState<boolean>(false);
   const [targetProjectForNew, setTargetProjectForNew] = useState<string>(
     projectId || state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026'
   );
@@ -150,7 +149,6 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
         intervalDays: recurrenceFreq === 'custom' ? customIntervalDays : undefined,
       },
       tagIds: selectedTags,
-      syncToGoogleCalendar: syncToCalendar,
     });
 
     setTitle('');
@@ -404,17 +402,6 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
               />
             )}
           </label>
-
-          {/* Google Calendar Sync Toggle (FR-8.4) */}
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={syncToCalendar}
-              onChange={(e) => setSyncToCalendar(e.target.checked)}
-              className="rounded text-indigo-600"
-            />
-            <span>{t.tasks.syncCalendar}</span>
-          </label>
         </div>
 
         {/* Color-Coded Tags Selector */}
@@ -633,12 +620,6 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                           </span>
                         )}
 
-                        {task.syncToGoogleCalendar && (
-                          <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300">
-                            📅 Synced to Google Calendar
-                          </span>
-                        )}
-
                         {/* Color-coded Tags */}
                         {taskTags.map((tg) => (
                           <span
@@ -741,19 +722,6 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                             </option>
                           ))}
                       </select>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <label className="flex items-center gap-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!!task.syncToGoogleCalendar}
-                          onChange={(e) =>
-                            updateTask(task.id, { syncToGoogleCalendar: e.target.checked })
-                          }
-                        />
-                        <span>Sync to Google Calendar (FR-8.4)</span>
-                      </label>
                     </div>
                   </div>
                 )}
