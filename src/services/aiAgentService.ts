@@ -25,7 +25,7 @@ import {
   WorkspaceState,
 } from '../types/domain';
 import { isEmailAllowedByPolicy } from './searchEngine';
-import { callGeminiGenerateContent } from './mediaAiService';
+import { callGeminiStreamGenerateContent } from './mediaAiService';
 import { GOOGLE_CALENDAR_EVENT_COLORS } from './googleWorkspaceService';
 import {
   AGENT_TOOL_DEFINITIONS,
@@ -42,23 +42,22 @@ import {
 export { AGENT_TOOL_DEFINITIONS };
 export type { AgentToolExecutors };
 
+export const GEMINI_AGENT_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.5-flash-lite',
+] as const;
+
 export const AVAILABLE_AI_MODELS: Array<{
   provider: AIProviderId;
   modelId: string;
   label: string;
 }> = [
-  { provider: 'gemini', modelId: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Deepest Reasoning)' },
-  { provider: 'gemini', modelId: 'gemini-4-neon', label: 'Gemini 4 Neon (Frontier Fast)' },
-  { provider: 'gemini', modelId: 'gemini-4-argon', label: 'Gemini 4 Argon (Efficient Reasoning)' },
-  { provider: 'gemini', modelId: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (High Speed)' },
-  { provider: 'gemini', modelId: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Agentic 1M)' },
-  { provider: 'gemini', modelId: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Balanced)' },
-  { provider: 'gemini', modelId: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Lightweight)' },
-  { provider: 'gemini', modelId: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview' },
-  { provider: 'gemini', modelId: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
-  { provider: 'gemini', modelId: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-  { provider: 'gemini', modelId: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  { provider: 'gemini', modelId: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+  { provider: 'gemini', modelId: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Default)' },
+  { provider: 'gemini', modelId: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+  { provider: 'gemini', modelId: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+  { provider: 'gemini', modelId: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
   { provider: 'claude', modelId: 'claude-3-7-sonnet-latest', label: 'Anthropic Claude 3.7 Sonnet' },
   { provider: 'claude', modelId: 'claude-3-5-haiku-latest', label: 'Anthropic Claude 3.5 Haiku' },
   { provider: 'openai', modelId: 'gpt-4o', label: 'OpenAI GPT-4o' },
@@ -67,8 +66,12 @@ export const AVAILABLE_AI_MODELS: Array<{
 
 export interface LiveAgentProgress {
   currentLabel: string;
+  diagnosticStatus?: string;
+  startedAt: number;
   planSteps: string[];
   steps: AgentRunStep[];
+  streamingThought?: string;
+  streamingText?: string;
   tokenUsage?: AgentTokenUsage;
 }
 
@@ -131,10 +134,10 @@ export function buildMinimalSystemContext(
       : '(none)';
 
   const openTasksCount = state.tasks.filter(
-    (t) => !t.isDeleted && !t.completed && allowedProjectIds.has(t.projectId)
+    (t) => !t.isDeleted && !t.completed && (!t.projectId || allowedProjectIds.has(t.projectId))
   ).length;
   const completedTasksCount = state.tasks.filter(
-    (t) => !t.isDeleted && t.completed && allowedProjectIds.has(t.projectId)
+    (t) => !t.isDeleted && t.completed && (!t.projectId || allowedProjectIds.has(t.projectId))
   ).length;
   const pagesCount = state.pages.filter(
     (p) => !p.isDeleted && allowedProjectIds.has(p.projectId)
@@ -165,10 +168,10 @@ Current local date/time: ${localTimeStr} (ISO date: ${todayStr}).
 Respond in the same language as the user (Hebrew RTL or English LTR). Keep answers grounded, concise, and helpful.
 
 ORCHESTRATION & SAFETY RULES:
-1. TOOL-FIRST DISCOVERY: Workspace items are NOT dumped into this prompt. Always call \`list_projects\`, \`list_folders\`, \`list_tasks\`, \`list_task_lists_and_tags\`, \`list_events\`, \`list_pages_and_files\`, \`list_meetings\`, \`list_emails\`, \`list_allowed_email_senders\`, \`list_allowed_email_labels\`, \`list_memories\`, or \`search_workspace\` to look up items and discover exact IDs before answering or acting. You can also organize items with \`create_folder\` and \`move_item\`.
-2. PLAN & PARALLEL BATCHING: When a request involves 2+ steps (e.g. gathering context and then creating/editing items), call \`create_plan\` first (you may batch \`create_plan\` alongside read-only \`list_*\`/\`read_*\` calls in the same turn so they run in parallel).
-3. DEEP GROUNDING: Before answering detailed questions about a page, meeting, uploaded PDF/image file, or email, call \`read_page\`, \`read_meeting\`, \`read_file\`, or \`read_email\`.
-4. PAGE DIFF GUARDRAIL: Existing pages are protected by a Diff-Review Guardrail. Always call \`read_page\` first to inspect exact \`blockId\`s, then call \`propose_page_edit\` to present a Before/After Diff Review card for user approval. Use \`create_page\` only for brand-new pages.
+1. TOOL-FIRST DISCOVERY: Workspace items are NOT dumped here. Call \`list_*\` or \`search_workspace\` to discover exact IDs before answering or acting. Organize items with \`create_folder\` and \`move_item\`.
+2. PLAN & PARALLEL BATCHING: For 2+ step requests, call \`create_plan\` first (batch it with read-only \`list_*\`/\`read_*\` calls so they run in parallel).
+3. DEEP GROUNDING: Call \`read_page\`, \`read_canvas\`, \`read_meeting\`, \`read_file\`, or \`read_email\` before answering details or editing.
+4. PAGE & CANVAS REVIEW GUARDRAIL: Creating or editing pages/canvases emits a "Review Changes" preview card for user approval before saving. Always \`read_page\`/\`read_canvas\` before proposing edits. For flowcharts/mindmaps in \`create_canvas\`, include \`connectors\` linking node IDs.
 5. SEPARATE TASKS & EVENTS: Use \`create_task\`/\`edit_task\` for project tasks, and \`create_event\`/\`edit_event\` for Google Calendar events (colorIds: ${colorList}; default 9=Blueberry).
 6. NON-DELETION GUARDRAIL: Never delete items directly. When asked to delete anything, call \`suggest_deletion\` to attach a manual confirmation button.
 7. PERSISTENT MEMORY: When the user states a lasting preference, personal rule, or recurring workflow, call \`save_memory\` so you remember it across future chats.
@@ -285,6 +288,12 @@ function describeRunningTool(name: string, args: Record<string, any>): string {
       return `Creating folder "${String(args.name || '')}"...`;
     case 'move_item':
       return `Moving ${String(args.itemType || 'item')}...`;
+    case 'read_canvas':
+      return 'Reading canvas nodes & connectors...';
+    case 'create_canvas':
+      return `Creating canvas "${String(args.title || '')}"...`;
+    case 'propose_canvas_edit':
+      return 'Preparing visual canvas diff proposal...';
     default:
       return `Running ${name}...`;
   }
@@ -303,6 +312,9 @@ interface RoundTokenDelta {
 
 interface GraphLifecycleCallbacks {
   onRoundStart: (round: number) => void;
+  onDiagnosticStatus?: (status: string) => void;
+  onThoughtDelta?: (delta: string) => void;
+  onTextDelta?: (delta: string) => void;
   onRoundComplete: (info: {
     round: number;
     toolCallNames: string[];
@@ -323,7 +335,8 @@ async function runGeminiGraph(
   recentMessages: AgentMessage[],
   userPrompt: string,
   executeBatch: BatchExecutorFn,
-  lifecycle: GraphLifecycleCallbacks
+  lifecycle: GraphLifecycleCallbacks,
+  signal?: AbortSignal
 ): Promise<{ reply: string; modelUsed: string; error?: string }> {
   const contents: any[] = recentMessages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
@@ -344,6 +357,10 @@ async function runGeminiGraph(
   let usedModel = modelId;
 
   for (let round = 0; round < MAX_GRAPH_ROUNDS; round++) {
+    if (signal?.aborted) {
+      return { reply: '', modelUsed: usedModel, error: 'Request cancelled by user.' };
+    }
+
     lifecycle.onRoundStart(round);
 
     const generationConfig: Record<string, any> = { temperature: 0.2 };
@@ -351,7 +368,7 @@ async function runGeminiGraph(
       generationConfig.thinkingConfig = { includeThoughts: true };
     }
 
-    const res = await callGeminiGenerateContent(
+    const res = await callGeminiStreamGenerateContent(
       apiKey,
       {
         systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -359,7 +376,14 @@ async function runGeminiGraph(
         tools,
         generationConfig,
       },
-      modelId
+      modelId,
+      {
+        signal,
+        timeoutMs: 45000,
+        onStatus: (status) => lifecycle.onDiagnosticStatus?.(status),
+        onThoughtDelta: (delta) => lifecycle.onThoughtDelta?.(delta),
+        onTextDelta: (delta) => lifecycle.onTextDelta?.(delta),
+      }
     );
 
     if (!res.ok || !res.data) {
@@ -670,7 +694,8 @@ export async function runAgentTurn(
   scopeProjectId: string | null,
   executors: AgentToolExecutors,
   conversation?: AgentConversation,
-  onProgress?: (progress: LiveAgentProgress) => void
+  onProgress?: (progress: LiveAgentProgress) => void,
+  signal?: AbortSignal
 ): Promise<AgentTurnResult> {
   const isHebrew = /[\u0590-\u05FF]/.test(userPrompt);
   const { rollingSummary, recentMessages } = buildConversationWindow(conversation);
@@ -683,11 +708,27 @@ export async function runAgentTurn(
   const editProposals: AgentEditProposal[] = [];
   const toolCalls: NonNullable<AgentMessage['toolCalls']> = [];
   const seenToolSignatures = new Set<string>();
+  // Maintain a live working copy of workspace arrays during this turn so items created in Round 1
+  // are immediately visible to list_*/read_*/edit_* tools called in Round 2+!
+  const workingState: WorkspaceState = {
+    ...state,
+    tasks: [...state.tasks],
+    pages: [...state.pages],
+    canvases: [...state.canvases],
+    subfolders: [...state.subfolders],
+    calendarEvents: [...state.calendarEvents],
+    agentMemories: [...(state.agentMemories || [])],
+  };
   let planSteps: string[] = [];
   const executionSteps: AgentRunStep[] = [];
   let deletionSuggestion: AgentMessage['deletionSuggestion'] | undefined;
   let lastBatchSummaries: string[] = [];
   let currentRoundStep: AgentRunStep | null = null;
+  const startedAt = Date.now();
+  let diagnosticStatus = '';
+  let streamingThought = '';
+  let streamingText = '';
+  let lastCurrentLabel = isHebrew ? 'מנתח בקשה...' : 'Analyzing request...';
   const totalUsage: AgentTokenUsage = {
     promptTokens: 0,
     completionTokens: 0,
@@ -696,12 +737,17 @@ export async function runAgentTurn(
     rounds: 0,
   };
 
-  const emitProgress = (currentLabel: string) => {
+  const emitProgress = (currentLabel?: string) => {
+    if (currentLabel !== undefined) lastCurrentLabel = currentLabel;
     if (!onProgress) return;
     onProgress({
-      currentLabel,
+      currentLabel: lastCurrentLabel,
+      diagnosticStatus: diagnosticStatus || undefined,
+      startedAt,
       planSteps: [...planSteps],
       steps: executionSteps.map((s) => ({ ...s })),
+      streamingThought: streamingThought || undefined,
+      streamingText: streamingText || undefined,
       tokenUsage: totalUsage.totalTokens > 0 ? { ...totalUsage } : undefined,
     });
   };
@@ -750,8 +796,25 @@ export async function runAgentTurn(
           timestamp: new Date().toISOString(),
         };
         currentRoundStep = step;
+        streamingThought = '';
+        streamingText = '';
         executionSteps.push(step);
         emitProgress(label);
+      },
+      onDiagnosticStatus: (status) => {
+        diagnosticStatus = status;
+        emitProgress();
+      },
+      onThoughtDelta: (delta) => {
+        streamingThought += delta;
+        if (currentRoundStep) {
+          currentRoundStep.detail = streamingThought.slice(-600);
+        }
+        emitProgress();
+      },
+      onTextDelta: (delta) => {
+        streamingText += delta;
+        emitProgress();
       },
       onRoundComplete: ({ round, toolCallNames, thoughtSummary, usage }) => {
         if (usage) {
@@ -809,7 +872,7 @@ export async function runAgentTurn(
       );
 
       const toolCtx = {
-        state,
+        state: workingState,
         allowedProjectIds,
         excludedProjectIds,
         defaultProjectId,
@@ -890,7 +953,8 @@ export async function runAgentTurn(
         recentMessages,
         userPrompt,
         executeBatch,
-        lifecycle
+        lifecycle,
+        signal
       );
     } else if (selectedProvider === 'openai') {
       loopRes = await runOpenAIGraph(

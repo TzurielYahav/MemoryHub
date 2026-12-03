@@ -233,6 +233,17 @@ export interface CanvasConnector {
   arrowEnd: boolean;
 }
 
+export interface CanvasVersionSnapshot {
+  id: string;
+  canvasId: string;
+  timestamp: string;
+  reason: 'manual_snapshot' | 'agent_edit';
+  summary: string;
+  title: string;
+  nodes: CanvasNode[];
+  connectors: CanvasConnector[];
+}
+
 export interface CanvasBoard {
   id: string;
   projectId: string;
@@ -241,6 +252,7 @@ export interface CanvasBoard {
   title: string;
   nodes: CanvasNode[];
   connectors: CanvasConnector[];
+  versionHistory?: CanvasVersionSnapshot[];
   viewport: {
     x: number;
     y: number;
@@ -311,26 +323,49 @@ export interface AgentSourceCitation {
 
 export interface AgentDiffBlockChange {
   blockId: string;
-  changeType: 'modified' | 'added' | 'unchanged';
+  changeType: 'modified' | 'added' | 'deleted' | 'unchanged';
   beforeText: string;
   afterText: string;
   beforeBlock?: PageBlock;
   afterBlock?: PageBlock;
+  insertAfterBlockId?: string;
   accepted: boolean; // Allows partial acceptance (FR-7.9)
+}
+
+export interface AgentCanvasChangeItem {
+  id: string;
+  kind: 'node' | 'connector';
+  changeType: 'added' | 'modified' | 'deleted';
+  label: string;
 }
 
 export interface AgentEditProposal {
   id: string;
-  targetType: 'page' | 'task' | 'file';
+  isNewFile?: boolean;
+  targetType: 'page' | 'task' | 'file' | 'canvas';
   targetId: string;
   targetTitle: string;
+  previousTitle?: string;
+  proposedTitle?: string;
   projectId: string;
+  folderId?: string | null;
   summaryOfChanges: string;
   createdAt: string;
   origin: 'chat' | 'routine';
   routineId?: string;
   status: 'pending' | 'accepted_all' | 'accepted_partial' | 'rejected';
   blockChanges: AgentDiffBlockChange[];
+  beforeCanvasState?: {
+    title: string;
+    nodes: CanvasNode[];
+    connectors: CanvasConnector[];
+  };
+  afterCanvasState?: {
+    title: string;
+    nodes: CanvasNode[];
+    connectors: CanvasConnector[];
+  };
+  canvasChangeSummary?: AgentCanvasChangeItem[];
   beforeTaskState?: Partial<Task>;
   afterTaskState?: Partial<Task>;
 }
@@ -375,7 +410,7 @@ export interface AgentMessage {
   citations?: AgentSourceCitation[];
   editProposalIds?: string[];
   createdItems?: Array<{
-    type: 'task' | 'page' | 'file' | 'calendar_event' | 'move';
+    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move';
     id: string;
     title: string;
     projectId?: string;
@@ -557,6 +592,14 @@ export interface AppSettings {
   };
 }
 
+export interface DailyModelTokenBucket {
+  promptTokens: number;
+  completionTokens: number;
+  thoughtsTokens: number;
+  totalTokens: number;
+  requestsCount: number;
+}
+
 export interface WorkspaceState {
   projects: Project[];
   subfolders: Subfolder[];
@@ -583,6 +626,7 @@ export interface WorkspaceState {
     totalTokens: number;
     requestsCount: number;
     lastUpdatedAt?: string;
+    dailyModelUsage?: Record<string, Record<string, DailyModelTokenBucket>>;
   };
   settings: AppSettings;
 }

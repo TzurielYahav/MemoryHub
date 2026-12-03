@@ -9,6 +9,29 @@ import {
 import { createInitialWorkspaceState } from './seedData';
 
 const STORAGE_KEY = 'memory_hub_workspace_v1';
+
+const ALLOWED_GEMINI_MODEL_IDS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.5-flash-lite',
+]);
+
+function normalizeLoadedWorkspace(ws: WorkspaceState): WorkspaceState {
+  const settings = ws.settings;
+  const normalizedSettings =
+    settings &&
+    settings.selectedProvider === 'gemini' &&
+    !ALLOWED_GEMINI_MODEL_IDS.has(settings.selectedModelId)
+      ? { ...settings, selectedModelId: 'gemini-4-hydrogen' }
+      : settings;
+
+  return {
+    ...ws,
+    agentMemories: ws.agentMemories || [],
+    settings: normalizedSettings,
+  };
+}
 const WIDGET_SNAPSHOT_KEY = 'memory_hub_android_widget_snapshot';
 
 export interface SyncMutation {
@@ -176,10 +199,7 @@ export async function loadWorkspaceFromLocalDb(): Promise<WorkspaceState> {
   try {
     const stored = await get<WorkspaceState>(STORAGE_KEY);
     if (stored && stored.projects && stored.settings) {
-      return {
-        ...stored,
-        agentMemories: stored.agentMemories || [],
-      };
+      return normalizeLoadedWorkspace(stored);
     }
   } catch {
     // Fallback to localStorage
@@ -190,10 +210,7 @@ export async function loadWorkspaceFromLocalDb(): Promise<WorkspaceState> {
     if (raw) {
       const parsed = JSON.parse(raw) as WorkspaceState;
       if (parsed && parsed.projects) {
-        return {
-          ...parsed,
-          agentMemories: parsed.agentMemories || [],
-        };
+        return normalizeLoadedWorkspace(parsed);
       }
     }
   } catch {

@@ -10,6 +10,7 @@
  */
 
 import {
+  AgentCanvasChangeItem,
   AgentDiffBlockChange,
   AgentEditProposal,
   AgentMemoryCategory,
@@ -19,6 +20,9 @@ import {
   AgentSourceCitation,
   BlockType,
   CalendarEvent,
+  CanvasBoard,
+  CanvasConnector,
+  CanvasNode,
   PageBlock,
   PageDocument,
   PriorityLevel,
@@ -28,6 +32,15 @@ import {
   WorkspaceState,
 } from '../types/domain';
 import { isEmailAllowedByPolicy, searchWorkspace } from './searchEngine';
+import {
+  CanvasLayoutMode,
+  applyCanvasAutoLayout,
+  buildCanvasGraphFromInputs,
+  computeBestAnchors,
+  createStyledCanvasNode,
+  findNonOverlappingPosition,
+  resolveCanvasShape,
+} from './canvasLayoutService';
 
 export interface AgentToolExecutors {
   createTask: (input: {
@@ -74,6 +87,13 @@ export interface AgentToolExecutors {
     name: string;
     icon?: string;
   }) => Subfolder;
+  createCanvas?: (input: {
+    projectId: string;
+    folderId?: string | null;
+    title: string;
+    nodes: CanvasNode[];
+    connectors: CanvasConnector[];
+  }) => CanvasBoard;
   moveItem?: (input: {
     itemType: 'task' | 'page' | 'file' | 'canvas' | 'meeting' | 'subfolder';
     itemId: string;
@@ -190,11 +210,14 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
     phase: 'tool_read',
     parallelSafe: true,
     description:
-      'List and filter tasks in allowed projects by status (open/completed/all), priority, project, or due date range.',
+      'List and filter tasks across allowed projects AND standalone ("No Project") tasks by status (open/completed/all), priority, project, or due date range.',
     parameters: {
       type: 'object',
       properties: {
-        projectId: { type: 'string', description: 'Optional project ID filter.' },
+        projectId: {
+          type: 'string',
+          description: 'Optional project ID filter, or "none" to list only standalone tasks with no project.',
+        },
         status: {
           type: 'string',
           enum: ['open', 'completed', 'all'],
@@ -356,12 +379,17 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
     name: 'create_task',
     phase: 'tool_write',
     parallelSafe: false,
-    description: 'Create a new task immediately in an allowed project.',
+    description:
+      'Create a new task immediately. Omit projectId (or pass "none") to create a standalone task not connected to any project ("No Project"), or pass an allowed projectId to attach it to a project.',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Clear task title.' },
-        projectId: { type: 'string', description: 'Optional allowed project ID.' },
+        projectId: {
+          type: 'string',
+          description:
+            'Optional allowed project ID. Omit or pass "none" for a standalone ("No Project") task.',
+        },
         description: { type: 'string', description: 'Optional detailed task description.' },
         priority: { type: 'string', enum: ['high', 'medium', 'low', 'none'] },
         dueDate: { type: 'string', description: 'Optional due date in YYYY-MM-DD format.' },
@@ -392,9 +420,10 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
   },
   {
     name: 'create_page',
-    phase: 'tool_write',
+    phase: 'guardrail',
     parallelSafe: false,
-    description: 'Create a brand-new Page document immediately in an allowed project.',
+    description:
+      'Propose creating a brand-new Page document in an allowed project. Attaches an Antigravity-style "Review Changes" preview card so the user can inspect and accept before the page is saved.',
     parameters: {
       type: 'object',
       properties: {
@@ -425,11 +454,15 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
     phase: 'guardrail',
     parallelSafe: false,
     description:
-      'Propose edits to an existing Page document. Per safety guardrails, existing pages are never overwritten silently: this creates an interactive Before/After Diff Review card for the user to approve. Always call read_page first to obtain valid blockIds.',
+      'Propose edits to an existing Page file (update, add, or delete blocks, and optionally rename the page title). Existing pages are never overwritten silently: this attaches an Antigravity-style "Review Changes" side-by-side diff button in the chat so the user can inspect and accept/reject changes (automatically saving the pre-edit state to Version History on accept). Always call read_page first to obtain exact blockIds.',
     parameters: {
       type: 'object',
       properties: {
         pageId: { type: 'string', description: 'ID of the existing page to edit.' },
+        newTitle: {
+          type: 'string',
+          description: 'Optional new title for the page.',
+        },
         summaryOfChanges: {
           type: 'string',
           description: 'Concise 1-sentence summary of what is changing and why.',
@@ -439,18 +472,29 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
           items: {
             type: 'object',
             properties: {
-              action: { type: 'string', enum: ['update_block', 'add_block'] },
+              action: { type: 'string', enum: ['update_block', 'add_block', 'delete_block'] },
               blockId: {
                 type: 'string',
-                description: 'Exact blockId from read_page (required when action is update_block).',
+                description: 'Exact blockId from read_page (required for update_block and delete_block).',
+              },
+              afterBlockId: {
+                type: 'string',
+                description: 'Optional existing blockId after which to insert a new block (for add_block; defaults to end of page).',
               },
               blockType: {
                 type: 'string',
                 enum: ['heading1', 'heading2', 'heading3', 'paragraph', 'bullet', 'numbered', 'todo', 'callout', 'code'],
               },
-              content: { type: 'string', description: 'Proposed new content for this block.' },
+              content: {
+                type: 'string',
+                description: 'Proposed new content for this block (optional for delete_block).',
+              },
+              checked: {
+                type: 'boolean',
+                description: 'Optional checked state for todo blocks.',
+              },
             },
-            required: ['action', 'content'],
+            required: ['action'],
           },
         },
       },
@@ -605,6 +649,145 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
         },
       },
       required: ['itemType', 'itemId', 'targetProjectId'],
+    },
+  },
+  {
+    name: 'read_canvas',
+    phase: 'tool_read',
+    parallelSafe: true,
+    description:
+      'Read all shapes (nodes with exact IDs, types, text, coordinates, colors) and arrows (connectors with IDs and labels) of an allowed Canvas board. MUST be called before propose_canvas_edit.',
+    parameters: {
+      type: 'object',
+      properties: {
+        canvasId: { type: 'string', description: 'ID of the canvas to read.' },
+      },
+      required: ['canvasId'],
+    },
+  },
+  {
+    name: 'create_canvas',
+    phase: 'guardrail',
+    parallelSafe: false,
+    description:
+      'Propose creating a brand-new visual Canvas diagram (flowchart, mindmap, architecture diagram, or sticky-note grid) in an allowed project/folder. Attaches an Antigravity-style "Review Changes" visual SVG preview so the user can approve before adding it. ALWAYS include `connectors` in this call for flowcharts and mindmaps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Title of the new canvas.' },
+        projectId: { type: 'string', description: 'Allowed project ID.' },
+        folderId: { type: 'string', description: 'Optional subfolder ID inside the project.' },
+        layout: {
+          type: 'string',
+          enum: ['flowchart_lr', 'flowchart_tb', 'grid', 'mindmap'],
+          description: 'Auto-layout strategy (default: "flowchart_lr").',
+        },
+        nodes: {
+          type: 'array',
+          description: 'Shapes/nodes to place on the canvas.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Short reference ID (e.g. "n1", "auth") used by connectors.' },
+              type: {
+                type: 'string',
+                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'sticky_note', 'text'],
+              },
+              text: { type: 'string', description: 'Label text inside the shape.' },
+              colorTheme: {
+                type: 'string',
+                enum: ['indigo', 'emerald', 'amber', 'rose', 'sky', 'violet', 'slate', 'yellow'],
+              },
+              x: { type: 'number', description: 'Optional explicit X coordinate override.' },
+              y: { type: 'number', description: 'Optional explicit Y coordinate override.' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+            },
+            required: ['text'],
+          },
+        },
+        connectors: {
+          type: 'array',
+          description: 'Optional arrows connecting nodes by their id (or exact text).',
+          items: {
+            type: 'object',
+            properties: {
+              fromNodeId: { type: 'string' },
+              toNodeId: { type: 'string' },
+              label: { type: 'string' },
+              style: { type: 'string', enum: ['solid', 'dashed'] },
+              lineType: { type: 'string', enum: ['straight', 'curved', 'orthogonal'] },
+            },
+            required: ['fromNodeId', 'toNodeId'],
+          },
+        },
+      },
+      required: ['title', 'nodes'],
+    },
+  },
+  {
+    name: 'propose_canvas_edit',
+    phase: 'guardrail',
+    parallelSafe: false,
+    description:
+      'Propose edits to an existing Canvas board (add/update/delete nodes or connectors, rename title, or auto-layout). Existing canvases are never overwritten silently: this attaches an Antigravity-style "Review Changes" side-by-side visual Before/After SVG diff modal, saving the previous version to Canvas Version History on accept. Always call read_canvas first to obtain exact node/connector IDs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        canvasId: { type: 'string', description: 'ID of the existing canvas to edit.' },
+        newTitle: { type: 'string', description: 'Optional new title for the canvas.' },
+        summaryOfChanges: {
+          type: 'string',
+          description: 'Concise 1-sentence summary of the visual/structural changes.',
+        },
+        autoLayout: {
+          type: 'string',
+          enum: ['none', 'flowchart_lr', 'flowchart_tb', 'grid', 'mindmap'],
+          description: 'Optional full re-layout after applying operations (default: "none", placing only new nodes without overlap).',
+        },
+        operations: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: [
+                  'add_node',
+                  'update_node',
+                  'delete_node',
+                  'add_connector',
+                  'update_connector',
+                  'delete_connector',
+                ],
+              },
+              nodeId: { type: 'string', description: 'Target node ID (or alias for add_node).' },
+              connectorId: { type: 'string', description: 'Target connector ID (for update/delete_connector).' },
+              type: {
+                type: 'string',
+                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'sticky_note', 'text'],
+              },
+              text: { type: 'string' },
+              colorTheme: {
+                type: 'string',
+                enum: ['indigo', 'emerald', 'amber', 'rose', 'sky', 'violet', 'slate', 'yellow'],
+              },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+              nearNodeId: { type: 'string', description: 'Optional existing nodeId to place a new node next to.' },
+              fromNodeId: { type: 'string' },
+              toNodeId: { type: 'string' },
+              label: { type: 'string' },
+              style: { type: 'string', enum: ['solid', 'dashed'] },
+              lineType: { type: 'string', enum: ['straight', 'curved', 'orthogonal'] },
+            },
+            required: ['action'],
+          },
+        },
+      },
+      required: ['canvasId', 'summaryOfChanges', 'operations'],
     },
   },
 ];
@@ -948,14 +1131,16 @@ export async function executeAgentToolWithGuardrails(
       case 'list_tasks': {
         const statusFilter = args.status || 'open';
         const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
+        const rawProj = args.projectId ? String(args.projectId).trim() : '';
+        const onlyNoProject = rawProj.toLowerCase() === 'none';
         const projFilter =
-          args.projectId && allowedProjectIds.has(String(args.projectId))
-            ? String(args.projectId)
-            : null;
+          rawProj && !onlyNoProject && allowedProjectIds.has(rawProj) ? rawProj : null;
 
         const tasks = state.tasks
           .filter((t) => {
-            if (t.isDeleted || !allowedProjectIds.has(t.projectId)) return false;
+            if (t.isDeleted) return false;
+            if (t.projectId && !allowedProjectIds.has(t.projectId)) return false;
+            if (onlyNoProject && t.projectId) return false;
             if (projFilter && t.projectId !== projFilter) return false;
             if (statusFilter === 'open' && t.completed) return false;
             if (statusFilter === 'completed' && !t.completed) return false;
@@ -968,7 +1153,7 @@ export async function executeAgentToolWithGuardrails(
           .map((t) => ({
             id: t.id,
             title: t.title,
-            projectId: t.projectId,
+            projectId: t.projectId || 'none',
             completed: t.completed,
             priority: t.priority,
             dueDate: t.dueDate,
@@ -1263,9 +1448,27 @@ export async function executeAgentToolWithGuardrails(
       }
 
       case 'read_page': {
-        const page = state.pages.find(
-          (p) => !p.isDeleted && p.id === String(args.pageId) && allowedProjectIds.has(p.projectId)
+        const requestedPageId = String(args.pageId);
+        const pendingPageProposal =
+          editProposals.find((p) => p.targetType === 'page' && p.targetId === requestedPageId) ||
+          state.editProposals.find(
+            (p) => p.status === 'pending' && p.targetType === 'page' && p.targetId === requestedPageId
+          );
+        const existingPage = state.pages.find(
+          (p) => !p.isDeleted && p.id === requestedPageId && allowedProjectIds.has(p.projectId)
         );
+        const page =
+          existingPage ||
+          (pendingPageProposal
+            ? {
+                id: pendingPageProposal.targetId,
+                title: pendingPageProposal.proposedTitle || pendingPageProposal.targetTitle,
+                projectId: pendingPageProposal.projectId,
+                blocks: pendingPageProposal.blockChanges
+                  .filter((bc) => bc.changeType !== 'deleted' && bc.afterBlock)
+                  .map((bc) => bc.afterBlock!),
+              }
+            : undefined);
         if (!page) {
           return {
             ok: false,
@@ -1279,13 +1482,15 @@ export async function executeAgentToolWithGuardrails(
             },
           };
         }
-        pushCitation({
-          itemType: 'page',
-          itemId: page.id,
-          projectId: page.projectId,
-          title: page.title,
-          snippet: page.blocks.map((b) => b.content).filter(Boolean).join(' ').slice(0, 160),
-        });
+        if (existingPage) {
+          pushCitation({
+            itemType: 'page',
+            itemId: existingPage.id,
+            projectId: existingPage.projectId,
+            title: existingPage.title,
+            snippet: existingPage.blocks.map((b) => b.content).filter(Boolean).join(' ').slice(0, 160),
+          });
+        }
         return {
           ok: true,
           phase: 'tool_read',
@@ -1473,10 +1678,13 @@ export async function executeAgentToolWithGuardrails(
             result: { ok: false, error: 'Task title cannot be empty.' },
           };
         }
-        const projectId =
-          args.projectId && allowedProjectIds.has(String(args.projectId))
-            ? String(args.projectId)
-            : defaultProjectId;
+        const rawProj = args.projectId !== undefined ? String(args.projectId).trim() : '';
+        const isStandalone = !rawProj || rawProj.toLowerCase() === 'none';
+        const projectId = isStandalone
+          ? ''
+          : allowedProjectIds.has(rawProj)
+          ? rawProj
+          : '';
         const created = executors.createTask({
           projectId,
           title,
@@ -1487,25 +1695,36 @@ export async function executeAgentToolWithGuardrails(
           dueDate: args.dueDate ? String(args.dueDate) : undefined,
           dueTime: args.dueTime ? String(args.dueTime) : undefined,
         });
+        state.tasks.unshift(created);
         createdItems.push({
           type: 'task',
           id: created.id,
           title: created.title,
-          projectId: created.projectId,
+          projectId: created.projectId || undefined,
           action: 'created',
         });
         return {
           ok: true,
           phase: 'tool_write',
           status: 'done',
-          logSummary: `Created task "${created.title}"`,
-          result: { ok: true, taskId: created.id, title: created.title, projectId },
+          logSummary: projectId
+            ? `Created task "${created.title}"`
+            : `Created standalone task "${created.title}" (No Project)`,
+          result: {
+            ok: true,
+            taskId: created.id,
+            title: created.title,
+            projectId: projectId || 'none',
+          },
         };
       }
 
       case 'edit_task': {
         const existing = state.tasks.find(
-          (t) => !t.isDeleted && t.id === String(args.taskId) && allowedProjectIds.has(t.projectId)
+          (t) =>
+            !t.isDeleted &&
+            t.id === String(args.taskId) &&
+            (!t.projectId || allowedProjectIds.has(t.projectId))
         );
         if (!existing) {
           return {
@@ -1553,7 +1772,10 @@ export async function executeAgentToolWithGuardrails(
           args.projectId && allowedProjectIds.has(String(args.projectId))
             ? String(args.projectId)
             : defaultProjectId;
-        const blocks: Array<{ type: BlockType; content: string; checked?: boolean }> =
+        const folderId = args.folderId ? String(args.folderId) : null;
+        const now = new Date().toISOString();
+        const ts = Date.now();
+        const rawBlocks: Array<{ type: BlockType; content: string; checked?: boolean }> =
           Array.isArray(args.blocks) && args.blocks.length > 0
             ? args.blocks.map((b: any) => ({
                 type: (b.type || 'paragraph') as BlockType,
@@ -1562,25 +1784,59 @@ export async function executeAgentToolWithGuardrails(
               }))
             : [{ type: 'paragraph', content: '' }];
 
-        const created = executors.createPage({
+        const newPageId = `page-prop-${ts}-${Math.random().toString(36).slice(2, 5)}`;
+        const blockChanges: AgentDiffBlockChange[] = rawBlocks.map((b, idx) => {
+          const blkId = `blk-new-${ts}-${idx + 1}`;
+          const afterBlock: PageBlock = {
+            id: blkId,
+            type: b.type,
+            content: b.content,
+            checked: b.checked,
+            dir: 'auto',
+            updatedAt: now,
+          };
+          return {
+            blockId: blkId,
+            changeType: 'added',
+            beforeText: '',
+            afterText: b.content,
+            afterBlock,
+            accepted: true,
+          };
+        });
+
+        const proposal: AgentEditProposal = {
+          id: `prop-new-page-${ts}-${Math.random().toString(36).slice(2, 5)}`,
+          isNewFile: true,
+          targetType: 'page',
+          targetId: newPageId,
+          targetTitle: title,
           projectId,
-          folderId: args.folderId ? String(args.folderId) : null,
-          title,
-          blocks,
-        });
-        createdItems.push({
-          type: 'page',
-          id: created.id,
-          title: created.title,
-          projectId: created.projectId,
-          action: 'created',
-        });
+          folderId,
+          summaryOfChanges: `Create new page "${title}" (${blockChanges.length} block${
+            blockChanges.length === 1 ? '' : 's'
+          })`,
+          createdAt: now,
+          origin: 'chat',
+          status: 'pending',
+          blockChanges,
+        };
+
+        editProposals.push(proposal);
         return {
           ok: true,
-          phase: 'tool_write',
+          phase: 'guardrail',
           status: 'done',
-          logSummary: `Created page "${created.title}"`,
-          result: { ok: true, pageId: created.id, title: created.title, projectId },
+          logSummary: `Prepared Review Changes for new page "${title}" (${blockChanges.length} blocks)`,
+          result: {
+            ok: true,
+            proposalId: proposal.id,
+            pageId: newPageId,
+            title,
+            projectId,
+            blocksCount: blockChanges.length,
+            note: 'New Page preview card ("Review Changes") shown to user. It will be added to the project once the user clicks Accept.',
+          },
         };
       }
 
@@ -1646,6 +1902,7 @@ export async function executeAgentToolWithGuardrails(
               ...existingBlock,
               type: (op.blockType || existingBlock.type) as BlockType,
               content,
+              checked: typeof op.checked === 'boolean' ? op.checked : existingBlock.checked,
               updatedAt: now,
             };
             blockChanges.push({
@@ -1657,12 +1914,36 @@ export async function executeAgentToolWithGuardrails(
               afterBlock: nextBlock,
               accepted: true,
             });
+          } else if (op.action === 'delete_block') {
+            const existingBlock = page.blocks.find((b) => b.id === String(op.blockId || ''));
+            if (!existingBlock) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid blockId "${op.blockId}" on "${page.title}"`,
+                result: {
+                  ok: false,
+                  error: `Block ID "${op.blockId}" does not exist on page "${page.title}".`,
+                  recoveryHint: `Call read_page({ pageId: "${page.id}" }) first to get valid blockIds.`,
+                },
+              };
+            }
+            blockChanges.push({
+              blockId: existingBlock.id,
+              changeType: 'deleted',
+              beforeText: existingBlock.content,
+              afterText: '',
+              beforeBlock: existingBlock,
+              accepted: true,
+            });
           } else {
             const newId = `blk-prop-${Date.now()}-${i}`;
             const addedBlock: PageBlock = {
               id: newId,
               type: (op.blockType || 'paragraph') as BlockType,
               content,
+              checked: typeof op.checked === 'boolean' ? op.checked : undefined,
               dir: 'auto',
               updatedAt: now,
             };
@@ -1672,16 +1953,24 @@ export async function executeAgentToolWithGuardrails(
               beforeText: '',
               afterText: content,
               afterBlock: addedBlock,
+              insertAfterBlockId: op.afterBlockId ? String(op.afterBlockId) : undefined,
               accepted: true,
             });
           }
         }
+
+        const proposedTitle =
+          args.newTitle && String(args.newTitle).trim() && String(args.newTitle).trim() !== page.title
+            ? String(args.newTitle).trim()
+            : undefined;
 
         const proposal: AgentEditProposal = {
           id: `prop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           targetType: 'page',
           targetId: page.id,
           targetTitle: page.title,
+          previousTitle: proposedTitle ? page.title : undefined,
+          proposedTitle,
           projectId: page.projectId,
           summaryOfChanges: String(args.summaryOfChanges || `Proposed edits to "${page.title}"`),
           createdAt: now,
@@ -1950,6 +2239,7 @@ export async function executeAgentToolWithGuardrails(
           name,
           icon: args.icon ? String(args.icon) : undefined,
         });
+        state.subfolders.push(created);
         return {
           ok: true,
           phase: 'tool_write',
@@ -2078,6 +2368,614 @@ export async function executeAgentToolWithGuardrails(
             itemId,
             targetProjectId,
             targetFolderId,
+          },
+        };
+      }
+
+      case 'read_canvas': {
+        const requestedId = String(args.canvasId);
+        const pendingProposal =
+          editProposals.find(
+            (p) => p.targetType === 'canvas' && p.targetId === requestedId && p.afterCanvasState
+          ) ||
+          state.editProposals.find(
+            (p) =>
+              p.status === 'pending' &&
+              p.targetType === 'canvas' &&
+              p.targetId === requestedId &&
+              p.afterCanvasState
+          );
+        const canvas = state.canvases.find(
+          (c) => !c.isDeleted && c.id === requestedId && allowedProjectIds.has(c.projectId)
+        );
+        const effectiveCanvas = pendingProposal?.afterCanvasState
+          ? {
+              id: pendingProposal.targetId,
+              title: pendingProposal.afterCanvasState.title,
+              projectId: pendingProposal.projectId,
+              folderId: pendingProposal.folderId ?? null,
+              nodes: pendingProposal.afterCanvasState.nodes,
+              connectors: pendingProposal.afterCanvasState.connectors,
+            }
+          : canvas;
+
+        if (!effectiveCanvas) {
+          return {
+            ok: false,
+            phase: 'guardrail',
+            status: 'blocked',
+            logSummary: `Canvas not found or excluded (${args.canvasId})`,
+            result: {
+              ok: false,
+              error: `Canvas "${args.canvasId}" was not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_pages_and_files({ itemType: "canvas" }) to find valid canvasIds.',
+            },
+          };
+        }
+        if (canvas) {
+          pushCitation({
+            itemType: 'canvas',
+            itemId: canvas.id,
+            projectId: canvas.projectId,
+            title: canvas.title,
+            snippet: `${canvas.nodes.length} nodes, ${canvas.connectors.length} connectors`,
+          });
+        }
+        return {
+          ok: true,
+          phase: 'tool_read',
+          status: 'done',
+          logSummary: `Read canvas "${effectiveCanvas.title}" (${effectiveCanvas.nodes.length} nodes)`,
+          result: {
+            id: effectiveCanvas.id,
+            title: effectiveCanvas.title,
+            projectId: effectiveCanvas.projectId,
+            folderId: effectiveCanvas.folderId,
+            nodes: effectiveCanvas.nodes.map((n) => ({
+              id: n.id,
+              type: n.type,
+              text: n.text,
+              x: Math.round(n.x),
+              y: Math.round(n.y),
+              width: n.width,
+              height: n.height,
+              fillColor: n.fillColor,
+              borderColor: n.borderColor,
+            })),
+            connectors: effectiveCanvas.connectors.map((c) => ({
+              id: c.id,
+              fromNodeId: c.fromNodeId,
+              toNodeId: c.toNodeId,
+              label: c.label,
+              style: c.style,
+              lineType: c.lineType,
+            })),
+          },
+        };
+      }
+
+      case 'create_canvas': {
+        const title = String(args.title || '').trim() || 'Untitled Canvas';
+        const projectId =
+          args.projectId && allowedProjectIds.has(String(args.projectId))
+            ? String(args.projectId)
+            : defaultProjectId;
+        const folderId = args.folderId ? String(args.folderId) : null;
+        const layout = (['flowchart_lr', 'flowchart_tb', 'grid', 'mindmap'].includes(args.layout)
+          ? args.layout
+          : 'flowchart_lr') as CanvasLayoutMode;
+
+        const rawNodes =
+          Array.isArray(args.nodes) && args.nodes.length > 0
+            ? args.nodes
+            : [{ id: 'n1', type: 'rounded_rect', text: title }];
+        let rawConnectors = Array.isArray(args.connectors) ? args.connectors : [];
+
+        // If building a sequential flowchart with 2+ nodes and the model omitted connectors,
+        // auto-connect consecutive stages so the flowchart always has clean directional arrows.
+        if (
+          rawConnectors.length === 0 &&
+          rawNodes.length >= 2 &&
+          (layout === 'flowchart_lr' || layout === 'flowchart_tb')
+        ) {
+          rawConnectors = rawNodes.slice(0, -1).map((n: any, idx: number) => ({
+            fromNodeId: String(n.id || n.text || idx + 1),
+            toNodeId: String(rawNodes[idx + 1].id || rawNodes[idx + 1].text || idx + 2),
+          }));
+        }
+
+        const { nodes, connectors } = buildCanvasGraphFromInputs({
+          nodeInputs: rawNodes,
+          connectorInputs: rawConnectors,
+          layout,
+        });
+
+        const ts = Date.now();
+        const now = new Date().toISOString();
+        const newCanvasId = `canvas-prop-${ts}-${Math.random().toString(36).slice(2, 5)}`;
+
+        const changeSummary: AgentCanvasChangeItem[] = [
+          ...nodes.map((n) => ({
+            id: n.id,
+            kind: 'node' as const,
+            changeType: 'added' as const,
+            label: `+ Node "${n.text}" (${n.type})`,
+          })),
+          ...connectors.map((c) => {
+            const fromN = nodes.find((n) => n.id === c.fromNodeId);
+            const toN = nodes.find((n) => n.id === c.toNodeId);
+            return {
+              id: c.id,
+              kind: 'connector' as const,
+              changeType: 'added' as const,
+              label: `+ Arrow "${fromN?.text || c.fromNodeId}" → "${toN?.text || c.toNodeId}"${
+                c.label ? ` (${c.label})` : ''
+              }`,
+            };
+          }),
+        ];
+
+        const proposal: AgentEditProposal = {
+          id: `prop-new-canvas-${ts}-${Math.random().toString(36).slice(2, 5)}`,
+          isNewFile: true,
+          targetType: 'canvas',
+          targetId: newCanvasId,
+          targetTitle: title,
+          projectId,
+          folderId,
+          summaryOfChanges: `Create new canvas "${title}" (${nodes.length} nodes, ${connectors.length} connectors, ${layout} layout)`,
+          createdAt: now,
+          origin: 'chat',
+          status: 'pending',
+          blockChanges: [],
+          beforeCanvasState: {
+            title: '(New Canvas)',
+            nodes: [],
+            connectors: [],
+          },
+          afterCanvasState: {
+            title,
+            nodes,
+            connectors,
+          },
+          canvasChangeSummary: changeSummary,
+        };
+
+        editProposals.push(proposal);
+
+        return {
+          ok: true,
+          phase: 'guardrail',
+          status: 'done',
+          logSummary: `Prepared Review Changes for new canvas "${title}" (${nodes.length} nodes, ${connectors.length} connectors)`,
+          result: {
+            ok: true,
+            proposalId: proposal.id,
+            canvasId: newCanvasId,
+            title,
+            projectId,
+            nodesCount: nodes.length,
+            connectorsCount: connectors.length,
+            nodeIds: nodes.map((n) => ({ id: n.id, text: n.text })),
+            note: 'Visual "Review Changes" preview card shown to user. The new canvas will be created in the project once the user clicks Accept.',
+          },
+        };
+      }
+
+      case 'propose_canvas_edit': {
+        // GUARDRAIL: Never overwrite existing canvases silently — build a visual Before/After proposal!
+        const requestedCanvasId = String(args.canvasId);
+        const existingPendingProposal = editProposals.find(
+          (p) => p.targetType === 'canvas' && p.targetId === requestedCanvasId && p.afterCanvasState
+        );
+        const existingCanvas = state.canvases.find(
+          (c) => !c.isDeleted && c.id === requestedCanvasId && allowedProjectIds.has(c.projectId)
+        );
+        const canvas = existingPendingProposal?.afterCanvasState
+          ? {
+              id: existingPendingProposal.targetId,
+              title: existingPendingProposal.afterCanvasState.title,
+              projectId: existingPendingProposal.projectId,
+              nodes: existingPendingProposal.afterCanvasState.nodes,
+              connectors: existingPendingProposal.afterCanvasState.connectors,
+            }
+          : existingCanvas;
+
+        if (!canvas) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Canvas not found (${args.canvasId})`,
+            result: {
+              ok: false,
+              error: `Canvas "${args.canvasId}" not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_pages_and_files({ itemType: "canvas" }) and read_canvas first.',
+            },
+          };
+        }
+
+        const ops: any[] = Array.isArray(args.operations) ? args.operations : [];
+        if (ops.length === 0 && !args.newTitle && (!args.autoLayout || args.autoLayout === 'none')) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'No canvas operations provided',
+            result: {
+              ok: false,
+              error: 'operations array cannot be empty unless renaming or re-laying out.',
+              recoveryHint: 'Provide at least one add_node, update_node, delete_node, add_connector, update_connector, or delete_connector operation.',
+            },
+          };
+        }
+
+        const beforeNodes: CanvasNode[] = canvas.nodes.map((n) => ({ ...n }));
+        const beforeConnectors: CanvasConnector[] = canvas.connectors.map((c) => ({ ...c }));
+
+        let nextNodes: CanvasNode[] = canvas.nodes.map((n) => ({ ...n }));
+        let nextConnectors: CanvasConnector[] = canvas.connectors.map((c) => ({ ...c }));
+        const changeSummary: AgentCanvasChangeItem[] = [];
+        const aliasToRealId = new Map<string, string>();
+        const ts = Date.now();
+        let maxZ = nextNodes.reduce((m, n) => Math.max(m, n.zIndex || 1), 1);
+
+        const resolveNode = (refId: string) => {
+          const cleanRef = refId.trim();
+          if (!cleanRef) return undefined;
+          const mapped = aliasToRealId.get(cleanRef) || cleanRef;
+          const lower = cleanRef.toLowerCase();
+          return (
+            nextNodes.find((n) => n.id === mapped) ||
+            nextNodes.find((n) => n.text.toLowerCase() === lower) ||
+            nextNodes.find((n) => n.text.toLowerCase().includes(lower))
+          );
+        };
+
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          const action = String(op.action || '');
+
+          if (action === 'add_node') {
+            const tempAlias = op.nodeId ? String(op.nodeId).trim() : '';
+            const realId =
+              tempAlias && !nextNodes.some((n) => n.id === tempAlias)
+                ? tempAlias
+                : `node-prop-${ts}-${i + 1}`;
+            if (tempAlias) aliasToRealId.set(tempAlias, realId);
+
+            const styled = createStyledCanvasNode(
+              {
+                id: realId,
+                type: op.type,
+                text: String(op.text ?? 'New Node'),
+                colorTheme: op.colorTheme,
+                x: op.x,
+                y: op.y,
+                width: op.width,
+                height: op.height,
+              },
+              realId,
+              ++maxZ
+            );
+
+            if (typeof op.x !== 'number' || typeof op.y !== 'number') {
+              const pos = findNonOverlappingPosition(
+                nextNodes,
+                styled.width,
+                styled.height,
+                op.nearNodeId ? String(op.nearNodeId) : undefined
+              );
+              styled.x = pos.x;
+              styled.y = pos.y;
+            }
+
+            nextNodes.push(styled);
+            changeSummary.push({
+              id: styled.id,
+              kind: 'node',
+              changeType: 'added',
+              label: `+ Node "${styled.text}" (${styled.type})`,
+            });
+          } else if (action === 'update_node') {
+            const target = resolveNode(String(op.nodeId || ''));
+            if (!target) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid nodeId "${op.nodeId}" on "${canvas.title}"`,
+                result: {
+                  ok: false,
+                  error: `Node "${op.nodeId}" does not exist on canvas "${canvas.title}".`,
+                  recoveryHint: `Call read_canvas({ canvasId: "${canvas.id}" }) first to get valid nodeIds (${canvas.nodes
+                    .slice(0, 6)
+                    .map((n) => n.id)
+                    .join(', ')}).`,
+                },
+              };
+            }
+            const restyled = op.colorTheme
+              ? createStyledCanvasNode(
+                  { text: op.text ?? target.text, type: op.type || target.type, colorTheme: op.colorTheme },
+                  target.id,
+                  target.zIndex
+                )
+              : null;
+
+            target.type = op.type ? resolveCanvasShape(op.type) : target.type;
+            if (op.text !== undefined) target.text = String(op.text);
+            if (typeof op.x === 'number') target.x = op.x;
+            if (typeof op.y === 'number') target.y = op.y;
+            if (typeof op.width === 'number' && op.width >= 60) target.width = op.width;
+            if (typeof op.height === 'number' && op.height >= 40) target.height = op.height;
+            if (restyled) {
+              target.fillColor = restyled.fillColor;
+              target.borderColor = restyled.borderColor;
+              target.textColor = restyled.textColor;
+            }
+
+            changeSummary.push({
+              id: target.id,
+              kind: 'node',
+              changeType: 'modified',
+              label: `~ Updated node "${target.text}"`,
+            });
+          } else if (action === 'delete_node') {
+            const target = resolveNode(String(op.nodeId || ''));
+            if (!target) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid nodeId "${op.nodeId}" on "${canvas.title}"`,
+                result: {
+                  ok: false,
+                  error: `Node "${op.nodeId}" does not exist on canvas "${canvas.title}".`,
+                  recoveryHint: `Call read_canvas({ canvasId: "${canvas.id}" }) first to inspect nodeIds.`,
+                },
+              };
+            }
+            nextNodes = nextNodes.filter((n) => n.id !== target.id);
+            nextConnectors = nextConnectors.filter(
+              (c) => c.fromNodeId !== target.id && c.toNodeId !== target.id
+            );
+            changeSummary.push({
+              id: target.id,
+              kind: 'node',
+              changeType: 'deleted',
+              label: `- Removed node "${target.text}"`,
+            });
+          } else if (action === 'add_connector') {
+            const rawFrom = String(op.fromNodeId || op.from || op.source || '');
+            const rawTo = String(op.toNodeId || op.to || op.target || '');
+            const fromNode = resolveNode(rawFrom);
+            const toNode = resolveNode(rawTo);
+            if (!fromNode || !toNode || fromNode.id === toNode.id) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid connector endpoints (${rawFrom} -> ${rawTo})`,
+                result: {
+                  ok: false,
+                  error: `Cannot connect "${rawFrom}" to "${rawTo}" — one or both nodes do not exist.`,
+                  recoveryHint: 'Reference valid existing nodeIds from read_canvas or nodeIds created earlier in the same operations array.',
+                },
+              };
+            }
+            const anchors = computeBestAnchors(fromNode, toNode);
+            const newConn: CanvasConnector = {
+              id: `conn-prop-${ts}-${i + 1}`,
+              fromNodeId: fromNode.id,
+              toNodeId: toNode.id,
+              fromAnchor: anchors.fromAnchor,
+              toAnchor: anchors.toAnchor,
+              label: op.label ? String(op.label) : undefined,
+              color: '#6366F1',
+              style: op.style === 'dashed' ? 'dashed' : 'solid',
+              lineType: (['straight', 'curved', 'orthogonal'].includes(op.lineType)
+                ? op.lineType
+                : 'orthogonal') as 'straight' | 'curved' | 'orthogonal',
+              arrowEnd: true,
+            };
+            nextConnectors.push(newConn);
+            changeSummary.push({
+              id: newConn.id,
+              kind: 'connector',
+              changeType: 'added',
+              label: `+ Arrow "${fromNode.text}" → "${toNode.text}"${newConn.label ? ` (${newConn.label})` : ''}`,
+            });
+          } else if (action === 'update_connector') {
+            const conn = nextConnectors.find((c) => c.id === String(op.connectorId || ''));
+            if (!conn) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid connectorId "${op.connectorId}"`,
+                result: {
+                  ok: false,
+                  error: `Connector "${op.connectorId}" does not exist on canvas "${canvas.title}".`,
+                  recoveryHint: `Call read_canvas({ canvasId: "${canvas.id}" }) to get valid connectorIds.`,
+                },
+              };
+            }
+            if (op.label !== undefined) conn.label = String(op.label);
+            if (op.style === 'solid' || op.style === 'dashed') conn.style = op.style;
+            if (['straight', 'curved', 'orthogonal'].includes(op.lineType)) {
+              conn.lineType = op.lineType;
+            }
+            changeSummary.push({
+              id: conn.id,
+              kind: 'connector',
+              changeType: 'modified',
+              label: `~ Updated connector${conn.label ? ` "${conn.label}"` : ''}`,
+            });
+          } else if (action === 'delete_connector') {
+            const conn = nextConnectors.find((c) => c.id === String(op.connectorId || ''));
+            if (!conn) {
+              return {
+                ok: false,
+                phase: 'reflect',
+                status: 'error',
+                logSummary: `Invalid connectorId "${op.connectorId}"`,
+                result: {
+                  ok: false,
+                  error: `Connector "${op.connectorId}" does not exist on canvas "${canvas.title}".`,
+                  recoveryHint: `Call read_canvas({ canvasId: "${canvas.id}" }) to get valid connectorIds.`,
+                },
+              };
+            }
+            nextConnectors = nextConnectors.filter((c) => c.id !== conn.id);
+            changeSummary.push({
+              id: conn.id,
+              kind: 'connector',
+              changeType: 'deleted',
+              label: `- Removed connector${conn.label ? ` "${conn.label}"` : ''}`,
+            });
+          }
+        }
+
+        // Optional full re-layout pass
+        if (['flowchart_lr', 'flowchart_tb', 'grid', 'mindmap'].includes(String(args.autoLayout))) {
+          const mode = String(args.autoLayout) as CanvasLayoutMode;
+          nextNodes = applyCanvasAutoLayout(nextNodes, nextConnectors, mode);
+          const nodeMap = new Map(nextNodes.map((n) => [n.id, n]));
+          nextConnectors = nextConnectors.map((c) => {
+            const f = nodeMap.get(c.fromNodeId);
+            const t = nodeMap.get(c.toNodeId);
+            if (!f || !t) return c;
+            const anchors = computeBestAnchors(f, t);
+            return { ...c, ...anchors };
+          });
+        }
+
+        const proposedTitle =
+          args.newTitle &&
+          String(args.newTitle).trim() &&
+          String(args.newTitle).trim() !== canvas.title
+            ? String(args.newTitle).trim()
+            : undefined;
+
+        const now = new Date().toISOString();
+
+        // If the agent is refining a pending canvas proposal created earlier in this same turn
+        // (e.g. create_canvas in Round 1 followed by propose_canvas_edit in Round 2), update it
+        // in place so the user sees one clean, consolidated Review Changes card!
+        if (existingPendingProposal) {
+          const updatedTitle = proposedTitle || canvas.title;
+          existingPendingProposal.afterCanvasState = {
+            title: updatedTitle,
+            nodes: nextNodes,
+            connectors: nextConnectors,
+          };
+          if (existingPendingProposal.isNewFile) {
+            existingPendingProposal.targetTitle = updatedTitle;
+            existingPendingProposal.canvasChangeSummary = [
+              ...nextNodes.map((n) => ({
+                id: n.id,
+                kind: 'node' as const,
+                changeType: 'added' as const,
+                label: `+ Node "${n.text}" (${n.type})`,
+              })),
+              ...nextConnectors.map((c) => {
+                const fromN = nextNodes.find((n) => n.id === c.fromNodeId);
+                const toN = nextNodes.find((n) => n.id === c.toNodeId);
+                return {
+                  id: c.id,
+                  kind: 'connector' as const,
+                  changeType: 'added' as const,
+                  label: `+ Arrow "${fromN?.text || c.fromNodeId}" → "${toN?.text || c.toNodeId}"${
+                    c.label ? ` (${c.label})` : ''
+                  }`,
+                };
+              }),
+            ];
+            existingPendingProposal.summaryOfChanges = String(
+              args.summaryOfChanges ||
+                `Create new canvas "${updatedTitle}" (${nextNodes.length} nodes, ${nextConnectors.length} connectors)`
+            );
+          } else {
+            if (proposedTitle) {
+              existingPendingProposal.proposedTitle = proposedTitle;
+              existingPendingProposal.previousTitle =
+                existingPendingProposal.previousTitle || existingPendingProposal.targetTitle;
+            }
+            existingPendingProposal.canvasChangeSummary = [
+              ...(existingPendingProposal.canvasChangeSummary || []),
+              ...changeSummary,
+            ];
+            existingPendingProposal.summaryOfChanges = String(
+              args.summaryOfChanges || existingPendingProposal.summaryOfChanges
+            );
+          }
+
+          return {
+            ok: true,
+            phase: 'guardrail',
+            status: 'done',
+            logSummary: `Updated Review Changes for canvas "${updatedTitle}" (${nextNodes.length} nodes, ${nextConnectors.length} connectors)`,
+            result: {
+              ok: true,
+              proposalId: existingPendingProposal.id,
+              canvasTitle: updatedTitle,
+              nodesCount: nextNodes.length,
+              connectorsCount: nextConnectors.length,
+              changesCount: changeSummary.length,
+              note: 'Updated the pending visual Review Changes preview card shown to the user.',
+            },
+          };
+        }
+
+        const proposal: AgentEditProposal = {
+          id: `prop-canvas-${ts}-${Math.random().toString(36).slice(2, 5)}`,
+          targetType: 'canvas',
+          targetId: canvas.id,
+          targetTitle: canvas.title,
+          previousTitle: proposedTitle ? canvas.title : undefined,
+          proposedTitle,
+          projectId: canvas.projectId,
+          summaryOfChanges: String(args.summaryOfChanges || `Proposed visual edits to "${canvas.title}"`),
+          createdAt: now,
+          origin: 'chat',
+          status: 'pending',
+          blockChanges: [],
+          beforeCanvasState: {
+            title: canvas.title,
+            nodes: beforeNodes,
+            connectors: beforeConnectors,
+          },
+          afterCanvasState: {
+            title: proposedTitle || canvas.title,
+            nodes: nextNodes,
+            connectors: nextConnectors,
+          },
+          canvasChangeSummary: changeSummary,
+        };
+
+        editProposals.push(proposal);
+        pushCitation({
+          itemType: 'canvas',
+          itemId: canvas.id,
+          projectId: canvas.projectId,
+          title: canvas.title,
+          snippet: proposal.summaryOfChanges,
+        });
+
+        return {
+          ok: true,
+          phase: 'guardrail',
+          status: 'done',
+          logSummary: `Created visual Diff Review for canvas "${canvas.title}" (${changeSummary.length} change${
+            changeSummary.length === 1 ? '' : 's'
+          })`,
+          result: {
+            ok: true,
+            proposalId: proposal.id,
+            canvasTitle: canvas.title,
+            changesCount: changeSummary.length,
+            note: 'Visual Before/After Diff Review card shown to user. Changes will apply and back up the previous state to Canvas Version History once approved.',
           },
         };
       }

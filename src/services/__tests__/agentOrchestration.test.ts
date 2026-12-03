@@ -96,6 +96,19 @@ function createMockToolContext() {
       createdAt: '2026-12-02T10:00:00Z',
       updatedAt: '2026-12-02T10:00:00Z',
     })),
+    createCanvas: vi.fn((input) => ({
+      id: 'canvas-created-1',
+      projectId: input.projectId,
+      folderId: input.folderId ?? null,
+      title: input.title,
+      nodes: input.nodes,
+      connectors: input.connectors,
+      versionHistory: [],
+      viewport: { x: 40, y: 40, zoom: 1 },
+      isDeleted: false,
+      createdAt: '2026-12-02T10:00:00Z',
+      updatedAt: '2026-12-02T10:00:00Z',
+    })),
     moveItem: vi.fn(() => true),
   };
 
@@ -409,5 +422,243 @@ describe('Deterministic Guardrails & Tool Interceptor', () => {
       targetProjectId: allowedId,
       targetFolderId: null,
     });
+  });
+
+  it('creates and lists standalone ("No Project") tasks when projectId is omitted or "none"', async () => {
+    const { ctx } = createMockToolContext();
+
+    const createRes = await executeAgentToolWithGuardrails(
+      'create_task',
+      { title: 'Buy groceries', priority: 'low' },
+      ctx
+    );
+    expect(createRes.ok).toBe(true);
+    expect(createRes.result.projectId).toBe('none');
+    expect(ctx.executors.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: '',
+        title: 'Buy groceries',
+      })
+    );
+
+    // Add a standalone task into state and verify list_tasks({ projectId: 'none' }) finds it
+    ctx.state.tasks.unshift({
+      id: 'task-standalone-1',
+      projectId: '',
+      folderId: null,
+      taskListId: 'list-main-product',
+      title: 'Standalone Errand',
+      description: '',
+      completed: false,
+      priority: 'low',
+      recurrence: { frequency: 'none' },
+      sourceType: 'agent',
+      tagIds: [],
+      attachmentFileIds: [],
+      syncToGoogleCalendar: false,
+      isDeleted: false,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:00:00Z',
+    });
+
+    const listNoneRes = await executeAgentToolWithGuardrails(
+      'list_tasks',
+      { projectId: 'none', status: 'open' },
+      ctx
+    );
+    expect(listNoneRes.ok).toBe(true);
+    const listed = listNoneRes.result.tasks as Array<{ id: string; projectId: string }>;
+    expect(listed.some((t) => t.id === 'task-standalone-1' && t.projectId === 'none')).toBe(true);
+    expect(listed.every((t) => t.projectId === 'none')).toBe(true);
+  });
+
+  it('supports delete_block, afterBlockId insertion, and newTitle in propose_page_edit', async () => {
+    const { ctx } = createMockToolContext();
+    const targetPage = ctx.state.pages.find(
+      (p) => !p.isDeleted && ctx.allowedProjectIds.has(p.projectId) && p.blocks.length >= 2
+    )!;
+    const firstId = targetPage.blocks[0].id;
+    const secondId = targetPage.blocks[1].id;
+
+    const res = await executeAgentToolWithGuardrails(
+      'propose_page_edit',
+      {
+        pageId: targetPage.id,
+        newTitle: 'Updated Page Title',
+        summaryOfChanges: 'Rename page, insert summary block, and remove outdated block',
+        operations: [
+          {
+            action: 'add_block',
+            afterBlockId: firstId,
+            blockType: 'callout',
+            content: 'Inserted right after block 1',
+          },
+          {
+            action: 'delete_block',
+            blockId: secondId,
+          },
+        ],
+      },
+      ctx
+    );
+
+    expect(res.ok).toBe(true);
+    expect(ctx.editProposals).toHaveLength(1);
+    const prop = ctx.editProposals[0];
+    expect(prop.proposedTitle).toBe('Updated Page Title');
+    expect(prop.previousTitle).toBe(targetPage.title);
+    expect(prop.blockChanges[0].changeType).toBe('added');
+    expect(prop.blockChanges[0].insertAfterBlockId).toBe(firstId);
+    expect(prop.blockChanges[1].changeType).toBe('deleted');
+    expect(prop.blockChanges[1].blockId).toBe(secondId);
+  });
+
+  it('routes create_canvas and create_page through Review Changes proposals, auto-chains omitted flowchart arrows, and allows same-turn read/edit on pending proposals', async () => {
+    const { ctx } = createMockToolContext();
+    const allowedId = Array.from(ctx.allowedProjectIds)[0];
+
+    // 1. create_canvas emits a pending Review Changes proposal (isNewFile: true) without mutating state.canvases
+    const createRes = await executeAgentToolWithGuardrails(
+      'create_canvas',
+      {
+        title: 'API Flow',
+        projectId: allowedId,
+        layout: 'flowchart_lr',
+        nodes: [
+          { id: 'client', type: 'rounded_rect', text: 'Web Client', colorTheme: 'sky' },
+          { id: 'api', type: 'rounded_rect', text: 'API Gateway', colorTheme: 'indigo' },
+          { id: 'db', type: 'circle', text: 'Firestore', colorTheme: 'emerald' },
+        ],
+        connectors: [
+          { fromNodeId: 'client', toNodeId: 'api', label: 'HTTPS' },
+          { fromNodeId: 'api', toNodeId: 'db', label: 'Read/Write' },
+        ],
+      },
+      ctx
+    );
+    expect(createRes.ok).toBe(true);
+    expect(createRes.phase).toBe('guardrail');
+    expect(createRes.result.nodesCount).toBe(3);
+    expect(createRes.result.connectorsCount).toBe(2);
+    expect(ctx.executors.createCanvas).not.toHaveBeenCalled();
+    expect(ctx.editProposals).toHaveLength(1);
+    const createdCanvasProposal = ctx.editProposals[0];
+    expect(createdCanvasProposal.isNewFile).toBe(true);
+    expect(createdCanvasProposal.targetType).toBe('canvas');
+    expect(createdCanvasProposal.beforeCanvasState?.nodes).toHaveLength(0);
+    expect(createdCanvasProposal.afterCanvasState?.nodes).toHaveLength(3);
+    expect(createdCanvasProposal.afterCanvasState?.connectors).toHaveLength(2);
+
+    // 2. read_canvas on the newly proposed canvasId in the same turn succeeds (no "Canvas not found")
+    const pendingCanvasId = String(createRes.result.canvasId);
+    const readPendingRes = await executeAgentToolWithGuardrails(
+      'read_canvas',
+      { canvasId: pendingCanvasId },
+      ctx
+    );
+    expect(readPendingRes.ok).toBe(true);
+    expect((readPendingRes.result.nodes as any[]).length).toBe(3);
+    expect((readPendingRes.result.connectors as any[]).length).toBe(2);
+
+    // 3. propose_canvas_edit on that pending canvasId updates the proposal in place (no duplicate proposal)
+    const refinePendingRes = await executeAgentToolWithGuardrails(
+      'propose_canvas_edit',
+      {
+        canvasId: pendingCanvasId,
+        summaryOfChanges: 'Add CDN node before Web Client',
+        operations: [
+          { action: 'add_node', nodeId: 'cdn', type: 'rounded_rect', text: 'Cloud CDN' },
+          { action: 'add_connector', fromNodeId: 'cdn', toNodeId: 'Web Client', label: 'Edge' },
+        ],
+      },
+      ctx
+    );
+    expect(refinePendingRes.ok).toBe(true);
+    expect(ctx.editProposals).toHaveLength(1);
+    expect(ctx.editProposals[0].afterCanvasState?.nodes).toHaveLength(4);
+    expect(ctx.editProposals[0].afterCanvasState?.connectors).toHaveLength(3);
+
+    // 4. create_canvas auto-chains consecutive arrows when connectors are omitted on a flowchart
+    const autoChainRes = await executeAgentToolWithGuardrails(
+      'create_canvas',
+      {
+        title: 'GCC Compilation',
+        projectId: allowedId,
+        layout: 'flowchart_lr',
+        nodes: [
+          { text: 'source.c' },
+          { text: 'Preprocessor (cpp)' },
+          { text: 'Compiler (cc1)' },
+          { text: 'Linker (ld)' },
+        ],
+      },
+      ctx
+    );
+    expect(autoChainRes.ok).toBe(true);
+    expect(autoChainRes.result.nodesCount).toBe(4);
+    expect(autoChainRes.result.connectorsCount).toBe(3);
+
+    // 5. create_page emits a pending Review Changes proposal (isNewFile: true) and read_page reads it
+    const createPageRes = await executeAgentToolWithGuardrails(
+      'create_page',
+      {
+        title: 'GCC Notes',
+        projectId: allowedId,
+        blocks: [
+          { type: 'heading1', content: 'GCC Compilation Stages' },
+          { type: 'paragraph', content: 'Preprocess -> Compile -> Assemble -> Link' },
+        ],
+      },
+      ctx
+    );
+    expect(createPageRes.ok).toBe(true);
+    expect(createPageRes.phase).toBe('guardrail');
+    expect(ctx.executors.createPage).not.toHaveBeenCalled();
+    const pendingPageId = String(createPageRes.result.pageId);
+    const readPendingPage = await executeAgentToolWithGuardrails(
+      'read_page',
+      { pageId: pendingPageId },
+      ctx
+    );
+    expect(readPendingPage.ok).toBe(true);
+    expect((readPendingPage.result.blocks as any[]).length).toBe(2);
+
+    // 6. Existing canvas: read_canvas + propose_canvas_edit creates visual Before/After proposal without mutating state.canvases
+    const existingCanvas = ctx.state.canvases.find(
+      (c) => !c.isDeleted && ctx.allowedProjectIds.has(c.projectId)
+    )!;
+    const originalNodeCount = existingCanvas.nodes.length;
+    const readRes = await executeAgentToolWithGuardrails(
+      'read_canvas',
+      { canvasId: existingCanvas.id },
+      ctx
+    );
+    expect(readRes.ok).toBe(true);
+    expect((readRes.result.nodes as any[]).length).toBe(originalNodeCount);
+
+    const firstNodeId = existingCanvas.nodes[0].id;
+    const editRes = await executeAgentToolWithGuardrails(
+      'propose_canvas_edit',
+      {
+        canvasId: existingCanvas.id,
+        summaryOfChanges: 'Add cache node and link from first node',
+        operations: [
+          { action: 'add_node', nodeId: 'cache', type: 'sticky_note', text: 'Redis Cache', nearNodeId: firstNodeId },
+          { action: 'add_connector', fromNodeId: firstNodeId, toNodeId: 'cache', label: 'Cache Lookup' },
+        ],
+      },
+      ctx
+    );
+    expect(editRes.ok).toBe(true);
+    expect(editRes.phase).toBe('guardrail');
+    const existingEditProp = ctx.editProposals.find((p) => p.targetId === existingCanvas.id)!;
+    expect(existingEditProp).toBeDefined();
+    expect(existingEditProp.isNewFile).toBeUndefined();
+    expect(existingEditProp.targetType).toBe('canvas');
+    expect(existingEditProp.beforeCanvasState?.nodes).toHaveLength(originalNodeCount);
+    expect(existingEditProp.afterCanvasState?.nodes).toHaveLength(originalNodeCount + 1);
+    expect(existingEditProp.canvasChangeSummary).toHaveLength(2);
+    // Original canvas in state stays untouched until user approves!
+    expect(existingCanvas.nodes).toHaveLength(originalNodeCount);
   });
 });

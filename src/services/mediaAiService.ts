@@ -271,7 +271,7 @@ export async function callGeminiGenerateContent(
             activeGeminiModel = currentModel;
             activeGeminiApiVersion = apiVer;
             const retryData = await retryRes.json();
-            return { ok: true, status: retryRes.status, data: retryData };
+            return { ok: true, status: retryRes.status, data: retryData, modelUsed: currentModel };
           }
         }
 
@@ -301,6 +301,296 @@ export async function callGeminiGenerateContent(
     error: `${lastError} (Attempted: ${attemptedModels.slice(0, 5).join(', ')}${
       attemptedModels.length > 5 ? ` +${attemptedModels.length - 5} more` : ''
     })`,
+  };
+}
+
+export interface GeminiStreamOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onStatus?: (status: string) => void;
+  onThoughtDelta?: (delta: string) => void;
+  onTextDelta?: (delta: string) => void;
+}
+
+/**
+ * Streams a Gemini generateContent call via SSE (`:streamGenerateContent?alt=sse`)
+ * with real-time thought/text deltas, explicit per-attempt timeouts, cancellation support,
+ * and live diagnostic status callbacks so the UI never hangs silently.
+ */
+export async function callGeminiStreamGenerateContent(
+  geminiKey: string,
+  payload: Record<string, unknown>,
+  preferredModel?: string,
+  options?: GeminiStreamOptions
+): Promise<{ ok: boolean; status: number; data?: any; error?: string; modelUsed?: string }> {
+  const timeoutMs = options?.timeoutMs ?? 45000;
+  const userSignal = options?.signal;
+
+  if (userSignal?.aborted) {
+    return { ok: false, status: 499, error: 'Request cancelled by user.' };
+  }
+
+  options?.onStatus?.(
+    preferredModel
+      ? `Connecting to ${preferredModel}...`
+      : 'Connecting to Gemini...'
+  );
+
+  // Build compact candidate list: always try the user's selected model first,
+  // then prefer fast/free-tier-friendly fallbacks (hydrogen / 3.5-flash-lite / flash)
+  // instead of wasting roundtrips on paid-only models (carbon/neon/argon).
+  const modelsToTry: string[] = [];
+  if (preferredModel) {
+    modelsToTry.push(preferredModel);
+  }
+  const preferredFallbacks = [
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-2.5-flash',
+  ];
+  for (const fb of preferredFallbacks) {
+    if (!modelsToTry.includes(fb)) modelsToTry.push(fb);
+  }
+  const discovery = await discoverAvailableGeminiModels(geminiKey);
+  for (const m of discovery.models) {
+    if (!modelsToTry.includes(m) && !/carbon|neon|argon/i.test(m)) {
+      modelsToTry.push(m);
+    }
+    if (modelsToTry.length >= 6) break;
+  }
+
+  let lastError = '';
+  let lastStatus = 500;
+  const attemptedDetails: string[] = [];
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    if (userSignal?.aborted) {
+      return { ok: false, status: 499, error: 'Request cancelled by user.' };
+    }
+
+    const currentModel = modelsToTry[i];
+    options?.onStatus?.(
+      i === 0
+        ? `Calling ${currentModel}...`
+        : `Fallback #${i}: trying ${currentModel}...`
+    );
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      currentModel
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(geminiKey)}`;
+
+    const attemptAttempt = async (bodyPayload: Record<string, unknown>) => {
+      const controller = new AbortController();
+      const onUserAbort = () => controller.abort();
+      userSignal?.addEventListener('abort', onUserAbort, { once: true });
+
+      let timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      const resetIdleTimer = () => {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      };
+
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          window.clearTimeout(timer);
+          userSignal?.removeEventListener('abort', onUserAbort);
+          const errMsg = await readApiError(res, `Gemini (${currentModel})`);
+          return { ok: false as const, status: res.status, error: errMsg };
+        }
+
+        if (!res.body) {
+          window.clearTimeout(timer);
+          userSignal?.removeEventListener('abort', onUserAbort);
+          const fallbackJson = await res.json();
+          return { ok: true as const, status: res.status, data: fallbackJson };
+        }
+
+        options?.onStatus?.(`Streaming response from ${currentModel}...`);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        const mergedParts: any[] = [];
+        let lastUsageMetadata: any = undefined;
+        let lastFinishReason: string | undefined = undefined;
+
+        const processSseEvent = (rawEvent: string) => {
+          const dataLines = rawEvent
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trim())
+            .filter(Boolean);
+          if (dataLines.length === 0) return;
+
+          const jsonStr = dataLines.join('\n');
+          if (jsonStr === '[DONE]') return;
+
+          let chunk: any;
+          try {
+            chunk = JSON.parse(jsonStr);
+          } catch {
+            return;
+          }
+
+          if (chunk.usageMetadata) {
+            lastUsageMetadata = chunk.usageMetadata;
+          }
+          const cand = chunk.candidates?.[0];
+          if (cand?.finishReason) {
+            lastFinishReason = cand.finishReason;
+          }
+
+          const parts: any[] = cand?.content?.parts || [];
+          for (const part of parts) {
+            if (part.thought && part.text) {
+              options?.onThoughtDelta?.(String(part.text));
+              // Merge adjacent thought parts
+              const prev = mergedParts[mergedParts.length - 1];
+              if (prev && prev.thought && typeof prev.text === 'string' && !part.thoughtSignature) {
+                prev.text += part.text;
+              } else {
+                mergedParts.push({ ...part });
+              }
+            } else if (part.text !== undefined && !part.functionCall) {
+              options?.onTextDelta?.(String(part.text));
+              const prev = mergedParts[mergedParts.length - 1];
+              if (
+                prev &&
+                !prev.thought &&
+                typeof prev.text === 'string' &&
+                !prev.functionCall &&
+                !part.thoughtSignature
+              ) {
+                prev.text += part.text;
+              } else {
+                mergedParts.push({ ...part });
+              }
+            } else {
+              mergedParts.push(part);
+            }
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetIdleTimer();
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split(/\r?\n\r?\n/);
+          buffer = events.pop() || '';
+          for (const ev of events) {
+            processSseEvent(ev);
+          }
+        }
+        if (buffer.trim()) {
+          processSseEvent(buffer);
+        }
+
+        window.clearTimeout(timer);
+        userSignal?.removeEventListener('abort', onUserAbort);
+
+        return {
+          ok: true as const,
+          status: res.status,
+          data: {
+            candidates: [
+              {
+                content: { role: 'model', parts: mergedParts },
+                finishReason: lastFinishReason,
+              },
+            ],
+            usageMetadata: lastUsageMetadata,
+          },
+        };
+      } catch (err: any) {
+        window.clearTimeout(timer);
+        userSignal?.removeEventListener('abort', onUserAbort);
+        if (userSignal?.aborted) {
+          return { ok: false as const, status: 499, error: 'Request cancelled by user.' };
+        }
+        if (err?.name === 'AbortError') {
+          return {
+            ok: false as const,
+            status: 408,
+            error: `Gemini (${currentModel}) timed out after ${Math.round(timeoutMs / 1000)}s without streaming data.`,
+          };
+        }
+        return {
+          ok: false as const,
+          status: 500,
+          error: `Gemini (${currentModel}) network error — ${err?.message || String(err)}`,
+        };
+      }
+    };
+
+    const attempt = await attemptAttempt(payload);
+    if (attempt.ok) {
+      activeGeminiModel = currentModel;
+      activeGeminiApiVersion = 'v1beta';
+      return { ok: true, status: attempt.status, data: attempt.data, modelUsed: currentModel };
+    }
+
+    lastStatus = attempt.status;
+    lastError = attempt.error;
+    attemptedDetails.push(`${currentModel} (${attempt.status})`);
+
+    if (attempt.status === 499 || attempt.status === 401 || attempt.status === 403) {
+      return { ok: false, status: attempt.status, error: attempt.error };
+    }
+
+    // If 400 (e.g. thinkingConfig unsupported on this model), retry immediately without optional generationConfig
+    if (attempt.status === 400 && payload.generationConfig) {
+      options?.onStatus?.(`${currentModel} rejected thinking config — retrying standard mode...`);
+      const retryAttempt = await attemptAttempt({
+        ...payload,
+        generationConfig: { temperature: 0.2 },
+      });
+      if (retryAttempt.ok) {
+        activeGeminiModel = currentModel;
+        activeGeminiApiVersion = 'v1beta';
+        return {
+          ok: true,
+          status: retryAttempt.status,
+          data: retryAttempt.data,
+          modelUsed: currentModel,
+        };
+      }
+      lastStatus = retryAttempt.status;
+      lastError = retryAttempt.error;
+    }
+
+    if (attempt.status === 404) {
+      options?.onStatus?.(`${currentModel} unavailable (404) — trying next model...`);
+      continue;
+    }
+    if (attempt.status === 429) {
+      options?.onStatus?.(`${currentModel} rate-limited (429) — trying next model...`);
+      continue;
+    }
+    if (attempt.status === 503 || attempt.status === 500) {
+      options?.onStatus?.(`${currentModel} experiencing high demand (${attempt.status}) — trying next model...`);
+      continue;
+    }
+    if (attempt.status === 408) {
+      options?.onStatus?.(`${currentModel} timed out — trying next model...`);
+      continue;
+    }
+  }
+
+  cachedGeminiDiscovery = null;
+  return {
+    ok: false,
+    status: lastStatus,
+    error: `${lastError} (Tried: ${attemptedDetails.join(', ')})`,
   };
 }
 

@@ -905,7 +905,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
       deviceName: 'Windows Desktop (Primary)',
       platform: 'windows',
       selectedProvider: 'gemini',
-      selectedModelId: 'gemini-2.5-pro',
+      selectedModelId: 'gemini-4-hydrogen',
       transcriptionProvider: 'gemini_audio',
       semanticSearchEnabled: true,
       apiKeys: {

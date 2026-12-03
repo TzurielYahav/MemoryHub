@@ -11,7 +11,6 @@ import {
   CheckCircle2,
   Bot,
   User,
-  Lock,
   GitCompare,
   RotateCcw,
   Wrench,
@@ -24,13 +23,19 @@ import {
   X,
   ListChecks,
   Coins,
-  RefreshCw,
+  Radio,
+  PhoneOff,
+  Square,
+  Clock,
 } from 'lucide-react';
 import { AIProviderId, AgentMemoryCategory, AgentRunStep } from '../types/domain';
-import { useWorkspace } from '../context/WorkspaceContext';
+import { AgentPromptRef, useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
 import { getActiveAgentMemories } from '../services/agentMemoryService';
-import { discoverAvailableGeminiModels } from '../services/mediaAiService';
+import {
+  GeminiLiveStatus,
+  GeminiLiveVoiceSession,
+} from '../services/geminiLiveService';
 import { DiffReviewCard } from './DiffReviewCard';
 import { MarkdownMessage } from './MarkdownMessage';
 
@@ -42,18 +47,10 @@ const PROVIDER_MODELS: Record<AIProviderId, { label: string; models: string[] }>
   gemini: {
     label: 'Google Gemini',
     models: [
-      'gemini-4-carbon',
-      'gemini-4-neon',
-      'gemini-4-argon',
       'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3.6-flash',
+      'gemini-4-neon',
+      'gemini-4-carbon',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-pro-preview',
-      'gemini-3-flash-preview',
-      'gemini-2.5-pro',
-      'gemini-2.5-flash',
-      'gemini-2.0-flash',
     ],
   },
   claude: {
@@ -67,18 +64,10 @@ const PROVIDER_MODELS: Record<AIProviderId, { label: string; models: string[] }>
 };
 
 const MODEL_LABELS: Record<string, string> = {
-  'gemini-4-carbon': 'gemini-4-carbon — Deepest Reasoning',
-  'gemini-4-neon': 'gemini-4-neon — Frontier Fast',
-  'gemini-4-argon': 'gemini-4-argon — Efficient Reasoning',
-  'gemini-4-hydrogen': 'gemini-4-hydrogen — High Speed',
-  'gemini-3.8-flash': 'gemini-3.8-flash — Agentic 1M',
-  'gemini-3.6-flash': 'gemini-3.6-flash — Balanced',
-  'gemini-3.5-flash-lite': 'gemini-3.5-flash-lite — Lightweight',
-  'gemini-3.1-pro-preview': 'gemini-3.1-pro-preview — Pro Preview',
-  'gemini-3-flash-preview': 'gemini-3-flash-preview — Flash Preview',
-  'gemini-2.5-pro': 'gemini-2.5-pro — Legacy Pro',
-  'gemini-2.5-flash': 'gemini-2.5-flash — Legacy Flash',
-  'gemini-2.0-flash': 'gemini-2.0-flash — Legacy 2.0',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen (Default)',
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
+  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite',
 };
 
 function formatTokenCount(n: number): string {
@@ -138,11 +127,21 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   const {
     state,
     setActiveNav,
+    agentPromptDraft,
+    setAgentPromptDraft,
+    agentPromptRefs,
+    setAgentPromptRefs,
+    agentSelectedConvId,
+    setAgentSelectedConvId,
     liveAgentRunState,
     sendAgentPrompt,
+    cancelAgentRun,
     resetAiTokenUsage,
     createNewConversation,
+    deleteConversation,
     clearConversationMessages,
+    getAgentToolExecutors,
+    appendLiveVoiceTurn,
     addAgentMemory,
     updateAgentMemory,
     deleteAgentMemory,
@@ -157,16 +156,40 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   } = useWorkspace();
   const t = useTranslations(state.settings.language);
 
-  const [selectedConvId, setSelectedConvId] = useState<string>(
-    state.conversations[0]?.id || 'conv-main'
-  );
-  const [scopeProjectId, setScopeProjectId] = useState<string | null>(null);
-  const [promptInput, setPromptInput] = useState('');
+  const selectedConvId = agentSelectedConvId || state.conversations[0]?.id || 'conv-main';
+  const setSelectedConvId = (id: string) => setAgentSelectedConvId(id);
+  const promptInput = agentPromptDraft;
+  const setPromptInput = setAgentPromptDraft;
   const [isSending, setIsSending] = useState(false);
-  const [isListeningVoice, setIsListeningVoice] = useState(false);
-  const [voiceLang, setVoiceLang] = useState<'he-IL' | 'en-US'>(
-    state.settings.language === 'he' ? 'he-IL' : 'en-US'
-  );
+  const [isLiveThinkingExpanded, setIsLiveThinkingExpanded] = useState(true);
+  const [liveElapsedMs, setLiveElapsedMs] = useState(0);
+
+  // Slash ("/") workspace reference autocomplete state
+  const [slashState, setSlashState] = useState<{
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const todayDateKey = useMemo(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+  }, []);
+  const [selectedTokenDate, setSelectedTokenDate] = useState<string>(todayDateKey);
+
+  // Gemini Live Real-Time Voice Chat state
+  const [liveVoiceStatus, setLiveVoiceStatus] = useState<GeminiLiveStatus>('idle');
+  const [liveVoiceDetail, setLiveVoiceDetail] = useState('');
+  const [liveVoiceMuted, setLiveVoiceMuted] = useState(false);
+  const [liveVoiceError, setLiveVoiceError] = useState<string | null>(null);
+  const [liveVoiceToolLabel, setLiveVoiceToolLabel] = useState<string | null>(null);
+  const [liveTranscript, setLiveTranscript] = useState<{ userText: string; assistantText: string }>({
+    userText: '',
+    assistantText: '',
+  });
 
   // Persistent Agent Memory Sidebar UI state
   const [isMemoryPanelOpen, setIsMemoryPanelOpen] = useState(true);
@@ -176,54 +199,27 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [editingMemoryText, setEditingMemoryText] = useState('');
 
-  // Dynamic Gemini models discovered from the user's API key
-  const [discoveredGeminiModels, setDiscoveredGeminiModels] = useState<string[]>([]);
-  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
-
-  const recognitionRef = useRef<any>(null);
+  const liveSessionRef = useRef<GeminiLiveVoiceSession | null>(null);
+  const stateRef = useRef(state);
+  const executorsRef = useRef(getAgentToolExecutors);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
-  const geminiApiKey = (state.settings.apiKeys.gemini || '').trim();
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
 
   useEffect(() => {
-    if (state.settings.selectedProvider !== 'gemini' || !geminiApiKey) return;
-    let cancelled = false;
-    discoverAvailableGeminiModels(geminiApiKey)
-      .then((res) => {
-        if (!cancelled && res.models.length > 0) {
-          setDiscoveredGeminiModels(res.models);
-        }
-      })
-      .catch(() => {
-        // Fallback to curated list silently
-      });
+    executorsRef.current = getAgentToolExecutors;
+  }, [getAgentToolExecutors]);
+
+  useEffect(() => {
     return () => {
-      cancelled = true;
+      liveSessionRef.current?.stop();
+      liveSessionRef.current = null;
     };
-  }, [state.settings.selectedProvider, geminiApiKey]);
+  }, []);
 
-  const handleRefreshGeminiModels = async () => {
-    if (!geminiApiKey) return;
-    setIsRefreshingModels(true);
-    try {
-      const res = await discoverAvailableGeminiModels(geminiApiKey, true);
-      if (res.models.length > 0) {
-        setDiscoveredGeminiModels(res.models);
-      }
-    } finally {
-      setIsRefreshingModels(false);
-    }
-  };
-
-  const availableModelsForProvider = useMemo(() => {
-    const base = PROVIDER_MODELS[state.settings.selectedProvider].models;
-    if (state.settings.selectedProvider !== 'gemini' || discoveredGeminiModels.length === 0) {
-      return base;
-    }
-    // Put curated latest models + any additional models returned live by Google's ListModels API
-    const merged = Array.from(new Set([...discoveredGeminiModels, ...base]));
-    return merged;
-  }, [state.settings.selectedProvider, discoveredGeminiModels]);
+  const availableModelsForProvider = PROVIDER_MODELS[state.settings.selectedProvider].models;
 
   const activeConversation = useMemo(
     () =>
@@ -252,14 +248,76 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     [state.agentMemories]
   );
 
-  const excludedProjects = useMemo(
-    () => state.projects.filter((p) => !p.isDeleted && p.excludeFromAgent),
-    [state.projects]
-  );
+  useEffect(() => {
+    if (!liveAgentRunState?.isRunning) {
+      setLiveElapsedMs(0);
+      return;
+    }
+    const updateElapsed = () => {
+      setLiveElapsedMs(Math.max(0, Date.now() - liveAgentRunState.startedAt));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [liveAgentRunState?.isRunning, liveAgentRunState?.startedAt]);
 
-  const allowedProjects = useMemo(
-    () => state.projects.filter((p) => !p.isDeleted && !p.excludeFromAgent),
-    [state.projects]
+  const dailyModelUsageMap = useMemo(() => {
+    const stored = state.aiTokenUsage?.dailyModelUsage;
+    if (stored && Object.keys(stored).length > 0) {
+      return stored;
+    }
+    // Derive from existing conversation messages if dailyModelUsage has not been populated yet
+    const derived: Record<
+      string,
+      Record<
+        string,
+        {
+          promptTokens: number;
+          completionTokens: number;
+          thoughtsTokens: number;
+          totalTokens: number;
+          requestsCount: number;
+        }
+      >
+    > = {};
+    for (const conv of state.conversations) {
+      for (const m of conv.messages) {
+        if (!m.tokenUsage || m.tokenUsage.totalTokens <= 0) continue;
+        const day = (m.timestamp || '').slice(0, 10) || todayDateKey;
+        const model = (m.modelUsed || 'unknown').replace(/^(gemini-live|gemini|openai|claude):/i, '');
+        if (!derived[day]) derived[day] = {};
+        if (!derived[day][model]) {
+          derived[day][model] = {
+            promptTokens: 0,
+            completionTokens: 0,
+            thoughtsTokens: 0,
+            totalTokens: 0,
+            requestsCount: 0,
+          };
+        }
+        derived[day][model].promptTokens += m.tokenUsage.promptTokens || 0;
+        derived[day][model].completionTokens += m.tokenUsage.completionTokens || 0;
+        derived[day][model].thoughtsTokens += m.tokenUsage.thoughtsTokens || 0;
+        derived[day][model].totalTokens += m.tokenUsage.totalTokens || 0;
+        derived[day][model].requestsCount += 1;
+      }
+    }
+    return derived;
+  }, [state.aiTokenUsage?.dailyModelUsage, state.conversations, todayDateKey]);
+
+  const availableTokenDates = useMemo(() => {
+    const dates = Array.from(new Set([todayDateKey, ...Object.keys(dailyModelUsageMap)]));
+    return dates.sort((a, b) => (a < b ? 1 : -1));
+  }, [dailyModelUsageMap, todayDateKey]);
+
+  const selectedDayModelEntries = useMemo(() => {
+    const dayObj = dailyModelUsageMap[selectedTokenDate] || {};
+    return Object.entries(dayObj).sort((a, b) => b[1].totalTokens - a[1].totalTokens);
+  }, [dailyModelUsageMap, selectedTokenDate]);
+
+  const selectedDayTotalTokens = useMemo(
+    () => selectedDayModelEntries.reduce((sum, [, b]) => sum + b.totalTokens, 0),
+    [selectedDayModelEntries]
   );
 
   useEffect(() => {
@@ -268,18 +326,206 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     activeConversation?.messages.length,
     liveAgentRunState?.isRunning,
     liveAgentRunState?.steps.length,
+    liveAgentRunState?.streamingText,
+    liveAgentRunState?.streamingThought,
+    liveTranscript.userText,
+    liveTranscript.assistantText,
   ]);
 
+  // Slash ("/") reference candidates across all allowed projects, folders, pages, files, meetings, and canvases
+  const allSlashItems = useMemo(() => {
+    const allowedProjects = state.projects.filter((p) => !p.isDeleted && !p.excludeFromAgent);
+    const allowedProjectMap = new Map(allowedProjects.map((p) => [p.id, p]));
+    const folderMap = new Map(
+      state.subfolders.filter((sf) => !sf.isDeleted).map((sf) => [sf.id, sf])
+    );
+
+    const items: Array<AgentPromptRef & { icon: string; subtitle: string; badge: string }> = [];
+
+    for (const p of allowedProjects) {
+      items.push({
+        type: 'project',
+        id: p.id,
+        name: p.name,
+        projectId: p.id,
+        icon: p.icon || '🚀',
+        subtitle: p.description || 'Project',
+        badge: 'PROJECT',
+      });
+    }
+
+    for (const sf of state.subfolders) {
+      if (sf.isDeleted) continue;
+      const proj = allowedProjectMap.get(sf.projectId);
+      if (!proj) continue;
+      items.push({
+        type: 'folder',
+        id: sf.id,
+        name: sf.name,
+        projectId: sf.projectId,
+        icon: sf.icon || '📁',
+        subtitle: proj.name,
+        badge: 'FOLDER',
+      });
+    }
+
+    for (const pg of state.pages) {
+      if (pg.isDeleted) continue;
+      const proj = allowedProjectMap.get(pg.projectId);
+      if (!proj) continue;
+      const folder = pg.folderId ? folderMap.get(pg.folderId) : null;
+      items.push({
+        type: 'page',
+        id: pg.id,
+        name: pg.title,
+        projectId: pg.projectId,
+        icon: pg.icon || '📄',
+        subtitle: folder ? `${proj.name} / ${folder.name}` : proj.name,
+        badge: 'PAGE',
+      });
+    }
+
+    for (const f of state.files) {
+      if (f.isDeleted) continue;
+      const proj = allowedProjectMap.get(f.projectId);
+      if (!proj) continue;
+      const folder = f.folderId ? folderMap.get(f.folderId) : null;
+      items.push({
+        type: 'file',
+        id: f.id,
+        name: f.name,
+        projectId: f.projectId,
+        icon: '📎',
+        subtitle: folder ? `${proj.name} / ${folder.name}` : proj.name,
+        badge: 'FILE',
+      });
+    }
+
+    for (const m of state.meetings) {
+      if (m.isDeleted) continue;
+      const proj = allowedProjectMap.get(m.projectId);
+      if (!proj) continue;
+      items.push({
+        type: 'meeting',
+        id: m.id,
+        name: m.title,
+        projectId: m.projectId,
+        icon: '🎙️',
+        subtitle: proj.name,
+        badge: 'MEETING',
+      });
+    }
+
+    for (const c of state.canvases) {
+      if (c.isDeleted) continue;
+      const proj = allowedProjectMap.get(c.projectId);
+      if (!proj) continue;
+      items.push({
+        type: 'canvas',
+        id: c.id,
+        name: c.title,
+        projectId: c.projectId,
+        icon: '🎨',
+        subtitle: proj.name,
+        badge: 'CANVAS',
+      });
+    }
+
+    return items;
+  }, [state.projects, state.subfolders, state.pages, state.files, state.meetings, state.canvases]);
+
+  const filteredSlashItems = useMemo(() => {
+    if (!slashState) return [];
+    const q = slashState.query.trim().toLowerCase();
+    const matches = q
+      ? allSlashItems.filter(
+          (it) =>
+            it.name.toLowerCase().includes(q) ||
+            it.subtitle.toLowerCase().includes(q) ||
+            it.badge.toLowerCase().includes(q)
+        )
+      : allSlashItems;
+    return matches.slice(0, 10);
+  }, [slashState, allSlashItems]);
+
+  const detectSlashTrigger = (value: string, cursorPos: number) => {
+    const beforeCursor = value.slice(0, cursorPos);
+    const match = /(^|\s)\/([^\s]*)$/.exec(beforeCursor);
+    if (!match) {
+      setSlashState(null);
+      return;
+    }
+    const query = match[2] || '';
+    const slashStart = cursorPos - query.length - 1;
+    setSlashState({ start: slashStart, end: cursorPos, query });
+    setSlashActiveIndex(0);
+  };
+
+  const handleSelectSlashItem = (
+    item: AgentPromptRef & { icon: string; subtitle: string; badge: string }
+  ) => {
+    if (!slashState) return;
+    const before = promptInput.slice(0, slashState.start);
+    const after = promptInput.slice(slashState.end);
+    const inserted = `${item.name} `;
+    const nextValue = `${before}${inserted}${after}`;
+    const nextCursor = before.length + inserted.length;
+
+    setPromptInput(nextValue);
+    setAgentPromptRefs((prev) =>
+      prev.some((r) => r.type === item.type && r.id === item.id)
+        ? prev
+        : [
+            ...prev,
+            {
+              type: item.type,
+              id: item.id,
+              name: item.name,
+              projectId: item.projectId,
+            },
+          ]
+    );
+    setSlashState(null);
+
+    window.requestAnimationFrame(() => {
+      if (promptTextareaRef.current) {
+        promptTextareaRef.current.focus();
+        promptTextareaRef.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
   const handleSend = async (customPrompt?: string) => {
-    const text = (customPrompt ?? promptInput).trim();
-    if (!text || !activeConversation) return;
+    const baseText = (customPrompt ?? promptInput).trim();
+    if (!baseText || !activeConversation) return;
+
+    const refsSnapshot = [...agentPromptRefs];
+    const refFooter =
+      refsSnapshot.length > 0
+        ? `\n\n[Referenced items: ${refsSnapshot
+            .map((r) => `${r.type} "${r.name}" (id: ${r.id}${r.projectId && r.type !== 'project' ? `, projectId: ${r.projectId}` : ''})`)
+            .join('; ')}]`
+        : '';
+
     setPromptInput('');
+    setAgentPromptRefs([]);
+    setSlashState(null);
     setIsSending(true);
     try {
-      await sendAgentPrompt(text, activeConversation.id, scopeProjectId);
+      await sendAgentPrompt(`${baseText}${refFooter}`, activeConversation.id, null);
     } finally {
       setIsSending(false);
     }
+  };
+
+  const handleDeleteConversation = (convId: string) => {
+    if (activeConversation?.id === convId) {
+      const next = state.conversations.find((c) => c.id !== convId);
+      if (next) {
+        setSelectedConvId(next.id);
+      }
+    }
+    deleteConversation(convId);
   };
 
   const handleSaveNewMemory = () => {
@@ -298,56 +544,66 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     setEditingMemoryText('');
   };
 
-  // FR-7.14: Voice-to-Text Input in Hebrew & English
-  const toggleVoiceDictation = () => {
-    if (isListeningVoice) {
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
-      setIsListeningVoice(false);
+  // Real-Time Gemini Live Voice Chat (native multilingual — no manual language toggle needed)
+  const stopGeminiLiveVoice = () => {
+    liveSessionRef.current?.stop();
+    liveSessionRef.current = null;
+    setLiveVoiceStatus('idle');
+    setLiveVoiceDetail('');
+    setLiveVoiceMuted(false);
+    setLiveVoiceToolLabel(null);
+    setLiveTranscript({ userText: '', assistantText: '' });
+  };
+
+  const toggleGeminiLiveVoice = async () => {
+    if (liveVoiceStatus !== 'idle') {
+      stopGeminiLiveVoice();
       return;
     }
 
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!activeConversation) return;
+    setLiveVoiceError(null);
+    setLiveVoiceMuted(false);
+    setLiveVoiceToolLabel(null);
+    const convId = activeConversation.id;
 
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.lang = voiceLang;
-      recognition.interimResults = false;
-      recognition.maxAlternatives = 1;
-      recognition.onresult = (event: any) => {
-        const transcript = event.results?.[0]?.[0]?.transcript || '';
-        if (transcript) {
-          setPromptInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
-        }
-        setIsListeningVoice(false);
-      };
-      recognition.onerror = () => {
-        setIsListeningVoice(false);
-      };
-      recognition.onend = () => {
-        setIsListeningVoice(false);
-      };
-      recognitionRef.current = recognition;
-      setIsListeningVoice(true);
-      recognition.start();
-    } else {
-      // Fallback sample dictation when browser SpeechRecognition API is unavailable
-      setIsListeningVoice(true);
-      window.setTimeout(() => {
-        const sample =
-          voiceLang === 'he-IL'
-            ? 'סכם לי את הפגישה האחרונה ותציע משימות חדשות לפרויקט'
-            : 'Summarize the latest architecture page and propose an edit adding a security checklist';
-        setPromptInput((prev) => (prev ? `${prev} ${sample}` : sample));
-        setIsListeningVoice(false);
-      }, 1200);
-    }
+    const session = new GeminiLiveVoiceSession({
+      getState: () => stateRef.current,
+      getExecutors: () => executorsRef.current(),
+      conversation: activeConversation,
+      callbacks: {
+        onStatusChange: (status, detail) => {
+          setLiveVoiceStatus(status);
+          setLiveVoiceDetail(detail || '');
+          if (status !== 'tool_running') {
+            setLiveVoiceToolLabel(null);
+          }
+        },
+        onLiveTranscript: (info) => {
+          setLiveTranscript(info);
+        },
+        onToolActivity: (label) => {
+          setLiveVoiceToolLabel(label);
+        },
+        onTurnComplete: (turn) => {
+          appendLiveVoiceTurn(convId, turn);
+        },
+        onError: (msg) => {
+          setLiveVoiceError(msg);
+          setLiveVoiceStatus('idle');
+          liveSessionRef.current = null;
+        },
+      },
+    });
+
+    liveSessionRef.current = session;
+    await session.start();
+  };
+
+  const toggleLiveVoiceMute = () => {
+    const next = !liveVoiceMuted;
+    setLiveVoiceMuted(next);
+    liveSessionRef.current?.setMuted(next);
   };
 
   // Dedicated Review Inbox Mode (FR-10.6 & FR-7.9)
@@ -406,7 +662,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           </h3>
           <button
             onClick={() => {
-              const created = createNewConversation(scopeProjectId);
+              const created = createNewConversation(null);
               setSelectedConvId(created.id);
             }}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
@@ -455,55 +711,68 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-1.5">
-            <select
-              value={
-                availableModelsForProvider.includes(state.settings.selectedModelId)
-                  ? state.settings.selectedModelId
-                  : availableModelsForProvider[0]
-              }
-              onChange={(e) => updateSettings({ selectedModelId: e.target.value })}
-              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              {availableModelsForProvider.map((m) => (
-                <option key={m} value={m}>
-                  {MODEL_LABELS[m] || m}
-                </option>
-              ))}
-            </select>
-            {state.settings.selectedProvider === 'gemini' && geminiApiKey && (
-              <button
-                type="button"
-                onClick={handleRefreshGeminiModels}
-                disabled={isRefreshingModels}
-                title="Refresh available Gemini models from your API key"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingModels ? 'animate-spin' : ''}`} />
-              </button>
-            )}
-          </div>
+          <select
+            value={
+              availableModelsForProvider.includes(state.settings.selectedModelId)
+                ? state.settings.selectedModelId
+                : availableModelsForProvider[0]
+            }
+            onChange={(e) => updateSettings({ selectedModelId: e.target.value })}
+            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+          >
+            {availableModelsForProvider.map((m) => (
+              <option key={m} value={m}>
+                {MODEL_LABELS[m] || m}
+              </option>
+            ))}
+          </select>
         </div>
 
-        {/* Token Usage Tracker */}
-        <div className="p-3 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 space-y-2">
+        {/* Token Usage Tracker (Per Day / Per Model) */}
+        <div className="p-3 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
               <Coins className="w-3.5 h-3.5" />
               Token Usage
             </span>
-            {(state.aiTokenUsage?.totalTokens || 0) > 0 && (
-              <button
-                type="button"
-                onClick={resetAiTokenUsage}
-                className="text-[10px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
-                title="Reset cumulative total token counter"
+            <div className="flex items-center gap-1.5">
+              <select
+                value={selectedTokenDate}
+                onChange={(e) => setSelectedTokenDate(e.target.value)}
+                className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+                title="Select day for per-model token breakdown"
               >
-                Reset Total
-              </button>
-            )}
+                {availableTokenDates.map((d) => (
+                  <option key={d} value={d}>
+                    {d === todayDateKey ? `Today (${d})` : d}
+                  </option>
+                ))}
+              </select>
+              {(state.aiTokenUsage?.totalTokens || 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAiTokenUsage}
+                  className="text-[10px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                  title="Reset token usage counters"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
           </div>
+
           <div className="grid grid-cols-2 gap-2 text-xs">
+            <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
+              <div className="text-[10px] text-slate-500">
+                {selectedTokenDate === todayDateKey ? 'Today Total' : selectedTokenDate}
+              </div>
+              <div className="font-mono font-bold text-amber-700 dark:text-amber-300">
+                {formatTokenCount(selectedDayTotalTokens)}
+              </div>
+              <div className="text-[10px] text-slate-400 font-mono">
+                {selectedDayModelEntries.length} model{selectedDayModelEntries.length === 1 ? '' : 's'}
+              </div>
+            </div>
             <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
               <div className="text-[10px] text-slate-500">This Chat</div>
               <div className="font-mono font-bold text-slate-900 dark:text-white">
@@ -514,52 +783,40 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                 {formatTokenCount(conversationTokenTotals.completion)} out
               </div>
             </div>
-            <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
-              <div className="text-[10px] text-slate-500">
-                All Chats ({state.aiTokenUsage?.requestsCount || 0} turns)
-              </div>
-              <div className="font-mono font-bold text-amber-700 dark:text-amber-300">
-                {formatTokenCount(state.aiTokenUsage?.totalTokens || 0)}
-              </div>
-              <div className="text-[10px] text-slate-400 font-mono">
-                {formatTokenCount(state.aiTokenUsage?.promptTokens || 0)} in ·{' '}
-                {formatTokenCount(state.aiTokenUsage?.completionTokens || 0)} out
-              </div>
-            </div>
           </div>
-        </div>
 
-        {/* Project Scope Selector (FR-7.2) */}
-        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
-          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Knowledge Scope (FR-7.2)
-          </label>
-          <select
-            value={scopeProjectId || 'all'}
-            onChange={(e) =>
-              setScopeProjectId(e.target.value === 'all' ? null : e.target.value)
-            }
-            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-          >
-            <option value="all">🌐 {t.agent.scopeAll}</option>
-            {allowedProjects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.icon} {p.name}
-              </option>
-            ))}
-          </select>
-
-          {/* Excluded Projects Privacy Indicator (FR-1.6) */}
-          {excludedProjects.length > 0 && (
-            <div className="flex items-start gap-2 p-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-[11px] text-amber-800 dark:text-amber-300">
-              <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>
-                <strong>Privacy Lock Active:</strong>{' '}
-                {excludedProjects.map((p) => p.name).join(', ')} is marked{' '}
-                <em>Exclude from AI Agent</em> and is strictly blocked from tools &amp; prompts.
-              </span>
-            </div>
-          )}
+          {/* Per-Model Breakdown for Selected Day */}
+          <div className="space-y-1">
+            {selectedDayModelEntries.length === 0 ? (
+              <p className="text-[10px] text-slate-400 text-center py-1">
+                No tokens recorded for {selectedTokenDate === todayDateKey ? 'today' : selectedTokenDate}.
+              </p>
+            ) : (
+              selectedDayModelEntries.map(([modelName, bucket]) => (
+                <div
+                  key={modelName}
+                  className="px-2 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-amber-200/50 dark:border-amber-900/40 flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      {modelName}
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      {bucket.requestsCount} turn{bucket.requestsCount === 1 ? '' : 's'} ·{' '}
+                      {formatTokenCount(bucket.promptTokens)} in ·{' '}
+                      {formatTokenCount(bucket.completionTokens)} out
+                      {bucket.thoughtsTokens > 0
+                        ? ` · ${formatTokenCount(bucket.thoughtsTokens)} think`
+                        : ''}
+                    </div>
+                  </div>
+                  <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                    {formatTokenCount(bucket.totalTokens)}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
         </div>
 
         {/* Persistent Agent Memory Panel (Synced via Firestore) */}
@@ -725,58 +982,54 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           )}
         </div>
 
-        {/* Quick Prompt Starters */}
-        <div className="space-y-1.5">
-          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            Try Multi-Step &amp; Tool Actions
-          </span>
-          {[
-            'Check my calendar events and open tasks this week, then suggest a prioritized focus plan',
-            'Read the Architecture Overview page and propose a page edit adding a Q1 security checklist',
-            'Schedule a calendar event tomorrow from 14:00 to 15:00 titled "Deep Work" in Grape color',
-            'Remember that I prefer high-priority tasks due at 09:30 and Deep Work events in Grape color',
-            'סכם לי את המשימות הפתוחות והאירועים הקרובים שלי',
-          ].map((sample, i) => (
-            <button
-              key={i}
-              onClick={() => handleSend(sample)}
-              disabled={isSending}
-              dir={detectTextDirection(sample)}
-              className="w-full text-left px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800/70 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 transition disabled:opacity-50"
-            >
-              ✨ {sample}
-            </button>
-          ))}
-        </div>
-
         {/* Conversations List */}
         <div className="flex-1 space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              Conversations
+              Conversations ({state.conversations.length})
             </span>
             {activeConversation && (
               <button
                 onClick={() => clearConversationMessages(activeConversation.id)}
                 className="text-[11px] text-slate-400 hover:text-slate-600 inline-flex items-center gap-1"
+                title="Clear messages in this conversation"
               >
                 <RotateCcw className="w-3 h-3" /> Reset
               </button>
             )}
           </div>
-          {state.conversations.map((c) => (
-            <button
-              key={c.id}
-              onClick={() => setSelectedConvId(c.id)}
-              className={`w-full text-left px-3 py-2 rounded-xl text-xs font-medium truncate transition ${
-                activeConversation?.id === c.id
-                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
-                  : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              💬 {c.title}
-            </button>
-          ))}
+          {state.conversations.map((c) => {
+            const isActive = activeConversation?.id === c.id;
+            return (
+              <div
+                key={c.id}
+                className={`group flex items-center gap-1 rounded-xl border transition ${
+                  isActive
+                    ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                    : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setSelectedConvId(c.id)}
+                  className="flex-1 min-w-0 text-left px-3 py-2 text-xs font-medium truncate"
+                >
+                  💬 {c.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDeleteConversation(c.id);
+                  }}
+                  title="Delete conversation"
+                  className="p-1.5 mr-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 opacity-60 group-hover:opacity-100 transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -1057,82 +1310,179 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
             );
           })}
 
-          {/* Live Step-by-Step Orchestration Telemetry Card */}
+          {/* Live Step-by-Step Orchestration Telemetry & Real-Time Stream Card */}
           {liveAgentRunState?.isRunning && (
             <div className="flex items-start gap-3">
               <div className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300">
                 <Bot className="w-4 h-4" />
               </div>
 
-              <div className="max-w-2xl flex-1 p-4 rounded-2xl rounded-tl-xs border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/40 dark:bg-indigo-950/25 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300">
-                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                    <span>{liveAgentRunState.currentLabel}</span>
+              <div className="max-w-2xl flex-1 space-y-2.5">
+                {/* Collapsible Thinking & Diagnostics Card */}
+                <div className="p-3.5 rounded-2xl rounded-tl-xs border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/40 dark:bg-indigo-950/25 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 min-w-0">
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span className="truncate">{liveAgentRunState.currentLabel}</span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {/* Live Elapsed Timer */}
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border ${
+                          liveElapsedMs >= 15000
+                            ? 'bg-amber-100 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                            : 'bg-white/80 dark:bg-slate-900/80 border-indigo-200 dark:border-indigo-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                        title="Elapsed thinking time"
+                      >
+                        <Clock className="w-2.5 h-2.5" />
+                        {Math.floor(liveElapsedMs / 1000)}s
+                      </span>
+
+                      {liveAgentRunState.tokenUsage &&
+                        liveAgentRunState.tokenUsage.totalTokens > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/80 dark:bg-slate-900/80 border border-indigo-200 dark:border-indigo-800 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                            <Coins className="w-3 h-3 text-amber-500" />
+                            {formatTokenCount(liveAgentRunState.tokenUsage.totalTokens)} tok
+                          </span>
+                        )}
+
+                      {/* Collapse / Expand Thinking Steps Button */}
+                      <button
+                        type="button"
+                        onClick={() => setIsLiveThinkingExpanded((prev) => !prev)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:border-indigo-400 transition"
+                        title={
+                          isLiveThinkingExpanded
+                            ? 'Collapse thinking process'
+                            : 'Expand thinking process'
+                        }
+                      >
+                        <ChevronRight
+                          className={`w-3 h-3 transition-transform ${
+                            isLiveThinkingExpanded ? 'rotate-90' : ''
+                          }`}
+                        />
+                        {isLiveThinkingExpanded
+                          ? 'Hide'
+                          : `Steps (${liveAgentRunState.steps.length})`}
+                      </button>
+
+                      {/* Cancel / Stop Button */}
+                      <button
+                        type="button"
+                        onClick={cancelAgentRun}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-semibold transition"
+                        title="Stop agent run"
+                      >
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                        Stop
+                      </button>
+                    </div>
                   </div>
-                  {liveAgentRunState.tokenUsage && liveAgentRunState.tokenUsage.totalTokens > 0 && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/80 dark:bg-slate-900/80 border border-indigo-200 dark:border-indigo-800 font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                      <Coins className="w-3 h-3 text-amber-500" />
-                      {formatTokenCount(liveAgentRunState.tokenUsage.totalTokens)} tok so far
-                    </span>
+
+                  {/* Live Bottleneck / API Diagnostic Status Line */}
+                  {liveAgentRunState.diagnosticStatus && (
+                    <div className="px-2.5 py-1 rounded-lg bg-white/75 dark:bg-slate-900/70 border border-indigo-100 dark:border-indigo-900/70 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2">
+                      <span className="truncate">⚡ {liveAgentRunState.diagnosticStatus}</span>
+                      {liveElapsedMs >= 15000 && (
+                        <span className="text-[10px] text-amber-700 dark:text-amber-300 font-sans font-semibold shrink-0">
+                          Taking longer than usual — click Stop to cancel
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {isLiveThinkingExpanded && (
+                    <div className="space-y-2.5 pt-0.5">
+                      {liveAgentRunState.planSteps.length > 0 && (
+                        <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-violet-200/80 dark:border-violet-800/60 space-y-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+                            Multi-Step Plan
+                          </span>
+                          <ol className="list-decimal list-inside space-y-0.5 text-xs text-slate-700 dark:text-slate-200">
+                            {liveAgentRunState.planSteps.map((ps, idx) => (
+                              <li key={idx} dir={detectTextDirection(ps)}>
+                                {ps}
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+
+                      {liveAgentRunState.steps.length > 0 && (
+                        <div className="space-y-1.5">
+                          {liveAgentRunState.steps.map((step) => {
+                            const badge = PHASE_BADGE_STYLES[step.phase];
+                            const isRunning = step.status === 'running';
+                            return (
+                              <div
+                                key={step.id}
+                                className={
+                                  isRunning
+                                    ? 'p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 shadow-2xs space-y-1'
+                                    : 'px-1 space-y-1'
+                                }
+                              >
+                                <div
+                                  className={`flex items-center gap-2 text-xs ${
+                                    isRunning
+                                      ? 'font-semibold text-indigo-800 dark:text-indigo-200'
+                                      : 'text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {renderStepStatusIcon(step.status)}
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[9px] font-bold border shrink-0 ${badge.className}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  <span className="break-words">{step.label}</span>
+                                </div>
+                                {step.detail && (
+                                  <div
+                                    dir="auto"
+                                    className="ml-6 pl-2.5 border-l-2 border-violet-300 dark:border-violet-700 text-[11px] italic text-slate-500 dark:text-slate-400 whitespace-pre-wrap max-h-32 overflow-y-auto"
+                                  >
+                                    {step.detail}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Live Streaming Thought Stream (when active round has no detail box yet) */}
+                      {liveAgentRunState.streamingThought &&
+                        !liveAgentRunState.steps.some(
+                          (s) => s.status === 'running' && s.detail
+                        ) && (
+                          <div className="p-2.5 rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/80 dark:border-violet-800/60 space-y-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+                              Live Thinking
+                            </span>
+                            <p
+                              dir="auto"
+                              className="text-xs italic text-slate-600 dark:text-slate-300 whitespace-pre-wrap max-h-36 overflow-y-auto"
+                            >
+                              {liveAgentRunState.streamingThought}
+                            </p>
+                          </div>
+                        )}
+                    </div>
                   )}
                 </div>
 
-                {liveAgentRunState.planSteps.length > 0 && (
-                  <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-violet-200/80 dark:border-violet-800/60 space-y-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
-                      Multi-Step Plan
-                    </span>
-                    <ol className="list-decimal list-inside space-y-0.5 text-xs text-slate-700 dark:text-slate-200">
-                      {liveAgentRunState.planSteps.map((ps, idx) => (
-                        <li key={idx} dir={detectTextDirection(ps)}>
-                          {ps}
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                )}
-
-                {liveAgentRunState.steps.length > 0 && (
-                  <div className="space-y-1.5">
-                    {liveAgentRunState.steps.map((step) => {
-                      const badge = PHASE_BADGE_STYLES[step.phase];
-                      const isRunning = step.status === 'running';
-                      return (
-                        <div
-                          key={step.id}
-                          className={
-                            isRunning
-                              ? 'p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 shadow-2xs space-y-1'
-                              : 'px-1 space-y-1'
-                          }
-                        >
-                          <div
-                            className={`flex items-center gap-2 text-xs ${
-                              isRunning
-                                ? 'font-semibold text-indigo-800 dark:text-indigo-200'
-                                : 'text-slate-700 dark:text-slate-300'
-                            }`}
-                          >
-                            {renderStepStatusIcon(step.status)}
-                            <span
-                              className={`px-1.5 py-0.2 rounded text-[9px] font-bold border shrink-0 ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            <span className="break-words">{step.label}</span>
-                          </div>
-                          {step.detail && (
-                            <div
-                              dir="auto"
-                              className="ml-6 pl-2.5 border-l-2 border-violet-300 dark:border-violet-700 text-[11px] italic text-slate-500 dark:text-slate-400 whitespace-pre-wrap"
-                            >
-                              {step.detail}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                {/* Live Streaming Answer Preview (visible even when thinking steps are collapsed!) */}
+                {liveAgentRunState.streamingText && (
+                  <div
+                    dir={detectTextDirection(liveAgentRunState.streamingText)}
+                    className="p-4 rounded-2xl rounded-tl-xs bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 border border-indigo-200/80 dark:border-indigo-700/80"
+                  >
+                    <MarkdownMessage content={liveAgentRunState.streamingText} />
+                    <span className="inline-block w-1.5 h-3.5 ml-1 bg-indigo-500 animate-pulse align-middle rounded-xs" />
                   </div>
                 )}
               </div>
@@ -1142,51 +1492,250 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           <div ref={messagesEndRef} />
         </div>
 
-        {/* Bottom Prompt Bar with Voice-to-Text (FR-7.14) */}
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900">
-          <div className="flex items-end gap-2">
-            {/* Voice Language Selector & Mic Button */}
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() =>
-                  setVoiceLang((prev) => (prev === 'he-IL' ? 'en-US' : 'he-IL'))
-                }
-                className="px-2 py-2 rounded-xl text-[11px] font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300"
-                title="Switch Voice Dictation Language (Hebrew / English)"
-              >
-                {voiceLang === 'he-IL' ? '🇮🇱 עב' : '🇺🇸 EN'}
-              </button>
-              <button
-                type="button"
-                onClick={toggleVoiceDictation}
-                className={`p-2.5 rounded-xl border transition ${
-                  isListeningVoice
-                    ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
-                    : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
-                }`}
-                title="Voice-to-Text Input (Hebrew & English - FR-7.14)"
-              >
-                {isListeningVoice ? (
-                  <MicOff className="w-4 h-4" />
-                ) : (
-                  <Mic className="w-4 h-4" />
-                )}
-              </button>
+        {/* Gemini Live Real-Time Voice Session Banner */}
+        {liveVoiceStatus !== 'idle' && (
+          <div className="px-4 py-3 border-t border-indigo-200 dark:border-indigo-800 bg-gradient-to-r from-indigo-50 via-violet-50 to-fuchsia-50 dark:from-indigo-950/60 dark:via-violet-950/50 dark:to-fuchsia-950/40 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-indigo-800 dark:text-indigo-200">
+                <Radio
+                  className={`w-4 h-4 ${
+                    liveVoiceStatus === 'speaking'
+                      ? 'text-fuchsia-600 animate-pulse'
+                      : liveVoiceStatus === 'connecting'
+                      ? 'text-amber-500 animate-spin'
+                      : 'text-emerald-600 animate-pulse'
+                  }`}
+                />
+                <span>Gemini Live Voice</span>
+                <span className="font-normal text-slate-600 dark:text-slate-300">
+                  — {liveVoiceDetail || liveVoiceStatus}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleLiveVoiceMute}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                    liveVoiceMuted
+                      ? 'bg-amber-100 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {liveVoiceMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  {liveVoiceMuted ? 'Muted' : 'Mic On'}
+                </button>
+                <button
+                  type="button"
+                  onClick={stopGeminiLiveVoice}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  End Live
+                </button>
+              </div>
             </div>
 
+            {liveVoiceToolLabel && (
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-700 dark:text-indigo-300">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>{liveVoiceToolLabel}</span>
+              </div>
+            )}
+
+            {(liveTranscript.userText || liveTranscript.assistantText) && (
+              <div className="p-2.5 rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-700/80 text-xs space-y-1">
+                {liveTranscript.userText && (
+                  <p dir={detectTextDirection(liveTranscript.userText)} className="text-slate-600 dark:text-slate-300">
+                    <strong className="text-indigo-600 dark:text-indigo-400">You:</strong>{' '}
+                    {liveTranscript.userText}
+                  </p>
+                )}
+                {liveTranscript.assistantText && (
+                  <p dir={detectTextDirection(liveTranscript.assistantText)} className="text-slate-800 dark:text-slate-100">
+                    <strong className="text-violet-600 dark:text-violet-400">AI:</strong>{' '}
+                    {liveTranscript.assistantText}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Gemini Live Error Banner */}
+        {liveVoiceError && (
+          <div className="px-4 py-2 border-t border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+            <span>{liveVoiceError}</span>
+            <button
+              type="button"
+              onClick={() => setLiveVoiceError(null)}
+              className="opacity-70 hover:opacity-100"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Bottom Prompt Bar with Slash ("/") Reference Menu & Gemini Live Voice Chat */}
+        <div className="relative p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900 space-y-2">
+          {/* Floating Slash ("/") Autocomplete Popover */}
+          {slashState && (
+            <div className="absolute bottom-full left-3 right-3 mb-2 z-30 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+              <div className="px-3 py-1.5 bg-indigo-50/70 dark:bg-indigo-950/50 border-b border-indigo-100 dark:border-indigo-900 flex items-center justify-between text-[11px]">
+                <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                  Reference a Project, Folder, Page, or File
+                </span>
+                <span className="text-[10px] text-slate-400 font-mono">
+                  ↑↓ navigate · Enter/Tab select · Esc close
+                </span>
+              </div>
+              {filteredSlashItems.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No allowed projects, folders, or files match "/{slashState.query}".
+                </div>
+              ) : (
+                <div className="max-h-56 overflow-y-auto py-1">
+                  {filteredSlashItems.map((item, idx) => {
+                    const isHighlighted = idx === slashActiveIndex;
+                    return (
+                      <button
+                        key={`${item.type}-${item.id}`}
+                        type="button"
+                        onMouseEnter={() => setSlashActiveIndex(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectSlashItem(item);
+                        }}
+                        className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition ${
+                          isHighlighted
+                            ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-100'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="shrink-0">{item.icon}</span>
+                          <div className="min-w-0">
+                            <div
+                              dir={detectTextDirection(item.name)}
+                              className="font-medium truncate"
+                            >
+                              {item.name}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {item.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono text-[9px] font-bold shrink-0">
+                          {item.badge}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Attached "/" Reference Chips */}
+          {agentPromptRefs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {agentPromptRefs.map((ref) => (
+                <span
+                  key={`${ref.type}-${ref.id}`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-medium text-indigo-700 dark:text-indigo-300"
+                >
+                  <span className="uppercase text-[9px] font-bold opacity-75">{ref.type}</span>
+                  <span className="max-w-[180px] truncate">{ref.name}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAgentPromptRefs((prev) =>
+                        prev.filter((r) => !(r.type === ref.type && r.id === ref.id))
+                      )
+                    }
+                    className="ml-0.5 opacity-60 hover:opacity-100"
+                    title="Remove reference"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
+            <button
+              type="button"
+              onClick={toggleGeminiLiveVoice}
+              className={`p-2.5 rounded-xl border transition ${
+                liveVoiceStatus !== 'idle'
+                  ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
+                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40'
+              }`}
+              title={
+                liveVoiceStatus !== 'idle'
+                  ? 'End Gemini Live Voice Chat'
+                  : 'Start Real-Time Gemini Live Voice Chat (Auto-detects Hebrew & English)'
+              }
+            >
+              {liveVoiceStatus !== 'idle' ? (
+                <PhoneOff className="w-4 h-4" />
+              ) : (
+                <Mic className="w-4 h-4" />
+              )}
+            </button>
+
             <textarea
+              ref={promptTextareaRef}
               dir={detectTextDirection(promptInput)}
               value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setPromptInput(val);
+                detectSlashTrigger(val, e.target.selectionStart ?? val.length);
+              }}
+              onClick={(e) => {
+                const target = e.currentTarget;
+                detectSlashTrigger(target.value, target.selectionStart ?? target.value.length);
+              }}
               onKeyDown={(e) => {
+                if (slashState && filteredSlashItems.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setSlashActiveIndex((prev) => (prev + 1) % filteredSlashItems.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setSlashActiveIndex((prev) =>
+                      prev === 0 ? filteredSlashItems.length - 1 : prev - 1
+                    );
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    const picked = filteredSlashItems[slashActiveIndex] || filteredSlashItems[0];
+                    if (picked) handleSelectSlashItem(picked);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setSlashState(null);
+                    return;
+                  }
+                } else if (slashState && e.key === 'Escape') {
+                  e.preventDefault();
+                  setSlashState(null);
+                  return;
+                }
+
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   handleSend();
                 }
               }}
               rows={2}
-              placeholder={t.agent.placeholder}
+              placeholder={`${t.agent.placeholder} (Type / to reference a project, folder, or file)`}
               className="flex-1 px-3.5 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
             />
 

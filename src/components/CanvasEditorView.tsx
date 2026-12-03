@@ -33,6 +33,7 @@ import {
   CheckSquare,
   RotateCcw,
   ArrowLeftRight,
+  History,
 } from 'lucide-react';
 import {
   AnchorSide,
@@ -328,6 +329,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
     selectedCanvasId,
     createCanvas,
     updateCanvas,
+    restoreCanvasVersion,
     deleteCanvasToTrash,
     moveItemToLocation,
     uploadWorkspaceFile,
@@ -441,6 +443,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
   } | null>(null);
 
   const [showMoveModal, setShowMoveModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const imageUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1677,6 +1680,15 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 title={t.project.moveItem}
               >
                 <FolderInput className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowHistoryModal(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Canvas Version History"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>{(activeCanvas.versionHistory || []).length}</span>
               </button>
             </>
           )}
@@ -3515,6 +3527,72 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
               </button>
             </>
           )}
+        </div>
+      )}
+
+      {/* Canvas Version History Modal */}
+      {showHistoryModal && activeCanvas && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          onClick={() => setShowHistoryModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-base flex items-center gap-2">
+                <History className="w-4 h-4 text-indigo-600" />
+                Canvas Version History ({(activeCanvas.versionHistory || []).length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowHistoryModal(false)}
+                className="text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+
+            {(activeCanvas.versionHistory || []).length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">
+                No saved versions yet. Whenever you accept an AI Agent Canvas edit, the previous state is automatically backed up here.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto">
+                {(activeCanvas.versionHistory || []).map((snap) => (
+                  <div
+                    key={snap.id}
+                    className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        {snap.title}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {snap.summary}
+                      </p>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {new Date(snap.timestamp).toLocaleString()} · {snap.nodes.length} nodes ·{' '}
+                        {snap.connectors.length} connectors
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        restoreCanvasVersion(activeCanvas.id, snap.id);
+                        setShowHistoryModal(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 transition"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Restore
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

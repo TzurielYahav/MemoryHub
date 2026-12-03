@@ -12,10 +12,14 @@ import {
   AgentEditProposal,
   AgentMemoryCategory,
   AgentMemoryItem,
+  AgentMessage,
   AgentRunStep,
   AgentTokenUsage,
   AppSettings,
   CanvasBoard,
+  CanvasConnector,
+  CanvasNode,
+  CanvasVersionSnapshot,
   CalendarEvent,
   MeetingNote,
   PageBlock,
@@ -43,7 +47,7 @@ import {
   resolveTaskConflict,
 } from '../services/syncEngine';
 import { createInitialWorkspaceState } from '../services/seedData';
-import { LiveAgentProgress, runAgentTurn } from '../services/aiAgentService';
+import { AgentToolExecutors, LiveAgentProgress, runAgentTurn } from '../services/aiAgentService';
 import { maybeSummarizeConversationHistory } from '../services/agentMemoryService';
 import { transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
 import { isEmailAllowedByPolicy } from '../services/searchEngine';
@@ -103,6 +107,13 @@ export interface ActiveProjectFile {
   folderId?: string | null;
 }
 
+export interface AgentPromptRef {
+  type: 'project' | 'folder' | 'page' | 'file' | 'meeting' | 'canvas';
+  id: string;
+  name: string;
+  projectId?: string;
+}
+
 interface WorkspaceContextValue {
   state: WorkspaceState;
   isLoaded: boolean;
@@ -126,6 +137,12 @@ interface WorkspaceContextValue {
   setActiveProjectFile: (file: ActiveProjectFile | null) => void;
   quickCaptureMode: 'none' | 'task' | 'voice-agent' | 'text-agent';
   setQuickCaptureMode: (mode: 'none' | 'task' | 'voice-agent' | 'text-agent') => void;
+  agentPromptDraft: string;
+  setAgentPromptDraft: React.Dispatch<React.SetStateAction<string>>;
+  agentPromptRefs: AgentPromptRef[];
+  setAgentPromptRefs: React.Dispatch<React.SetStateAction<AgentPromptRef[]>>;
+  agentSelectedConvId: string | null;
+  setAgentSelectedConvId: (id: string | null) => void;
 
   // Project & Subfolder actions
   createProject: (name: string, description: string, icon: string, color: string) => Project;
@@ -194,8 +211,15 @@ interface WorkspaceContextValue {
   deleteFileToTrash: (id: string) => void;
 
   // Canvas actions
-  createCanvas: (projectId: string, folderId: string | null, title: string) => CanvasBoard;
+  createCanvas: (
+    projectId: string,
+    folderId: string | null,
+    title: string,
+    initialNodes?: CanvasNode[],
+    initialConnectors?: CanvasConnector[]
+  ) => CanvasBoard;
   updateCanvas: (id: string, patch: Partial<CanvasBoard>) => void;
+  restoreCanvasVersion: (canvasId: string, versionId: string) => void;
   deleteCanvasToTrash: (id: string) => void;
 
   // Meeting actions
@@ -225,14 +249,35 @@ interface WorkspaceContextValue {
   liveAgentRunState: {
     isRunning: boolean;
     currentLabel: string;
+    diagnosticStatus?: string;
+    startedAt: number;
     planSteps: string[];
     steps: AgentRunStep[];
+    streamingThought?: string;
+    streamingText?: string;
     tokenUsage?: AgentTokenUsage;
   } | null;
   sendAgentPrompt: (prompt: string, conversationId: string, scopeProjectId: string | null) => Promise<void>;
+  cancelAgentRun: () => void;
   resetAiTokenUsage: () => void;
   createNewConversation: (scopeProjectId: string | null) => AgentConversation;
+  deleteConversation: (conversationId: string) => void;
   clearConversationMessages: (conversationId: string) => void;
+  getAgentToolExecutors: () => AgentToolExecutors;
+  appendLiveVoiceTurn: (
+    conversationId: string,
+    turn: {
+      userText?: string;
+      assistantText?: string;
+      modelUsed?: string;
+      tokenUsage?: AgentTokenUsage;
+      editProposals?: AgentEditProposal[];
+      toolCalls?: AgentMessage['toolCalls'];
+      citations?: AgentMessage['citations'];
+      createdItems?: AgentMessage['createdItems'];
+      deletionSuggestion?: AgentMessage['deletionSuggestion'];
+    }
+  ) => void;
   addAgentMemory: (
     content: string,
     category?: AgentMemoryCategory,
@@ -430,13 +475,39 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     id: 'page-arch-overview',
   });
   const [quickCaptureMode, setQuickCaptureMode] = useState<'none' | 'task' | 'voice-agent' | 'text-agent'>('none');
+  const [agentPromptDraft, setAgentPromptDraft] = useState<string>(() => {
+    try {
+      return localStorage.getItem('memory_hub_agent_draft') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [agentPromptRefs, setAgentPromptRefs] = useState<AgentPromptRef[]>([]);
+  const [agentSelectedConvId, setAgentSelectedConvId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      if (agentPromptDraft) {
+        localStorage.setItem('memory_hub_agent_draft', agentPromptDraft);
+      } else {
+        localStorage.removeItem('memory_hub_agent_draft');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [agentPromptDraft]);
   const [liveAgentRunState, setLiveAgentRunState] = useState<{
     isRunning: boolean;
     currentLabel: string;
+    diagnosticStatus?: string;
+    startedAt: number;
     planSteps: string[];
     steps: AgentRunStep[];
+    streamingThought?: string;
+    streamingText?: string;
     tokenUsage?: AgentTokenUsage;
   } | null>(null);
+  const agentAbortControllerRef = useRef<AbortController | null>(null);
 
   const pendingMutationsRef = useRef<SyncMutation[]>([]);
   const debounceTimerRef = useRef<number | null>(null);
@@ -1578,7 +1649,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const createCanvas = useCallback(
-    (projectId: string, folderId: string | null, title: string): CanvasBoard => {
+    (
+      projectId: string,
+      folderId: string | null,
+      title: string,
+      initialNodes?: CanvasNode[],
+      initialConnectors?: CanvasConnector[]
+    ): CanvasBoard => {
       const now = new Date().toISOString();
       const canvas: CanvasBoard = {
         id: `canvas-${Date.now()}`,
@@ -1586,26 +1663,30 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         folderId,
         title: title.trim() || 'Untitled Canvas',
         viewport: { x: 40, y: 40, zoom: 1 },
-        nodes: [
-          {
-            id: `node-${Date.now()}-1`,
-            type: 'rounded_rect',
-            x: 140,
-            y: 120,
-            width: 200,
-            height: 90,
-            text: title.trim() || 'Start Idea',
-            fillColor: '#EEF2FF',
-            borderColor: '#4F46E5',
-            borderStyle: 'solid',
-            borderWidth: 2,
-            textColor: '#1E1B4B',
-            fontSize: 14,
-            textAlign: 'center',
-            zIndex: 1,
-          },
-        ],
-        connectors: [],
+        nodes:
+          initialNodes && initialNodes.length > 0
+            ? initialNodes
+            : [
+                {
+                  id: `node-${Date.now()}-1`,
+                  type: 'rounded_rect',
+                  x: 140,
+                  y: 120,
+                  width: 200,
+                  height: 90,
+                  text: title.trim() || 'Start Idea',
+                  fillColor: '#EEF2FF',
+                  borderColor: '#4F46E5',
+                  borderStyle: 'solid',
+                  borderWidth: 2,
+                  textColor: '#1E1B4B',
+                  fontSize: 14,
+                  textAlign: 'center',
+                  zIndex: 1,
+                },
+              ],
+        connectors: initialConnectors ? [...initialConnectors] : [],
+        versionHistory: [],
         isDeleted: false,
         createdAt: now,
         updatedAt: now,
@@ -1631,6 +1712,47 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           c.id === id ? { ...c, ...patch, updatedAt: now } : c
         ),
       }));
+    },
+    [queueSyncMutation]
+  );
+
+  const restoreCanvasVersion = useCallback(
+    (canvasId: string, versionId: string) => {
+      const now = new Date().toISOString();
+      setState((prev) => {
+        let restoredForCloud: CanvasBoard | null = null;
+        const nextCanvases = prev.canvases.map((c) => {
+          if (c.id !== canvasId) return c;
+          const snap = (c.versionHistory || []).find((v) => v.id === versionId);
+          if (!snap) return c;
+          const backup: CanvasVersionSnapshot = {
+            id: `cver-${Date.now()}`,
+            canvasId: c.id,
+            timestamp: now,
+            reason: 'manual_snapshot',
+            summary: `Backed up state before restoring snapshot from ${new Date(
+              snap.timestamp
+            ).toLocaleTimeString()}`,
+            title: c.title,
+            nodes: c.nodes.map((n) => ({ ...n })),
+            connectors: c.connectors.map((cn) => ({ ...cn })),
+          };
+          const updated: CanvasBoard = {
+            ...c,
+            title: snap.title,
+            nodes: snap.nodes.map((n) => ({ ...n })),
+            connectors: snap.connectors.map((cn) => ({ ...cn })),
+            versionHistory: [backup, ...(c.versionHistory || [])],
+            updatedAt: now,
+          };
+          restoredForCloud = updated;
+          return updated;
+        });
+        if (restoredForCloud) {
+          queueSyncMutation('canvases', (restoredForCloud as CanvasBoard).id, 'upsert', restoredForCloud);
+        }
+        return { ...prev, canvases: nextCanvases };
+      });
     },
     [queueSyncMutation]
   );
@@ -2121,6 +2243,79 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // --- AI Agent & Stateful Orchestration Graph Workflow (FR-7.1 - FR-7.15) ---
 
+  const getLocalTodayKey = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+  };
+
+  const maybeAutoTitle = (currentTitle: string, promptText: string): string => {
+    const isGeneric = /^(Conversation\s+\d+|New Conversation|Main Workspace Agent)$/i.test(
+      currentTitle.trim()
+    );
+    if (!isGeneric) return currentTitle;
+    const cleaned = promptText.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return currentTitle;
+    return cleaned.length > 42 ? `${cleaned.slice(0, 42)}…` : cleaned;
+  };
+
+  const accumulateTokenUsageState = (
+    prevUsage: WorkspaceState['aiTokenUsage'] | undefined,
+    tok: AgentTokenUsage | undefined,
+    rawModelUsed: string | undefined
+  ): WorkspaceState['aiTokenUsage'] | undefined => {
+    if (!tok || tok.totalTokens <= 0) return prevUsage;
+    const base = prevUsage || {
+      promptTokens: 0,
+      completionTokens: 0,
+      thoughtsTokens: 0,
+      totalTokens: 0,
+      requestsCount: 0,
+      dailyModelUsage: {},
+    };
+    const dayKey = getLocalTodayKey();
+    const cleanModel = (rawModelUsed || 'unknown').replace(/^(gemini-live|gemini|openai|claude):/i, '');
+    const prevDaily = base.dailyModelUsage || {};
+    const prevDayMap = prevDaily[dayKey] || {};
+    const prevModelBucket = prevDayMap[cleanModel] || {
+      promptTokens: 0,
+      completionTokens: 0,
+      thoughtsTokens: 0,
+      totalTokens: 0,
+      requestsCount: 0,
+    };
+
+    return {
+      promptTokens: base.promptTokens + tok.promptTokens,
+      completionTokens: base.completionTokens + tok.completionTokens,
+      thoughtsTokens: base.thoughtsTokens + (tok.thoughtsTokens || 0),
+      totalTokens: base.totalTokens + tok.totalTokens,
+      requestsCount: base.requestsCount + 1,
+      lastUpdatedAt: new Date().toISOString(),
+      dailyModelUsage: {
+        ...prevDaily,
+        [dayKey]: {
+          ...prevDayMap,
+          [cleanModel]: {
+            promptTokens: prevModelBucket.promptTokens + tok.promptTokens,
+            completionTokens: prevModelBucket.completionTokens + tok.completionTokens,
+            thoughtsTokens: prevModelBucket.thoughtsTokens + (tok.thoughtsTokens || 0),
+            totalTokens: prevModelBucket.totalTokens + tok.totalTokens,
+            requestsCount: prevModelBucket.requestsCount + 1,
+          },
+        },
+      },
+    };
+  };
+
+  const cancelAgentRun = useCallback(() => {
+    if (agentAbortControllerRef.current) {
+      agentAbortControllerRef.current.abort();
+      agentAbortControllerRef.current = null;
+    }
+  }, []);
+
   const sendAgentPrompt = useCallback(
     async (prompt: string, conversationId: string, scopeProjectId: string | null) => {
       const trimmed = prompt.trim();
@@ -2140,16 +2335,28 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...prev,
         conversations: prev.conversations.map((c) =>
           c.id === conversationId
-            ? { ...c, scopeProjectId, messages: [...c.messages, userMessage], updatedAt: now }
+            ? {
+                ...c,
+                title: maybeAutoTitle(c.title, trimmed),
+                scopeProjectId,
+                messages: [...c.messages, userMessage],
+                updatedAt: now,
+              }
             : c
         ),
       }));
+
+      const abortController = new AbortController();
+      agentAbortControllerRef.current = abortController;
+      const runStartedAt = Date.now();
 
       setLiveAgentRunState({
         isRunning: true,
         currentLabel: /[\u0590-\u05FF]/.test(trimmed)
           ? 'מנתח בקשה ובוחר כלים...'
           : 'Analyzing request & selecting tools...',
+        diagnosticStatus: `Connecting to ${state.settings.selectedModelId}...`,
+        startedAt: runStartedAt,
         planSteps: [],
         steps: [],
       });
@@ -2222,6 +2429,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             },
             createFolder: ({ projectId, parentId, name, icon }) =>
               createSubfolder(projectId, parentId ?? null, name, icon),
+            createCanvas: ({ projectId, folderId, title, nodes, connectors }) =>
+              createCanvas(projectId, folderId ?? null, title, nodes, connectors),
             moveItem: ({ itemType, itemId, targetProjectId, targetFolderId }) => {
               moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
               return true;
@@ -2232,11 +2441,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             setLiveAgentRunState({
               isRunning: true,
               currentLabel: progress.currentLabel,
+              diagnosticStatus: progress.diagnosticStatus,
+              startedAt: progress.startedAt,
               planSteps: progress.planSteps,
               steps: progress.steps,
+              streamingThought: progress.streamingThought,
+              streamingText: progress.streamingText,
               tokenUsage: progress.tokenUsage,
             });
-          }
+          },
+          abortController.signal
         );
 
         const updatedConvForSummary: AgentConversation | null = existingConv
@@ -2248,43 +2462,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         const turnTokens = turnResult.assistantMessage.tokenUsage;
 
-        setState((prev) => {
-          const prevUsage = prev.aiTokenUsage || {
-            promptTokens: 0,
-            completionTokens: 0,
-            thoughtsTokens: 0,
-            totalTokens: 0,
-            requestsCount: 0,
-          };
-          return {
-            ...prev,
-            aiTokenUsage: turnTokens
+        setState((prev) => ({
+          ...prev,
+          aiTokenUsage: accumulateTokenUsageState(
+            prev.aiTokenUsage,
+            turnTokens,
+            turnResult.assistantMessage.modelUsed
+          ),
+          editProposals: [...turnResult.editProposals, ...prev.editProposals],
+          conversations: prev.conversations.map((c) =>
+            c.id === conversationId
               ? {
-                  promptTokens: prevUsage.promptTokens + turnTokens.promptTokens,
-                  completionTokens: prevUsage.completionTokens + turnTokens.completionTokens,
-                  thoughtsTokens: prevUsage.thoughtsTokens + (turnTokens.thoughtsTokens || 0),
-                  totalTokens: prevUsage.totalTokens + turnTokens.totalTokens,
-                  requestsCount: prevUsage.requestsCount + 1,
-                  lastUpdatedAt: new Date().toISOString(),
+                  ...c,
+                  messages: [...c.messages, turnResult.assistantMessage],
+                  updatedAt: new Date().toISOString(),
                 }
-              : prev.aiTokenUsage,
-            editProposals: [...turnResult.editProposals, ...prev.editProposals],
-            conversations: prev.conversations.map((c) =>
-              c.id === conversationId
-                ? {
-                    ...c,
-                    messages: [...c.messages, turnResult.assistantMessage],
-                    updatedAt: new Date().toISOString(),
-                  }
-                : c
-            ),
-          };
-        });
+              : c
+          ),
+        }));
 
         // Background Short-Term Memory Rolling Summarizer (non-blocking)
         const { selectedProvider, selectedModelId, apiKeys } = state.settings;
         const activeKey = (apiKeys[selectedProvider] || '').trim();
-        if (updatedConvForSummary && activeKey) {
+        if (updatedConvForSummary && activeKey && !abortController.signal.aborted) {
           maybeSummarizeConversationHistory({
             conversation: updatedConvForSummary,
             provider: selectedProvider,
@@ -2311,6 +2511,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             });
         }
       } finally {
+        agentAbortControllerRef.current = null;
         setLiveAgentRunState(null);
       }
     },
@@ -2325,6 +2526,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       addAgentMemory,
       deleteAgentMemory,
       createSubfolder,
+      createCanvas,
       moveItemToLocation,
     ]
   );
@@ -2332,9 +2534,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const createNewConversation = useCallback(
     (scopeProjectId: string | null): AgentConversation => {
       const now = new Date().toISOString();
+      let maxNum = 0;
+      for (const existing of state.conversations) {
+        const m = /^Conversation\s+(\d+)$/i.exec(existing.title.trim());
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (n > maxNum) maxNum = n;
+        }
+      }
+      const nextNum = Math.max(maxNum + 1, state.conversations.length + 1);
       const conv: AgentConversation = {
-        id: `conv-${Date.now()}`,
-        title: `Conversation ${state.conversations.length + 1}`,
+        id: `conv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: `Conversation ${nextNum}`,
         scopeProjectId,
         messages: [],
         createdAt: now,
@@ -2346,7 +2557,191 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }));
       return conv;
     },
-    [state.conversations.length]
+    [state.conversations]
+  );
+
+  const deleteConversation = useCallback((conversationId: string) => {
+    const now = new Date().toISOString();
+    setState((prev) => {
+      const remaining = prev.conversations.filter((c) => c.id !== conversationId);
+      if (remaining.length === 0) {
+        const fresh: AgentConversation = {
+          id: `conv-${Date.now()}`,
+          title: 'New Conversation',
+          scopeProjectId: null,
+          messages: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        return { ...prev, conversations: [fresh] };
+      }
+      return { ...prev, conversations: remaining };
+    });
+  }, []);
+
+  const getAgentToolExecutors = useCallback((): AgentToolExecutors => {
+    return {
+      createTask: (input) =>
+        createTask({
+          projectId: input.projectId,
+          title: input.title,
+          description: input.description,
+          priority: input.priority,
+          dueDate: input.dueDate,
+          dueTime: input.dueTime,
+          sourceType: 'agent',
+          sourceTitle: 'AI Agent Voice',
+        }),
+      editTask: (taskId, patch) => {
+        const found = state.tasks.find((t) => !t.isDeleted && t.id === taskId);
+        if (!found) return null;
+        updateTask(taskId, patch);
+        return { ...found, ...patch };
+      },
+      createPage: (input) => {
+        const blocks: PageBlock[] = input.blocks.map((b, idx) => ({
+          id: `blk-agent-${Date.now()}-${idx}`,
+          type: b.type,
+          content: b.content,
+          checked: b.checked,
+          dir: 'auto',
+          updatedAt: new Date().toISOString(),
+        }));
+        return createPage(
+          input.projectId,
+          input.folderId ?? null,
+          input.title,
+          '✨',
+          blocks,
+          true
+        );
+      },
+      renameFile: (fileId, newName) => {
+        const found = state.files.find((f) => !f.isDeleted && f.id === fileId);
+        if (!found) return null;
+        renameWorkspaceFile(fileId, newName);
+        return { ...found, name: newName };
+      },
+      createEvent: (input) =>
+        createCalendarEvent({
+          title: input.title,
+          date: input.date,
+          startTime: input.startTime,
+          endTime: input.endTime || '',
+          colorId: input.colorId,
+          description: input.description,
+        }),
+      editEvent: (input) => updateCalendarEvent(input),
+      saveMemory: ({ content, category }) => addAgentMemory(content, category, 'agent'),
+      removeMemory: (memoryId) => {
+        const exists = (state.agentMemories || []).some(
+          (m) => !m.isDeleted && m.id === memoryId
+        );
+        if (!exists) return false;
+        deleteAgentMemory(memoryId);
+        return true;
+      },
+      createFolder: ({ projectId, parentId, name, icon }) =>
+        createSubfolder(projectId, parentId ?? null, name, icon),
+      createCanvas: ({ projectId, folderId, title, nodes, connectors }) =>
+        createCanvas(projectId, folderId ?? null, title, nodes, connectors),
+      moveItem: ({ itemType, itemId, targetProjectId, targetFolderId }) => {
+        moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
+        return true;
+      },
+    };
+  }, [
+    state.tasks,
+    state.files,
+    state.agentMemories,
+    createTask,
+    updateTask,
+    createPage,
+    renameWorkspaceFile,
+    createCalendarEvent,
+    updateCalendarEvent,
+    addAgentMemory,
+    deleteAgentMemory,
+    createSubfolder,
+    createCanvas,
+    moveItemToLocation,
+  ]);
+
+  const appendLiveVoiceTurn = useCallback(
+    (
+      conversationId: string,
+      turn: {
+        userText?: string;
+        assistantText?: string;
+        modelUsed?: string;
+        tokenUsage?: AgentTokenUsage;
+        editProposals?: AgentEditProposal[];
+        toolCalls?: AgentMessage['toolCalls'];
+        citations?: AgentMessage['citations'];
+        createdItems?: AgentMessage['createdItems'];
+        deletionSuggestion?: AgentMessage['deletionSuggestion'];
+      }
+    ) => {
+      const now = new Date().toISOString();
+      const newMessages: AgentMessage[] = [];
+      if (turn.userText && turn.userText.trim()) {
+        newMessages.push({
+          id: `msg-voice-user-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          role: 'user',
+          content: turn.userText.trim(),
+          timestamp: now,
+        });
+      }
+      if (
+        (turn.assistantText && turn.assistantText.trim()) ||
+        (turn.toolCalls && turn.toolCalls.length > 0) ||
+        (turn.editProposals && turn.editProposals.length > 0)
+      ) {
+        newMessages.push({
+          id: `msg-voice-asst-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          role: 'assistant',
+          content: turn.assistantText?.trim() || 'Done.',
+          timestamp: now,
+          modelUsed: turn.modelUsed,
+          tokenUsage: turn.tokenUsage,
+          citations: turn.citations && turn.citations.length > 0 ? turn.citations : undefined,
+          createdItems:
+            turn.createdItems && turn.createdItems.length > 0 ? turn.createdItems : undefined,
+          editProposalIds:
+            turn.editProposals && turn.editProposals.length > 0
+              ? turn.editProposals.map((p) => p.id)
+              : undefined,
+          toolCalls: turn.toolCalls && turn.toolCalls.length > 0 ? turn.toolCalls : undefined,
+          deletionSuggestion: turn.deletionSuggestion,
+        });
+      }
+
+      if (newMessages.length === 0) return;
+
+      setState((prev) => ({
+        ...prev,
+        aiTokenUsage: accumulateTokenUsageState(
+          prev.aiTokenUsage,
+          turn.tokenUsage,
+          turn.modelUsed
+        ),
+        editProposals:
+          turn.editProposals && turn.editProposals.length > 0
+            ? [...turn.editProposals, ...prev.editProposals]
+            : prev.editProposals,
+        conversations: prev.conversations.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                title: turn.userText ? maybeAutoTitle(c.title, turn.userText) : c.title,
+                messages: [...c.messages, ...newMessages],
+                updatedAt: now,
+              }
+            : c
+        ),
+      }));
+    },
+    []
   );
 
   const clearConversationMessages = useCallback((conversationId: string) => {
@@ -2376,6 +2771,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         totalTokens: 0,
         requestsCount: 0,
         lastUpdatedAt: new Date().toISOString(),
+        dailyModelUsage: {},
       },
     }));
   }, []);
@@ -2402,6 +2798,75 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           };
         }
 
+        // Handle Canvas Visual Diff Proposal Acceptance (New Canvas OR Existing Canvas with Version History snapshot!)
+        if (proposal.targetType === 'canvas' && proposal.afterCanvasState) {
+          if (proposal.isNewFile) {
+            const newCanvas: CanvasBoard = {
+              id: proposal.targetId,
+              projectId: proposal.projectId,
+              folderId: proposal.folderId ?? null,
+              title: proposal.afterCanvasState.title || proposal.targetTitle || 'Untitled Canvas',
+              viewport: { x: 40, y: 40, zoom: 1 },
+              nodes: proposal.afterCanvasState.nodes.map((n) => ({ ...n })),
+              connectors: proposal.afterCanvasState.connectors.map((cn) => ({ ...cn })),
+              versionHistory: [],
+              isDeleted: false,
+              createdAt: now,
+              updatedAt: now,
+            };
+            queueSyncMutation('canvases', newCanvas.id, 'upsert', newCanvas);
+            return {
+              ...prev,
+              canvases: [newCanvas, ...prev.canvases.filter((c) => c.id !== newCanvas.id)],
+              editProposals: prev.editProposals.map((p) =>
+                p.id === proposalId ? { ...p, status: 'accepted_all' } : p
+              ),
+            };
+          }
+
+          let syncedCanvasForCloud: CanvasBoard | null = null;
+          const nextCanvases = prev.canvases.map((canvas) => {
+            if (canvas.id !== proposal.targetId) return canvas;
+            const snapshot: CanvasVersionSnapshot = {
+              id: `cver-agent-${Date.now()}`,
+              canvasId: canvas.id,
+              timestamp: now,
+              reason: 'agent_edit',
+              summary: `Before applying AI Agent proposal: "${proposal.summaryOfChanges}"`,
+              title: canvas.title,
+              nodes: canvas.nodes.map((n) => ({ ...n })),
+              connectors: canvas.connectors.map((cn) => ({ ...cn })),
+            };
+            const updatedCanvas: CanvasBoard = {
+              ...canvas,
+              title: proposal.afterCanvasState!.title || canvas.title,
+              nodes: proposal.afterCanvasState!.nodes.map((n) => ({ ...n })),
+              connectors: proposal.afterCanvasState!.connectors.map((cn) => ({ ...cn })),
+              versionHistory: [snapshot, ...(canvas.versionHistory || [])],
+              updatedAt: now,
+            };
+            syncedCanvasForCloud = updatedCanvas;
+            return updatedCanvas;
+          });
+
+          if (syncedCanvasForCloud) {
+            queueSyncMutation(
+              'canvases',
+              (syncedCanvasForCloud as CanvasBoard).id,
+              'upsert',
+              syncedCanvasForCloud
+            );
+          }
+
+          return {
+            ...prev,
+            canvases: nextCanvases,
+            editProposals: prev.editProposals.map((p) =>
+              p.id === proposalId ? { ...p, status: 'accepted_all' } : p
+            ),
+          };
+        }
+
         const acceptedSet =
           decision === 'accept_all'
             ? new Set(proposal.blockChanges.map((bc) => bc.blockId))
@@ -2410,12 +2875,65 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   proposal.blockChanges.filter((bc) => bc.accepted).map((bc) => bc.blockId)
               );
 
+        // Handle New Page Creation Proposal Acceptance
+        if (proposal.isNewFile && proposal.targetType === 'page') {
+          const acceptedBlocks: PageBlock[] = proposal.blockChanges
+            .filter((bc) => acceptedSet.has(bc.blockId))
+            .map(
+              (bc) =>
+                bc.afterBlock || {
+                  id: bc.blockId,
+                  type: 'paragraph' as const,
+                  content: bc.afterText,
+                  dir: 'auto' as const,
+                  updatedAt: now,
+                }
+            );
+          const newPage: PageDocument = {
+            id: proposal.targetId,
+            projectId: proposal.projectId,
+            folderId: proposal.folderId ?? null,
+            title: proposal.proposedTitle || proposal.targetTitle || 'Untitled Page',
+            icon: '✨',
+            blocks:
+              acceptedBlocks.length > 0
+                ? acceptedBlocks
+                : [
+                    {
+                      id: `blk-${Date.now()}-1`,
+                      type: 'paragraph',
+                      content: '',
+                      dir: 'auto',
+                      updatedAt: now,
+                    },
+                  ],
+            versionHistory: [],
+            createdByAgent: true,
+            isDeleted: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          queueSyncMutation('pages', newPage.id, 'upsert', newPage);
+          return {
+            ...prev,
+            pages: [newPage, ...prev.pages.filter((pg) => pg.id !== newPage.id)],
+            editProposals: prev.editProposals.map((p) =>
+              p.id === proposalId
+                ? {
+                    ...p,
+                    status: decision === 'accept_all' ? 'accepted_all' : 'accepted_partial',
+                  }
+                : p
+            ),
+          };
+        }
+
         let syncedPageForCloud: PageDocument | null = null;
 
         const nextPages = prev.pages.map((page) => {
           if (page.id !== proposal.targetId) return page;
 
-          // Save snapshot in Version History (FR-7.12)
+          // Save full pre-edit snapshot in Version History (FR-7.12)
           const snapshot = {
             id: `ver-agent-${Date.now()}`,
             pageId: page.id,
@@ -2423,30 +2941,69 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             reason: 'agent_edit' as const,
             summary: `Before applying AI Agent proposal: "${proposal.summaryOfChanges}"`,
             title: page.title,
-            blocks: page.blocks,
+            blocks: page.blocks.map((b) => ({ ...b })),
           };
 
-          const updatedBlocks = page.blocks.map((blk) => {
-            const change = proposal.blockChanges.find(
-              (bc) => bc.blockId === blk.id && bc.changeType === 'modified'
-            );
-            if (change && acceptedSet.has(blk.id)) {
-              return {
-                ...blk,
-                type: change.afterBlock?.type || blk.type,
-                content: change.afterText,
-                updatedAt: now,
-              };
-            }
-            return blk;
-          });
+          const deletedIds = new Set(
+            proposal.blockChanges
+              .filter((bc) => bc.changeType === 'deleted' && acceptedSet.has(bc.blockId))
+              .map((bc) => bc.blockId)
+          );
 
+          const updatedBlocks: PageBlock[] = [];
+          for (const blk of page.blocks) {
+            if (!deletedIds.has(blk.id)) {
+              const modChange = proposal.blockChanges.find(
+                (bc) => bc.blockId === blk.id && bc.changeType === 'modified'
+              );
+              if (modChange && acceptedSet.has(blk.id)) {
+                updatedBlocks.push({
+                  ...blk,
+                  type: modChange.afterBlock?.type || blk.type,
+                  content: modChange.afterText,
+                  checked:
+                    typeof modChange.afterBlock?.checked === 'boolean'
+                      ? modChange.afterBlock.checked
+                      : blk.checked,
+                  updatedAt: now,
+                });
+              } else {
+                updatedBlocks.push(blk);
+              }
+            }
+
+            // Insert any accepted new blocks targeted after this blockId
+            for (const addedAfter of proposal.blockChanges) {
+              if (
+                addedAfter.changeType === 'added' &&
+                addedAfter.insertAfterBlockId === blk.id &&
+                acceptedSet.has(addedAfter.blockId)
+              ) {
+                updatedBlocks.push(
+                  addedAfter.afterBlock || {
+                    id: addedAfter.blockId,
+                    type: 'paragraph',
+                    content: addedAfter.afterText,
+                    dir: 'auto',
+                    updatedAt: now,
+                  }
+                );
+              }
+            }
+          }
+
+          // Append accepted new blocks without an insertAfterBlockId (or whose anchor was not found)
+          const existingIds = new Set(page.blocks.map((b) => b.id));
           for (const addedChange of proposal.blockChanges) {
-            if (addedChange.changeType === 'added' && acceptedSet.has(addedChange.blockId)) {
+            if (
+              addedChange.changeType === 'added' &&
+              acceptedSet.has(addedChange.blockId) &&
+              (!addedChange.insertAfterBlockId || !existingIds.has(addedChange.insertAfterBlockId))
+            ) {
               updatedBlocks.push(
                 addedChange.afterBlock || {
                   id: addedChange.blockId,
-                  type: 'callout',
+                  type: 'paragraph',
                   content: addedChange.afterText,
                   dir: 'auto',
                   updatedAt: now,
@@ -2457,6 +3014,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
           const updatedPage: PageDocument = {
             ...page,
+            title: proposal.proposedTitle || page.title,
             blocks: updatedBlocks,
             versionHistory: [snapshot, ...(page.versionHistory || [])],
             updatedAt: now,
@@ -3541,6 +4099,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveProjectFile,
       quickCaptureMode,
       setQuickCaptureMode,
+      agentPromptDraft,
+      setAgentPromptDraft,
+      agentPromptRefs,
+      setAgentPromptRefs,
+      agentSelectedConvId,
+      setAgentSelectedConvId,
       createProject,
       updateProject,
       deleteProjectToTrash,
@@ -3565,6 +4129,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteFileToTrash,
       createCanvas,
       updateCanvas,
+      restoreCanvasVersion,
       deleteCanvasToTrash,
       createMeetingNote,
       updateMeetingNote,
@@ -3574,9 +4139,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteMeetingToTrash,
       liveAgentRunState,
       sendAgentPrompt,
+      cancelAgentRun,
       resetAiTokenUsage,
       createNewConversation,
+      deleteConversation,
       clearConversationMessages,
+      getAgentToolExecutors,
+      appendLiveVoiceTurn,
       addAgentMemory,
       updateAgentMemory,
       deleteAgentMemory,
@@ -3620,6 +4189,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedFileId,
       activeProjectFile,
       quickCaptureMode,
+      agentPromptDraft,
+      agentPromptRefs,
+      agentSelectedConvId,
       createProject,
       updateProject,
       deleteProjectToTrash,
@@ -3644,6 +4216,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteFileToTrash,
       createCanvas,
       updateCanvas,
+      restoreCanvasVersion,
       deleteCanvasToTrash,
       createMeetingNote,
       updateMeetingNote,
@@ -3653,9 +4226,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteMeetingToTrash,
       liveAgentRunState,
       sendAgentPrompt,
+      cancelAgentRun,
       resetAiTokenUsage,
       createNewConversation,
+      deleteConversation,
       clearConversationMessages,
+      getAgentToolExecutors,
+      appendLiveVoiceTurn,
       addAgentMemory,
       updateAgentMemory,
       deleteAgentMemory,

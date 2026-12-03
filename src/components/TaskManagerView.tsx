@@ -63,7 +63,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
   const [customIntervalDays, setCustomIntervalDays] = useState<number>(3);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [targetProjectForNew, setTargetProjectForNew] = useState<string>(
-    projectId || state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026'
+    projectId || ''
   );
 
   // New tag creation inline
@@ -89,7 +89,8 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
         if (task.isDeleted) return false;
         if (!isGlobalView && projectId && task.projectId !== projectId) return false;
         if (!isGlobalView && folderId && task.folderId !== folderId) return false;
-        if (isGlobalView && projectFilter !== 'all' && task.projectId !== projectFilter) return false;
+        if (isGlobalView && projectFilter === 'none' && task.projectId) return false;
+        if (isGlobalView && projectFilter !== 'all' && projectFilter !== 'none' && task.projectId !== projectFilter) return false;
         if (priorityFilter !== 'all' && task.priority !== priorityFilter) return false;
         if (tagFilter !== 'all' && !task.tagIds.includes(tagFilter)) return false;
 
@@ -220,6 +221,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
               className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
             >
               <option value="all">All Projects</option>
+              <option value="none">📥 No Project</option>
               {state.projects
                 .filter((p) => !p.isDeleted)
                 .map((p) => (
@@ -308,6 +310,9 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                 onChange={(e) => setTargetProjectForNew(e.target.value)}
                 className="bg-transparent font-medium focus:outline-none"
               >
+                <option value="" className="dark:bg-notion-darkCard">
+                  📥 No Project
+                </option>
                 {state.projects
                   .filter((p) => !p.isDeleted)
                   .map((p) => (
@@ -594,6 +599,11 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                             <span>{proj.icon}</span>
                             <span>{proj.name}</span>
                           </button>
+                        )}
+                        {isGlobalView && !proj && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                            📥 No Project
+                          </span>
                         )}
 
                         {task.dueDate && (
