@@ -3,6 +3,8 @@ import { extractGoogleClientId, GOOGLE_SCOPES } from '../googleAuthService';
 import { dataUrlToBlob, blobToDataUrl } from '../googleDriveService';
 import { hydrateFromFirestore, sanitizePayloadForFirestore } from '../firestoreSyncService';
 import { buildGmailAllowlistQuery } from '../googleWorkspaceService';
+import { AGENT_TOOL_DEFINITIONS, buildAllowedWorkspaceContext } from '../aiAgentService';
+import { createInitialWorkspaceState } from '../seedData';
 
 describe('Google Authentication & Scopes', () => {
   it('includes required Drive, Calendar, and Gmail scopes according to PRD', () => {
@@ -139,5 +141,41 @@ describe('Firebase Firestore Spark Free-Tier Discipline (PRD Section 6.4)', () =
     // Hydrating back must match the original nested array structure
     const restored = hydrateFromFirestore(sanitized);
     expect(restored).toEqual(pagePayload);
+  });
+});
+
+describe('Custom AI Agent Context Privacy & Tools', () => {
+  it('excludes projects marked excludeFromAgent and includes allowed projects and calendar events', () => {
+    const state = createInitialWorkspaceState();
+    const excludedProj = state.projects.find((p) => p.excludeFromAgent);
+    const allowedProj = state.projects.find((p) => !p.excludeFromAgent && !p.isDeleted);
+
+    const { allowedProjectIds, contextText } = buildAllowedWorkspaceContext(state, null);
+
+    expect(allowedProj).toBeDefined();
+    expect(allowedProjectIds.has(allowedProj!.id)).toBe(true);
+    if (excludedProj) {
+      expect(allowedProjectIds.has(excludedProj.id)).toBe(false);
+    }
+    expect(contextText).toContain('=== ALLOWED PROJECTS ===');
+    expect(contextText).toContain('=== WORKSPACE ITEM COUNTS');
+  });
+
+  it('exposes tools to list/read workspace items, propose page diffs, and create/edit tasks and events', () => {
+    const toolNames = AGENT_TOOL_DEFINITIONS.map((t) => t.name);
+    expect(toolNames).toContain('create_plan');
+    expect(toolNames).toContain('list_tasks');
+    expect(toolNames).toContain('list_events');
+    expect(toolNames).toContain('search_workspace');
+    expect(toolNames).toContain('read_page');
+    expect(toolNames).toContain('read_file');
+    expect(toolNames).toContain('create_task');
+    expect(toolNames).toContain('edit_task');
+    expect(toolNames).toContain('create_page');
+    expect(toolNames).toContain('propose_page_edit');
+    expect(toolNames).toContain('rename_file');
+    expect(toolNames).toContain('create_event');
+    expect(toolNames).toContain('edit_event');
+    expect(toolNames).toContain('save_memory');
   });
 });

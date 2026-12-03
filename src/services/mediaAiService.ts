@@ -44,14 +44,18 @@ let activeGeminiApiVersion: 'v1beta' | 'v1' = 'v1beta';
 let cachedGeminiDiscovery: { key: string; discovery: DiscoveredGeminiModels; timestamp: number } | null = null;
 
 const GEMINI_FALLBACK_CANDIDATES = [
-  'gemini-2.0-flash',
-  'gemini-1.5-flash-latest',
-  'gemini-1.5-flash',
-  'gemini-2.0-flash-exp',
-  'gemini-1.5-pro-latest',
-  'gemini-1.5-pro',
-  'gemini-2.5-flash',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-pro-preview',
+  'gemini-3-flash-preview',
   'gemini-2.5-pro',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
 ];
 
 /**
@@ -60,10 +64,12 @@ const GEMINI_FALLBACK_CANDIDATES = [
  * Filters strictly for models with supportedGenerationMethods including 'generateContent'.
  */
 export async function discoverAvailableGeminiModels(
-  geminiKey: string
+  geminiKey: string,
+  forceRefresh: boolean = false
 ): Promise<DiscoveredGeminiModels> {
   const now = Date.now();
   if (
+    !forceRefresh &&
     cachedGeminiDiscovery &&
     cachedGeminiDiscovery.key === geminiKey &&
     now - cachedGeminiDiscovery.timestamp < 5 * 60 * 1000 &&
@@ -117,30 +123,29 @@ export async function discoverAvailableGeminiModels(
           .filter((name) => name && !isDisallowedModel(name));
 
         if (validModels.length > 0) {
-          // Sort prioritized:
-          // 1. Stable Flash models (gemini-1.5-flash, gemini-2.0-flash)
-          // 2. Stable Pro models
-          // 3. Other Flash models
-          // 4. De-prioritize experimental/preview/thinking variants
+          // Sort prioritized: newest Gemini 4 / 3.x / 2.5 models first, stable over preview
           const sorted = [...validModels].sort((a, b) => {
             const score = (name: string) => {
               const lower = name.toLowerCase();
               let s = 0;
-              // Flash gets highest priority (fast, low latency, native audio capable)
-              if (lower.includes('flash')) s += 100;
-              // Major versions
-              if (lower.startsWith('gemini-2.')) s += 30;
-              else if (lower.startsWith('gemini-1.5')) s += 20;
-              // Preferred stable aliases
-              if (lower === 'gemini-1.5-flash' || lower === 'gemini-2.0-flash') s += 25;
-              if (lower.includes('latest')) s += 15;
-              // Pro models
-              if (lower.includes('pro')) s += 40;
-              // Heavy penalties for preview/experimental/thinking/deprecated
-              if (lower.includes('deprecated')) s -= 80;
-              if (lower.includes('preview')) s -= 60;
+              if (lower.startsWith('gemini-4')) s += 300;
+              else if (lower.startsWith('gemini-3.8')) s += 260;
+              else if (lower.startsWith('gemini-3.6')) s += 240;
+              else if (lower.startsWith('gemini-3.5')) s += 220;
+              else if (lower.startsWith('gemini-3')) s += 200;
+              else if (lower.startsWith('gemini-2.5')) s += 160;
+              else if (lower.startsWith('gemini-2.')) s += 120;
+              else if (lower.startsWith('gemini-1.5')) s += 60;
+
+              if (lower.includes('carbon')) s += 45;
+              if (lower.includes('neon')) s += 40;
+              if (lower.includes('pro')) s += 35;
+              if (lower.includes('flash')) s += 25;
+              if (lower.includes('lite')) s -= 10;
+
+              if (lower.includes('deprecated')) s -= 150;
               if (lower.includes('exp')) s -= 40;
-              if (lower.includes('thinking')) s -= 30;
+              if (lower.includes('preview')) s -= 20;
               return -s; // ascending sort by negative score
             };
             return score(a) - score(b);
@@ -178,13 +183,19 @@ export async function discoverWorkingGeminiModel(geminiKey: string): Promise<str
  */
 export async function callGeminiGenerateContent(
   geminiKey: string,
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; status: number; data?: any; error?: string }> {
+  payload: Record<string, unknown>,
+  preferredModel?: string
+): Promise<{ ok: boolean; status: number; data?: any; error?: string; modelUsed?: string }> {
   const discovery = await discoverAvailableGeminiModels(geminiKey);
   const modelsToTry = [...discovery.models];
 
-  // If a model has succeeded previously in this session, attempt it first
-  if (activeGeminiModel && modelsToTry.includes(activeGeminiModel)) {
+  // If caller requested a specific model, try it first
+  if (preferredModel) {
+    const existingIdx = modelsToTry.indexOf(preferredModel);
+    if (existingIdx >= 0) modelsToTry.splice(existingIdx, 1);
+    modelsToTry.unshift(preferredModel);
+  } else if (activeGeminiModel && modelsToTry.includes(activeGeminiModel)) {
+    // If a model has succeeded previously in this session, attempt it first
     const idx = modelsToTry.indexOf(activeGeminiModel);
     modelsToTry.splice(idx, 1);
     modelsToTry.unshift(activeGeminiModel);
@@ -193,17 +204,24 @@ export async function callGeminiGenerateContent(
   let lastError = '';
   let lastStatus = 500;
   const attemptedModels: string[] = [];
+  const needsV1Beta = Boolean(payload.tools || payload.systemInstruction);
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const currentModel = modelsToTry[i];
     attemptedModels.push(currentModel);
 
-    // Try primary discovered API version first, then fallback to other if 404
-    const primaryVer: 'v1beta' | 'v1' =
-      activeGeminiModel === currentModel ? activeGeminiApiVersion : discovery.apiVersion;
-    const secondaryVer: 'v1beta' | 'v1' = discovery.apiVersion === 'v1beta' ? 'v1' : 'v1beta';
-    const apiVersionsToTry: Array<'v1beta' | 'v1'> =
-      primaryVer === secondaryVer ? [primaryVer] : [primaryVer, secondaryVer];
+    // Prefer v1beta when using tools or systemInstruction
+    const primaryVer: 'v1beta' | 'v1' = needsV1Beta
+      ? 'v1beta'
+      : activeGeminiModel === currentModel
+      ? activeGeminiApiVersion
+      : discovery.apiVersion;
+    const secondaryVer: 'v1beta' | 'v1' = primaryVer === 'v1beta' ? 'v1' : 'v1beta';
+    const apiVersionsToTry: Array<'v1beta' | 'v1'> = needsV1Beta
+      ? ['v1beta']
+      : primaryVer === secondaryVer
+      ? [primaryVer]
+      : [primaryVer, secondaryVer];
 
     for (const apiVer of apiVersionsToTry) {
       const url = `https://generativelanguage.googleapis.com/${apiVer}/models/${encodeURIComponent(
@@ -221,7 +239,7 @@ export async function callGeminiGenerateContent(
           activeGeminiModel = currentModel;
           activeGeminiApiVersion = apiVer;
           const data = await res.json();
-          return { ok: true, status: res.status, data };
+          return { ok: true, status: res.status, data, modelUsed: currentModel };
         }
 
         lastStatus = res.status;

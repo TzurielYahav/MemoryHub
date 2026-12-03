@@ -176,7 +176,10 @@ export async function loadWorkspaceFromLocalDb(): Promise<WorkspaceState> {
   try {
     const stored = await get<WorkspaceState>(STORAGE_KEY);
     if (stored && stored.projects && stored.settings) {
-      return stored;
+      return {
+        ...stored,
+        agentMemories: stored.agentMemories || [],
+      };
     }
   } catch {
     // Fallback to localStorage
@@ -186,7 +189,12 @@ export async function loadWorkspaceFromLocalDb(): Promise<WorkspaceState> {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as WorkspaceState;
-      if (parsed && parsed.projects) return parsed;
+      if (parsed && parsed.projects) {
+        return {
+          ...parsed,
+          agentMemories: parsed.agentMemories || [],
+        };
+      }
     }
   } catch {
     // Ignore parse error

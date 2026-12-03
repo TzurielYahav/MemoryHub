@@ -151,6 +151,7 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
     executeRoutineNow,
     updateSettings,
     navigateToItem,
+    signInWithGoogle,
   } = useWorkspace();
   const t = useTranslations(state.settings.language);
 
@@ -167,10 +168,44 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
   const [newEventColorId, setNewEventColorId] = useState<string>(DEFAULT_EVENT_COLOR_ID);
   const [isCreatingEvent, setIsCreatingEvent] = useState(false);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
+  const [isReconnectingGoogle, setIsReconnectingGoogle] = useState(false);
   const [calendarSyncStatus, setCalendarSyncStatus] = useState<{
     success: boolean;
     message: string;
   } | null>(null);
+
+  const handleQuickReconnectGoogle = async (target: 'calendar' | 'gmail') => {
+    setIsReconnectingGoogle(true);
+    try {
+      const res = await signInWithGoogle();
+      if (!isMountedRef.current) return;
+      if (res.success) {
+        if (target === 'calendar') {
+          lastFetchedCalendarMonthRef.current = '';
+          setCalendarSyncStatus({
+            success: true,
+            message: 'Reconnected Google account and synced Calendar.',
+          });
+        } else {
+          didInitialGmailSyncRef.current = false;
+          setGmailSyncStatus({
+            success: true,
+            message: 'Reconnected Google account and synced Gmail.',
+          });
+        }
+      } else if (res.error) {
+        if (target === 'calendar') {
+          setCalendarSyncStatus({ success: false, message: res.error });
+        } else {
+          setGmailSyncStatus({ success: false, message: res.error });
+        }
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsReconnectingGoogle(false);
+      }
+    }
+  };
   const weekScrollRef = useRef<HTMLDivElement | null>(null);
   const lastFetchedCalendarMonthRef = useRef<string>('');
   const isMountedRef = useRef(true);
@@ -468,20 +503,36 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
         {/* Sync Status / Error Banner */}
         {calendarSyncStatus && (
           <div
-            className={`px-3.5 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+            className={`px-3.5 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
               calendarSyncStatus.success
                 ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                 : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
             }`}
           >
             <span>{calendarSyncStatus.message}</span>
-            <button
-              type="button"
-              onClick={() => setCalendarSyncStatus(null)}
-              className="opacity-60 hover:opacity-100"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-2">
+              {!calendarSyncStatus.success &&
+                /401|expired|reconnect/i.test(calendarSyncStatus.message) && (
+                  <button
+                    type="button"
+                    disabled={isReconnectingGoogle}
+                    onClick={() => handleQuickReconnectGoogle('calendar')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${isReconnectingGoogle ? 'animate-spin' : ''}`}
+                    />
+                    {isReconnectingGoogle ? 'Reconnecting...' : 'Reconnect Google'}
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setCalendarSyncStatus(null)}
+                className="opacity-60 hover:opacity-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1334,20 +1385,36 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
 
           {gmailSyncStatus && (
             <div
-              className={`px-3.5 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+              className={`px-3.5 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
                 gmailSyncStatus.success
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                   : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
               }`}
             >
               <span>{gmailSyncStatus.message}</span>
-              <button
-                type="button"
-                onClick={() => setGmailSyncStatus(null)}
-                className="opacity-60 hover:opacity-100"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {!gmailSyncStatus.success &&
+                  /401|expired|reconnect/i.test(gmailSyncStatus.message) && (
+                    <button
+                      type="button"
+                      disabled={isReconnectingGoogle}
+                      onClick={() => handleQuickReconnectGoogle('gmail')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isReconnectingGoogle ? 'animate-spin' : ''}`}
+                      />
+                      {isReconnectingGoogle ? 'Reconnecting...' : 'Reconnect Google'}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setGmailSyncStatus(null)}
+                  className="opacity-60 hover:opacity-100"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
 

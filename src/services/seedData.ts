@@ -885,6 +885,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
         proposedEditIds: [],
       },
     ],
+    agentMemories: [],
     usageStats: {
       dateKey: todayStr,
       readsToday: 142,

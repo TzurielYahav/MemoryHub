@@ -23,6 +23,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  AgentMemoryItem,
   CanvasBoard,
   MeetingNote,
   PageDocument,
@@ -306,6 +307,7 @@ export async function pullAllWorkspaceFromFirestore(
       'canvases',
       'meetings',
       'routines',
+      'agent_memories',
     ] as const;
 
     for (const colName of collectionsToFetch) {
@@ -337,6 +339,9 @@ export async function pullAllWorkspaceFromFirestore(
           break;
         case 'routines':
           result.routines = docs as Routine[];
+          break;
+        case 'agent_memories':
+          result.agentMemories = docs as AgentMemoryItem[];
           break;
       }
     }
@@ -376,6 +381,7 @@ export async function pushFullWorkspaceToFirestore(
     { name: 'canvases', items: state.canvases },
     { name: 'meetings', items: state.meetings },
     { name: 'routines', items: state.routines },
+    { name: 'agent_memories', items: state.agentMemories || [] },
   ];
 
   let totalWrites = 0;

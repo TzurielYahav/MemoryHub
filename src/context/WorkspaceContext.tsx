@@ -10,6 +10,10 @@ import React, {
 import {
   AgentConversation,
   AgentEditProposal,
+  AgentMemoryCategory,
+  AgentMemoryItem,
+  AgentRunStep,
+  AgentTokenUsage,
   AppSettings,
   CanvasBoard,
   CalendarEvent,
@@ -39,7 +43,8 @@ import {
   resolveTaskConflict,
 } from '../services/syncEngine';
 import { createInitialWorkspaceState } from '../services/seedData';
-import { runAgentTurn } from '../services/aiAgentService';
+import { LiveAgentProgress, runAgentTurn } from '../services/aiAgentService';
+import { maybeSummarizeConversationHistory } from '../services/agentMemoryService';
 import { transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
 import { isEmailAllowedByPolicy } from '../services/searchEngine';
 import {
@@ -65,6 +70,7 @@ import {
   fetchAllowedGmailMessages,
   fetchGoogleCalendarEvents,
   createGoogleCalendarEvent,
+  updateGoogleCalendarEvent,
   deleteGoogleCalendarEvent,
 } from '../services/googleWorkspaceService';
 import {
@@ -215,10 +221,25 @@ interface WorkspaceContextValue {
   ) => void;
   deleteMeetingToTrash: (id: string) => void;
 
-  // AI Agent & Diff Review actions
+  // AI Agent, Live Telemetry, Memory & Diff Review actions
+  liveAgentRunState: {
+    isRunning: boolean;
+    currentLabel: string;
+    planSteps: string[];
+    steps: AgentRunStep[];
+    tokenUsage?: AgentTokenUsage;
+  } | null;
   sendAgentPrompt: (prompt: string, conversationId: string, scopeProjectId: string | null) => Promise<void>;
+  resetAiTokenUsage: () => void;
   createNewConversation: (scopeProjectId: string | null) => AgentConversation;
   clearConversationMessages: (conversationId: string) => void;
+  addAgentMemory: (
+    content: string,
+    category?: AgentMemoryCategory,
+    source?: 'user' | 'agent'
+  ) => AgentMemoryItem;
+  updateAgentMemory: (id: string, content: string, category?: AgentMemoryCategory) => void;
+  deleteAgentMemory: (id: string) => void;
   applyEditProposalDecision: (
     proposalId: string,
     decision: 'accept_all' | 'accept_selected' | 'reject',
@@ -248,6 +269,15 @@ interface WorkspaceContextValue {
     date: string;
     startTime: string;
     endTime: string;
+    colorId?: string;
+    description?: string;
+  }) => Promise<{ success: boolean; event?: CalendarEvent; error?: string }>;
+  updateCalendarEvent: (input: {
+    eventId: string;
+    title?: string;
+    date?: string;
+    startTime?: string;
+    endTime?: string;
     colorId?: string;
     description?: string;
   }) => Promise<{ success: boolean; event?: CalendarEvent; error?: string }>;
@@ -362,6 +392,7 @@ function mergeWorkspaceWithRemote(
       audioDataUrl: winner.audioDataUrl || loc.audioDataUrl,
     })),
     routines: mergeItemsById(prev.routines, remote.routines),
+    agentMemories: mergeItemsById(prev.agentMemories || [], remote.agentMemories),
   };
 }
 
@@ -399,6 +430,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     id: 'page-arch-overview',
   });
   const [quickCaptureMode, setQuickCaptureMode] = useState<'none' | 'task' | 'voice-agent' | 'text-agent'>('none');
+  const [liveAgentRunState, setLiveAgentRunState] = useState<{
+    isRunning: boolean;
+    currentLabel: string;
+    planSteps: string[];
+    steps: AgentRunStep[];
+    tokenUsage?: AgentTokenUsage;
+  } | null>(null);
 
   const pendingMutationsRef = useRef<SyncMutation[]>([]);
   const debounceTimerRef = useRef<number | null>(null);
@@ -1857,13 +1895,239 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [queueSyncMutation]
   );
 
-  // --- AI Agent & Diff Approval Workflow (FR-7.1 - FR-7.15) ---
+  // --- Calendar Event Create / Update (used by Calendar UI and AI Agent tools) ---
+  const createCalendarEvent = useCallback(
+    async (input: {
+      title: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      colorId?: string;
+      description?: string;
+    }): Promise<{ success: boolean; event?: CalendarEvent; error?: string }> => {
+      const cleanTitle = input.title.trim();
+      if (!cleanTitle || !input.date) {
+        return { success: false, error: 'Event title and date are required.' };
+      }
+
+      const startTime = input.startTime || '10:00';
+      let endTime = input.endTime || '';
+      if (!endTime || endTime <= startTime) {
+        const [hh, mm] = startTime.split(':').map((n) => parseInt(n, 10) || 0);
+        endTime = `${String(Math.min(23, hh + 1)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      }
+
+      const startIso = `${input.date}T${startTime}:00`;
+      const endIso = `${input.date}T${endTime}:00`;
+      const colorId = input.colorId || DEFAULT_EVENT_COLOR_ID;
+      const colorHex =
+        getGoogleEventColorHex(colorId) || getGoogleEventColorHex(DEFAULT_EVENT_COLOR_ID);
+      const localId = `local-evt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+      const newEvent: CalendarEvent = {
+        id: localId,
+        googleEventId: localId,
+        title: cleanTitle,
+        description: input.description || 'Created in Memory Hub',
+        startIso,
+        endIso,
+        allDay: false,
+        color: colorHex,
+        colorId,
+        calendarId: 'primary',
+        calendarName: state.settings.googleAccount.email || 'Primary',
+        createdInApp: true,
+        source: 'google_calendar',
+      };
+
+      setState((prev) => ({
+        ...prev,
+        calendarEvents: [...prev.calendarEvents, newEvent],
+      }));
+
+      if (state.settings.googleAccount.connected && state.settings.googleAccount.accessToken) {
+        const gRes = await createGoogleCalendarEvent({
+          accessToken: state.settings.googleAccount.accessToken,
+          title: cleanTitle,
+          description: input.description || 'Created in Memory Hub',
+          startIso,
+          endIso,
+          allDay: false,
+          colorId,
+        });
+
+        if (gRes.success && gRes.googleEventId) {
+          const syncedEvent: CalendarEvent = {
+            ...newEvent,
+            id: `gcal-primary-${gRes.googleEventId}`,
+            googleEventId: gRes.googleEventId,
+            htmlLink: gRes.htmlLink,
+          };
+          setState((prev) => ({
+            ...prev,
+            calendarEvents: prev.calendarEvents.map((ev) =>
+              ev.id === localId ? syncedEvent : ev
+            ),
+          }));
+          return { success: true, event: syncedEvent };
+        }
+        return { success: false, event: newEvent, error: gRes.error };
+      }
+
+      return { success: true, event: newEvent };
+    },
+    [state.settings.googleAccount]
+  );
+
+  const updateCalendarEvent = useCallback(
+    async (input: {
+      eventId: string;
+      title?: string;
+      date?: string;
+      startTime?: string;
+      endTime?: string;
+      colorId?: string;
+      description?: string;
+    }): Promise<{ success: boolean; event?: CalendarEvent; error?: string }> => {
+      const target = state.calendarEvents.find(
+        (ev) => ev.id === input.eventId || ev.googleEventId === input.eventId
+      );
+      if (!target) {
+        return { success: false, error: `Calendar event "${input.eventId}" not found.` };
+      }
+
+      const nextDate = input.date || target.startIso.slice(0, 10);
+      const existingStartTime = target.startIso.length > 10 ? target.startIso.slice(11, 16) : '10:00';
+      const existingEndTime = target.endIso.length > 10 ? target.endIso.slice(11, 16) : '11:00';
+      const nextStartTime = input.startTime || existingStartTime;
+      let nextEndTime = input.endTime || existingEndTime;
+      if (nextEndTime <= nextStartTime) {
+        const [hh, mm] = nextStartTime.split(':').map((n) => parseInt(n, 10) || 0);
+        nextEndTime = `${String(Math.min(23, hh + 1)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      }
+
+      const nextStartIso = target.allDay && !input.startTime ? nextDate : `${nextDate}T${nextStartTime}:00`;
+      const nextEndIso = target.allDay && !input.endTime ? nextDate : `${nextDate}T${nextEndTime}:00`;
+      const nextColorId = input.colorId || target.colorId;
+      const nextColor = nextColorId ? getGoogleEventColorHex(nextColorId) || target.color : target.color;
+
+      const updatedEvent: CalendarEvent = {
+        ...target,
+        title: input.title !== undefined ? input.title.trim() || target.title : target.title,
+        description: input.description !== undefined ? input.description : target.description,
+        startIso: nextStartIso,
+        endIso: nextEndIso,
+        allDay: target.allDay && !input.startTime && !input.endTime,
+        colorId: nextColorId,
+        color: nextColor,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        calendarEvents: prev.calendarEvents.map((ev) =>
+          ev.id === target.id ? updatedEvent : ev
+        ),
+      }));
+
+      if (
+        target.googleEventId &&
+        !target.googleEventId.startsWith('gcal-') &&
+        !target.googleEventId.startsWith('local-evt-') &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        const gRes = await updateGoogleCalendarEvent({
+          accessToken: state.settings.googleAccount.accessToken,
+          googleEventId: target.googleEventId,
+          calendarId: target.calendarId || 'primary',
+          title: updatedEvent.title,
+          description: updatedEvent.description,
+          startIso: updatedEvent.startIso,
+          endIso: updatedEvent.endIso,
+          allDay: updatedEvent.allDay,
+          colorId: updatedEvent.colorId,
+        });
+        if (!gRes.success) {
+          return { success: false, event: updatedEvent, error: gRes.error };
+        }
+      }
+
+      return { success: true, event: updatedEvent };
+    },
+    [state.calendarEvents, state.settings.googleAccount]
+  );
+
+  // --- Persistent Agent Memory CRUD (Synced to Firestore `agent_memories`) ---
+
+  const addAgentMemory = useCallback(
+    (
+      content: string,
+      category: AgentMemoryCategory = 'preference',
+      source: 'user' | 'agent' = 'user'
+    ): AgentMemoryItem => {
+      const now = new Date().toISOString();
+      const item: AgentMemoryItem = {
+        id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        content: content.trim(),
+        category,
+        source,
+        createdAt: now,
+        updatedAt: now,
+      };
+      queueSyncMutation('agent_memories', item.id, 'upsert', item);
+      setState((prev) => ({
+        ...prev,
+        agentMemories: [item, ...(prev.agentMemories || [])],
+      }));
+      return item;
+    },
+    [queueSyncMutation]
+  );
+
+  const updateAgentMemory = useCallback(
+    (id: string, content: string, category?: AgentMemoryCategory) => {
+      const trimmed = content.trim();
+      if (!trimmed) return;
+      const now = new Date().toISOString();
+      const patch: Partial<AgentMemoryItem> = {
+        content: trimmed,
+        ...(category ? { category } : {}),
+        updatedAt: now,
+      };
+      queueSyncMutation('agent_memories', id, 'upsert', patch);
+      setState((prev) => ({
+        ...prev,
+        agentMemories: (prev.agentMemories || []).map((m) =>
+          m.id === id ? { ...m, ...patch } : m
+        ),
+      }));
+    },
+    [queueSyncMutation]
+  );
+
+  const deleteAgentMemory = useCallback(
+    (id: string) => {
+      const now = new Date().toISOString();
+      queueSyncMutation('agent_memories', id, 'delete', { isDeleted: true });
+      setState((prev) => ({
+        ...prev,
+        agentMemories: (prev.agentMemories || []).map((m) =>
+          m.id === id ? { ...m, isDeleted: true, updatedAt: now } : m
+        ),
+      }));
+    },
+    [queueSyncMutation]
+  );
+
+  // --- AI Agent & Stateful Orchestration Graph Workflow (FR-7.1 - FR-7.15) ---
 
   const sendAgentPrompt = useCallback(
     async (prompt: string, conversationId: string, scopeProjectId: string | null) => {
       const trimmed = prompt.trim();
       if (!trimmed) return;
       const now = new Date().toISOString();
+
+      const existingConv = state.conversations.find((c) => c.id === conversationId);
 
       const userMessage = {
         id: `msg-user-${Date.now()}`,
@@ -1881,65 +2145,188 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ),
       }));
 
-      const turnResult = await runAgentTurn(state, trimmed, scopeProjectId);
-      const createdSummaryItems: NonNullable<typeof turnResult.assistantMessage.createdItems> = [];
+      setLiveAgentRunState({
+        isRunning: true,
+        currentLabel: /[\u0590-\u05FF]/.test(trimmed)
+          ? 'מנתח בקשה ובוחר כלים...'
+          : 'Analyzing request & selecting tools...',
+        planSteps: [],
+        steps: [],
+      });
 
-      for (const ct of turnResult.createdTasks) {
-        const task = createTask({
-          projectId: ct.projectId,
-          title: ct.title,
-          description: ct.description,
-          priority: ct.priority,
-          dueDate: ct.dueDate,
-          syncToGoogleCalendar: ct.syncToGoogleCalendar,
-          sourceType: 'agent',
-          sourceTitle: 'AI Agent Chat',
-        });
-        createdSummaryItems.push({
-          type: 'task',
-          id: task.id,
-          title: task.title,
-          projectId: task.projectId,
-        });
-      }
-
-      for (const cp of turnResult.createdPages) {
-        const blocks: PageBlock[] = cp.initialParagraphs.map((txt, idx) => ({
-          id: `blk-agent-${Date.now()}-${idx}`,
-          type: idx === 0 ? 'callout' : 'paragraph',
-          content: txt,
-          dir: 'auto',
-          updatedAt: new Date().toISOString(),
-        }));
-        const page = createPage(cp.projectId, null, cp.title, '✨', blocks, true);
-        createdSummaryItems.push({
-          type: 'page',
-          id: page.id,
-          title: page.title,
-          projectId: page.projectId,
-        });
-      }
-
-      const finalAssistantMsg = {
-        ...turnResult.assistantMessage,
-        createdItems: createdSummaryItems.length > 0 ? createdSummaryItems : undefined,
-      };
-
-      setState((prev) => ({
-        ...prev,
-        editProposals: [...turnResult.editProposals, ...prev.editProposals],
-        conversations: prev.conversations.map((c) =>
-          c.id === conversationId
-            ? {
-                ...c,
-                messages: [...c.messages, finalAssistantMsg],
+      try {
+        const turnResult = await runAgentTurn(
+          state,
+          trimmed,
+          scopeProjectId,
+          {
+            createTask: (input) =>
+              createTask({
+                projectId: input.projectId,
+                title: input.title,
+                description: input.description,
+                priority: input.priority,
+                dueDate: input.dueDate,
+                dueTime: input.dueTime,
+                sourceType: 'agent',
+                sourceTitle: 'AI Agent Chat',
+              }),
+            editTask: (taskId, patch) => {
+              const found = state.tasks.find((t) => !t.isDeleted && t.id === taskId);
+              if (!found) return null;
+              updateTask(taskId, patch);
+              return { ...found, ...patch };
+            },
+            createPage: (input) => {
+              const blocks: PageBlock[] = input.blocks.map((b, idx) => ({
+                id: `blk-agent-${Date.now()}-${idx}`,
+                type: b.type,
+                content: b.content,
+                checked: b.checked,
+                dir: 'auto',
                 updatedAt: new Date().toISOString(),
-              }
-            : c
-        ),
-      }));
+              }));
+              return createPage(
+                input.projectId,
+                input.folderId ?? null,
+                input.title,
+                '✨',
+                blocks,
+                true
+              );
+            },
+            renameFile: (fileId, newName) => {
+              const found = state.files.find((f) => !f.isDeleted && f.id === fileId);
+              if (!found) return null;
+              renameWorkspaceFile(fileId, newName);
+              return { ...found, name: newName };
+            },
+            createEvent: (input) =>
+              createCalendarEvent({
+                title: input.title,
+                date: input.date,
+                startTime: input.startTime,
+                endTime: input.endTime || '',
+                colorId: input.colorId,
+                description: input.description,
+              }),
+            editEvent: (input) => updateCalendarEvent(input),
+            saveMemory: ({ content, category }) => addAgentMemory(content, category, 'agent'),
+            removeMemory: (memoryId) => {
+              const exists = (state.agentMemories || []).some(
+                (m) => !m.isDeleted && m.id === memoryId
+              );
+              if (!exists) return false;
+              deleteAgentMemory(memoryId);
+              return true;
+            },
+            createFolder: ({ projectId, parentId, name, icon }) =>
+              createSubfolder(projectId, parentId ?? null, name, icon),
+            moveItem: ({ itemType, itemId, targetProjectId, targetFolderId }) => {
+              moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
+              return true;
+            },
+          },
+          existingConv,
+          (progress: LiveAgentProgress) => {
+            setLiveAgentRunState({
+              isRunning: true,
+              currentLabel: progress.currentLabel,
+              planSteps: progress.planSteps,
+              steps: progress.steps,
+              tokenUsage: progress.tokenUsage,
+            });
+          }
+        );
+
+        const updatedConvForSummary: AgentConversation | null = existingConv
+          ? {
+              ...existingConv,
+              messages: [...existingConv.messages, userMessage, turnResult.assistantMessage],
+            }
+          : null;
+
+        const turnTokens = turnResult.assistantMessage.tokenUsage;
+
+        setState((prev) => {
+          const prevUsage = prev.aiTokenUsage || {
+            promptTokens: 0,
+            completionTokens: 0,
+            thoughtsTokens: 0,
+            totalTokens: 0,
+            requestsCount: 0,
+          };
+          return {
+            ...prev,
+            aiTokenUsage: turnTokens
+              ? {
+                  promptTokens: prevUsage.promptTokens + turnTokens.promptTokens,
+                  completionTokens: prevUsage.completionTokens + turnTokens.completionTokens,
+                  thoughtsTokens: prevUsage.thoughtsTokens + (turnTokens.thoughtsTokens || 0),
+                  totalTokens: prevUsage.totalTokens + turnTokens.totalTokens,
+                  requestsCount: prevUsage.requestsCount + 1,
+                  lastUpdatedAt: new Date().toISOString(),
+                }
+              : prev.aiTokenUsage,
+            editProposals: [...turnResult.editProposals, ...prev.editProposals],
+            conversations: prev.conversations.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    messages: [...c.messages, turnResult.assistantMessage],
+                    updatedAt: new Date().toISOString(),
+                  }
+                : c
+            ),
+          };
+        });
+
+        // Background Short-Term Memory Rolling Summarizer (non-blocking)
+        const { selectedProvider, selectedModelId, apiKeys } = state.settings;
+        const activeKey = (apiKeys[selectedProvider] || '').trim();
+        if (updatedConvForSummary && activeKey) {
+          maybeSummarizeConversationHistory({
+            conversation: updatedConvForSummary,
+            provider: selectedProvider,
+            modelId: selectedModelId,
+            apiKey: activeKey,
+          })
+            .then((summaryRes) => {
+              if (!summaryRes) return;
+              setState((prev) => ({
+                ...prev,
+                conversations: prev.conversations.map((c) =>
+                  c.id === conversationId
+                    ? {
+                        ...c,
+                        rollingSummary: summaryRes.rollingSummary,
+                        summarizedUpToIndex: summaryRes.summarizedUpToIndex,
+                      }
+                    : c
+                ),
+              }));
+            })
+            .catch(() => {
+              // Ignore non-critical background summarization failures
+            });
+        }
+      } finally {
+        setLiveAgentRunState(null);
+      }
     },
-    [state, createTask, createPage]
+    [
+      state,
+      createTask,
+      updateTask,
+      createPage,
+      renameWorkspaceFile,
+      createCalendarEvent,
+      updateCalendarEvent,
+      addAgentMemory,
+      deleteAgentMemory,
+      createSubfolder,
+      moveItemToLocation,
+    ]
   );
 
   const createNewConversation = useCallback(
@@ -1966,8 +2353,30 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setState((prev) => ({
       ...prev,
       conversations: prev.conversations.map((c) =>
-        c.id === conversationId ? { ...c, messages: [], updatedAt: new Date().toISOString() } : c
+        c.id === conversationId
+          ? {
+              ...c,
+              messages: [],
+              rollingSummary: undefined,
+              summarizedUpToIndex: undefined,
+              updatedAt: new Date().toISOString(),
+            }
+          : c
       ),
+    }));
+  }, []);
+
+  const resetAiTokenUsage = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      aiTokenUsage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        thoughtsTokens: 0,
+        totalTokens: 0,
+        requestsCount: 0,
+        lastUpdatedAt: new Date().toISOString(),
+      },
     }));
   }, []);
 
@@ -2001,6 +2410,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   proposal.blockChanges.filter((bc) => bc.accepted).map((bc) => bc.blockId)
               );
 
+        let syncedPageForCloud: PageDocument | null = null;
+
         const nextPages = prev.pages.map((page) => {
           if (page.id !== proposal.targetId) return page;
 
@@ -2022,6 +2433,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (change && acceptedSet.has(blk.id)) {
               return {
                 ...blk,
+                type: change.afterBlock?.type || blk.type,
                 content: change.afterText,
                 updatedAt: now,
               };
@@ -2043,13 +2455,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           }
 
-          return {
+          const updatedPage: PageDocument = {
             ...page,
             blocks: updatedBlocks,
             versionHistory: [snapshot, ...(page.versionHistory || [])],
             updatedAt: now,
           };
+          syncedPageForCloud = updatedPage;
+          return updatedPage;
         });
+
+        if (syncedPageForCloud) {
+          queueSyncMutation('pages', (syncedPageForCloud as PageDocument).id, 'upsert', syncedPageForCloud);
+        }
 
         return {
           ...prev,
@@ -2065,7 +2483,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       });
     },
-    []
+    [queueSyncMutation]
   );
 
   const createAgentProposalForPage = useCallback(
@@ -2824,88 +3242,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [state.settings.googleAccount.accessToken]
   );
 
-  const createCalendarEvent = useCallback(
-    async (input: {
-      title: string;
-      date: string;
-      startTime: string;
-      endTime: string;
-      colorId?: string;
-      description?: string;
-    }): Promise<{ success: boolean; event?: CalendarEvent; error?: string }> => {
-      const cleanTitle = input.title.trim();
-      if (!cleanTitle || !input.date) {
-        return { success: false, error: 'Event title and date are required.' };
-      }
-
-      const startTime = input.startTime || '10:00';
-      let endTime = input.endTime || '';
-      if (!endTime || endTime <= startTime) {
-        const [hh, mm] = startTime.split(':').map((n) => parseInt(n, 10) || 0);
-        endTime = `${String(Math.min(23, hh + 1)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-      }
-
-      const startIso = `${input.date}T${startTime}:00`;
-      const endIso = `${input.date}T${endTime}:00`;
-      const colorId = input.colorId || DEFAULT_EVENT_COLOR_ID;
-      const colorHex = getGoogleEventColorHex(colorId) || getGoogleEventColorHex(DEFAULT_EVENT_COLOR_ID);
-      const localId = `local-evt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-
-      const newEvent: CalendarEvent = {
-        id: localId,
-        googleEventId: localId,
-        title: cleanTitle,
-        description: input.description || 'Created in Memory Hub',
-        startIso,
-        endIso,
-        allDay: false,
-        color: colorHex,
-        colorId,
-        calendarId: 'primary',
-        calendarName: state.settings.googleAccount.email || 'Primary',
-        createdInApp: true,
-        source: 'google_calendar',
-      };
-
-      setState((prev) => ({
-        ...prev,
-        calendarEvents: [...prev.calendarEvents, newEvent],
-      }));
-
-      if (state.settings.googleAccount.connected && state.settings.googleAccount.accessToken) {
-        const gRes = await createGoogleCalendarEvent({
-          accessToken: state.settings.googleAccount.accessToken,
-          title: cleanTitle,
-          description: input.description || 'Created in Memory Hub',
-          startIso,
-          endIso,
-          allDay: false,
-          colorId,
-        });
-
-        if (gRes.success && gRes.googleEventId) {
-          const syncedEvent: CalendarEvent = {
-            ...newEvent,
-            id: `gcal-primary-${gRes.googleEventId}`,
-            googleEventId: gRes.googleEventId,
-            htmlLink: gRes.htmlLink,
-          };
-          setState((prev) => ({
-            ...prev,
-            calendarEvents: prev.calendarEvents.map((ev) =>
-              ev.id === localId ? syncedEvent : ev
-            ),
-          }));
-          return { success: true, event: syncedEvent };
-        }
-        return { success: false, event: newEvent, error: gRes.error };
-      }
-
-      return { success: true, event: newEvent };
-    },
-    [state.settings.googleAccount]
-  );
-
   const deleteCalendarEvent = useCallback(
     async (eventId: string): Promise<{ success: boolean; error?: string }> => {
       const target = state.calendarEvents.find((ev) => ev.id === eventId);
@@ -3135,6 +3471,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         setProjectSubTab('overview');
         setActiveNav('project');
+      } else if (itemType === 'calendar_event') {
+        setActiveNav('calendar');
       } else if (itemType === 'page') {
         const pg = state.pages.find((p) => p.id === itemId);
         if (pg) setSelectedProjectId(pg.projectId);
@@ -3234,9 +3572,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteMeetingOriginalAudio,
       handleMeetingTaskSuggestion,
       deleteMeetingToTrash,
+      liveAgentRunState,
       sendAgentPrompt,
+      resetAiTokenUsage,
       createNewConversation,
       clearConversationMessages,
+      addAgentMemory,
+      updateAgentMemory,
+      deleteAgentMemory,
       applyEditProposalDecision,
       createAgentProposalForPage,
       createRoutine,
@@ -3249,6 +3592,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       syncGmailMessages,
       syncGoogleCalendarEvents,
       createCalendarEvent,
+      updateCalendarEvent,
       deleteCalendarEvent,
       restoreTrashItem,
       permanentlyPurgeTrashItem,
@@ -3307,9 +3651,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteMeetingOriginalAudio,
       handleMeetingTaskSuggestion,
       deleteMeetingToTrash,
+      liveAgentRunState,
       sendAgentPrompt,
+      resetAiTokenUsage,
       createNewConversation,
       clearConversationMessages,
+      addAgentMemory,
+      updateAgentMemory,
+      deleteAgentMemory,
       applyEditProposalDecision,
       createAgentProposalForPage,
       createRoutine,
@@ -3322,6 +3671,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       syncGmailMessages,
       syncGoogleCalendarEvents,
       createCalendarEvent,
+      updateCalendarEvent,
       deleteCalendarEvent,
       restoreTrashItem,
       permanentlyPurgeTrashItem,

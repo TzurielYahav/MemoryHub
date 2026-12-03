@@ -335,12 +335,43 @@ export interface AgentEditProposal {
   afterTaskState?: Partial<Task>;
 }
 
+export type AgentMemoryCategory = 'preference' | 'workflow' | 'project_fact' | 'personal';
+
+export interface AgentMemoryItem {
+  id: string;
+  content: string;
+  category: AgentMemoryCategory;
+  source: 'agent' | 'user';
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentRunStep {
+  id: string;
+  phase: 'plan' | 'tool_read' | 'tool_write' | 'guardrail' | 'reflect' | 'memory';
+  toolName?: string;
+  label: string;
+  detail?: string;
+  status: 'running' | 'done' | 'blocked' | 'error';
+  timestamp: string;
+}
+
+export interface AgentTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  thoughtsTokens?: number;
+  totalTokens: number;
+  rounds?: number;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp: string;
   modelUsed?: string;
+  tokenUsage?: AgentTokenUsage;
   citations?: AgentSourceCitation[];
   editProposalIds?: string[];
   createdItems?: Array<{
@@ -348,10 +379,18 @@ export interface AgentMessage {
     id: string;
     title: string;
     projectId?: string;
+    action?: 'created' | 'edited';
   }>;
+  toolCalls?: Array<{
+    name: string;
+    summary: string;
+    ok: boolean;
+  }>;
+  planSteps?: string[];
+  executionSteps?: AgentRunStep[];
   deletionSuggestion?: {
     // FR-7.10: Agent can NEVER delete anything itself; only suggest deletion for user action
-    itemType: 'task' | 'page' | 'file' | 'meeting' | 'canvas';
+    itemType: 'task' | 'page' | 'file' | 'meeting' | 'canvas' | 'calendar_event';
     itemId: string;
     itemTitle: string;
     reason: string;
@@ -364,6 +403,8 @@ export interface AgentConversation {
   title: string;
   scopeProjectId: string | null; // null = global across all non-excluded projects
   messages: AgentMessage[];
+  rollingSummary?: string;
+  summarizedUpToIndex?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -527,6 +568,7 @@ export interface WorkspaceState {
   canvases: CanvasBoard[];
   meetings: MeetingNote[];
   conversations: AgentConversation[];
+  agentMemories: AgentMemoryItem[];
   editProposals: AgentEditProposal[];
   calendarEvents: CalendarEvent[];
   gmailMessages: GmailMessage[];
@@ -534,5 +576,13 @@ export interface WorkspaceState {
   routineClaims: RoutineClaim[];
   routineLogs: RoutineRunLog[];
   usageStats: FirestoreUsageStats;
+  aiTokenUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    thoughtsTokens: number;
+    totalTokens: number;
+    requestsCount: number;
+    lastUpdatedAt?: string;
+  };
   settings: AppSettings;
 }

@@ -601,6 +601,81 @@ export async function createGoogleCalendarEvent(options: {
 }
 
 /**
+ * Updates an existing event in Google Calendar (defaults to primary calendar)
+ */
+export async function updateGoogleCalendarEvent(options: {
+  accessToken: string;
+  googleEventId: string;
+  calendarId?: string;
+  title?: string;
+  description?: string;
+  startIso?: string;
+  endIso?: string;
+  allDay?: boolean;
+  colorId?: string;
+}): Promise<{ success: boolean; htmlLink?: string; error?: string }> {
+  const {
+    accessToken,
+    googleEventId,
+    calendarId = 'primary',
+    title,
+    description,
+    startIso,
+    endIso,
+    allDay,
+    colorId,
+  } = options;
+  if (!accessToken || !googleEventId || googleEventId.startsWith('gcal-') || googleEventId.startsWith('local-evt-')) {
+    return { success: false, error: 'Missing access token or real Google Calendar event ID.' };
+  }
+
+  try {
+    const body: Record<string, unknown> = {};
+    if (title !== undefined) body.summary = title;
+    if (description !== undefined) body.description = description;
+    if (colorId !== undefined) body.colorId = colorId;
+    if (startIso) {
+      body.start = allDay
+        ? { date: startIso.slice(0, 10) }
+        : { dateTime: new Date(startIso).toISOString() };
+    }
+    if (endIso) {
+      body.end = allDay
+        ? { date: endIso.slice(0, 10) }
+        : { dateTime: new Date(endIso).toISOString() };
+    }
+
+    const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+      calendarId
+    )}/events/${encodeURIComponent(googleEventId)}`;
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return {
+        success: false,
+        error: `Failed to update Google Calendar event (${res.status}): ${errText}`,
+      };
+    }
+
+    const data = await res.json();
+    return { success: true, htmlLink: data.htmlLink };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error updating Google Calendar event.',
+    };
+  }
+}
+
+/**
  * Deletes an event from Google Calendar (defaults to primary calendar)
  */
 export async function deleteGoogleCalendarEvent(options: {
