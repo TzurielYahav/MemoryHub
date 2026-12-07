@@ -445,6 +445,11 @@ export const DiffReviewCard: React.FC<DiffReviewCardProps> = ({
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
+                {proposal.origin === 'routine' && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 text-[9px] font-bold uppercase tracking-wider shrink-0">
+                    ⚡ Routine{proposal.routineName ? `: ${proposal.routineName}` : ''}
+                  </span>
+                )}
                 {isNewFile && (
                   <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-bold uppercase tracking-wider shrink-0">
                     New {isCanvasProposal ? 'Canvas' : 'Page'}

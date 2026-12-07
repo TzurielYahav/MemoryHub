@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Settings,
   Trash2,
@@ -10,17 +10,14 @@ import {
   Mic,
   Cloud,
   CheckCircle2,
-  ShieldCheck,
   AlertCircle,
   ExternalLink,
   RefreshCw,
   Folder,
-  FolderCheck,
   Upload,
   Download,
   LogIn,
   LogOut,
-  User,
   Mail,
   Calendar,
   HardDrive,
@@ -29,17 +26,23 @@ import {
   Check,
   Sparkles,
   Code,
-  FileText,
+  Bell,
+  BellOff,
 } from 'lucide-react';
 import {
-  AIProviderId,
   LanguageCode,
   ThemeMode,
   TranscriptionProviderId,
 } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useTranslations } from '../i18n/translations';
-import { extractGoogleClientId } from '../services/googleAuthService';
+import {
+  checkGoogleServicesHealth,
+  extractGoogleOAuthCredentials,
+  extractGoogleClientId,
+  GoogleServicesHealth,
+} from '../services/googleAuthService';
+import { getDaysRemainingInEmailTrash } from '../services/syncEngine';
 
 function parsePastedFirebaseConfig(raw: string): {
   projectId?: string;
@@ -95,6 +98,9 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
     updateSettings,
     restoreTrashItem,
     permanentlyPurgeTrashItem,
+    restoreTrashedGmailMessage,
+    permanentlyDeleteTrashedGmailMessage,
+    ensureFreshGoogleAccessToken,
     signInWithGoogle,
     signOutGoogle,
     testGoogleDrive,
@@ -131,16 +137,79 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   const [showFirebaseGuide, setShowFirebaseGuide] = useState(!state.settings.firebaseConfig.connected);
   const [showConfigPasteModal, setShowConfigPasteModal] = useState(!state.settings.firebaseConfig.connected);
   const [rawPastedConfig, setRawPastedConfig] = useState('');
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(
+    () => {
+      if (typeof window === 'undefined' || typeof Notification === 'undefined') return 'unsupported';
+      return Notification.permission;
+    }
+  );
+  const [servicesHealth, setServicesHealth] = useState<GoogleServicesHealth | null>(null);
+  const [isCheckingServices, setIsCheckingServices] = useState(false);
+
+  useEffect(() => {
+    if (mode !== 'settings') return;
+    const { connected } = state.settings.googleAccount;
+    if (!connected) {
+      setServicesHealth({
+        drive: { connected: false, error: 'Not connected' },
+        calendar: { connected: false, error: 'Not connected' },
+        gmail: { connected: false, error: 'Not connected' },
+      });
+      setIsCheckingServices(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsCheckingServices(true);
+    (async () => {
+      const freshToken = await ensureFreshGoogleAccessToken();
+      if (controller.signal.aborted) return;
+      if (!freshToken) {
+        setServicesHealth({
+          drive: { connected: false, error: 'Token expired' },
+          calendar: { connected: false, error: 'Token expired' },
+          gmail: { connected: false, error: 'Token expired' },
+        });
+        setIsCheckingServices(false);
+        return;
+      }
+      const health = await checkGoogleServicesHealth(freshToken, controller.signal);
+      if (controller.signal.aborted) return;
+      setServicesHealth(health);
+      setIsCheckingServices(false);
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [
+    mode,
+    state.settings.googleAccount.connected,
+    state.settings.googleAccount.accessToken,
+    state.settings.googleAccount.refreshToken,
+    state.settings.googleAccount.tokenExpiresAt,
+    ensureFreshGoogleAccessToken,
+  ]);
+
+  const handleRequestNotifications = async () => {
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
+    try {
+      const res = await Notification.requestPermission();
+      setNotifPermission(res);
+    } catch {
+      // ignore
+    }
+  };
 
   // ============================================================================
   // TRASH & RESTORE VIEW (FR-1.7)
   // ============================================================================
   if (mode === 'trash') {
     const deletedItems: Array<{
-      type: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting';
+      type: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting' | 'email';
       id: string;
       title: string;
       deletedAt?: string;
+      subtitle?: string;
     }> = [
       ...state.projects
         .filter((x) => x.isDeleted)
@@ -163,6 +232,18 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
       ...state.meetings
         .filter((x) => x.isDeleted)
         .map((x) => ({ type: 'meeting' as const, id: x.id, title: x.title, deletedAt: x.deletedAt })),
+      ...(state.trashedGmailMessages || []).map((em) => {
+        const daysLeft = getDaysRemainingInEmailTrash(em.trashedAt);
+        return {
+          type: 'email' as const,
+          id: em.id,
+          title: em.subject,
+          deletedAt: em.trashedAt,
+          subtitle: `From ${em.fromName} • Auto-deletes in ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'}${
+            em.trashedBy === 'agent' ? ' • Deleted by AI Agent' : ''
+          }`,
+        };
+      }),
     ];
 
     return (
@@ -170,10 +251,10 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <Trash2 className="w-5 h-5 text-rose-600" />
-            {t.nav.trash} — Soft-Deleted Items & Recovery (FR-1.7)
+            {t.nav.trash}
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Deleted projects, folders, tasks, pages, files, canvases, and meetings are safely held here so nothing is lost accidentally.
+            Deleted items are kept here and can be restored. Trashed emails auto-delete after 30 days.
           </p>
         </div>
 
@@ -197,6 +278,11 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       {item.title}
                     </span>
                   </div>
+                  {item.subtitle && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                      {item.subtitle}
+                    </p>
+                  )}
                   {item.deletedAt && (
                     <p className="text-[11px] text-slate-400 mt-0.5">
                       Deleted at {new Date(item.deletedAt).toLocaleString()}
@@ -206,13 +292,21 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => restoreTrashItem(item.type, item.id)}
+                    onClick={() =>
+                      item.type === 'email'
+                        ? restoreTrashedGmailMessage(item.id)
+                        : restoreTrashItem(item.type, item.id)
+                    }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
                   >
                     <RotateCcw className="w-3.5 h-3.5" /> Restore Item
                   </button>
                   <button
-                    onClick={() => permanentlyPurgeTrashItem(item.type, item.id)}
+                    onClick={() =>
+                      item.type === 'email'
+                        ? permanentlyDeleteTrashedGmailMessage(item.id)
+                        : permanentlyPurgeTrashItem(item.type, item.id)
+                    }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 text-xs font-medium transition"
                   >
                     <Trash2 className="w-3.5 h-3.5" /> Purge Forever
@@ -234,261 +328,291 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   const writePct = Math.min(100, (usageStats.writesToday / usageStats.writeLimit) * 100);
 
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-7 max-w-5xl">
       {/* Header */}
       <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
         <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
           <Settings className="w-5 h-5 text-indigo-600" />
-          {t.nav.settings} — Localization, AI Providers, Cloud Sync & Native Bridges
+          {t.nav.settings}
         </h2>
         <p className="text-xs text-slate-500 mt-1">
-          All API keys and tokens are stored locally on your device (Windows DPAPI / Android EncryptedSharedPreferences / Local Vault — FR-14.4) and are never written to shared cloud documents.
+          API keys and tokens are stored locally on this device.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {/* 1. Language (RTL/LTR) & Theme (FR-14.1, FR-14.3) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-          <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-            <Globe className="w-4 h-4 text-indigo-600" />
-            Language (RTL / LTR) & Theme (FR-14.1–FR-14.3)
-          </h3>
+      {/* =====================================================================
+          1. APP SETTINGS
+         ===================================================================== */}
+      <section className="space-y-3">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+          App Settings
+        </h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {/* Language & Theme */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <Globe className="w-4 h-4 text-indigo-600" />
+              Language &amp; Theme
+            </h4>
 
-          <div className="space-y-2">
-            <label className="block text-xs font-semibold text-slate-500">
-              Interface Language & Direction
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              {(['en', 'he'] as LanguageCode[]).map((lang) => (
-                <button
-                  key={lang}
-                  onClick={() => updateSettings({ language: lang })}
-                  className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
-                    settings.language === lang
-                      ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {lang === 'he' ? '🇮🇱 עברית (RTL מלא)' : '🇺🇸 English (LTR)'}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <label className="block text-xs font-semibold text-slate-500">
-              Appearance Theme (FR-14.3)
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              {(['light', 'dark', 'system'] as ThemeMode[]).map((th) => (
-                <button
-                  key={th}
-                  onClick={() => updateSettings({ theme: th })}
-                  className={`py-2 px-3 rounded-xl text-xs font-semibold capitalize border transition ${
-                    settings.theme === th
-                      ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {th}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* 2. Firestore Spark Free-Tier Quota Monitor (Section 6.4) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-              <Database className="w-4 h-4 text-emerald-600" />
-              {t.sync.firestoreQuota} (Section 6.4)
-            </h3>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-              Spark $0 Free Tier
-            </span>
-          </div>
-
-          <div className="space-y-3 text-xs">
-            <div>
-              <div className="flex justify-between mb-1">
-                <span className="text-slate-500">Daily Document Reads (Local Cache First)</span>
-                <span className="font-mono font-semibold">
-                  {usageStats.readsToday.toLocaleString()} / {usageStats.readLimit.toLocaleString()}
-                </span>
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-500">Language</label>
+              <div className="grid grid-cols-2 gap-2">
+                {(['en', 'he'] as LanguageCode[]).map((lang) => (
+                  <button
+                    key={lang}
+                    onClick={() => updateSettings({ language: lang })}
+                    className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                      settings.language === lang
+                        ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {lang === 'he' ? '🇮🇱 עברית' : '🇺🇸 English'}
+                  </button>
+                ))}
               </div>
-              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-emerald-500 transition-all"
-                  style={{ width: `${Math.max(2, readPct)}%` }}
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-500">Theme</label>
+              <div className="grid grid-cols-3 gap-2">
+                {(['light', 'dark', 'system'] as ThemeMode[]).map((th) => (
+                  <button
+                    key={th}
+                    onClick={() => updateSettings({ theme: th })}
+                    className={`py-2 px-3 rounded-xl text-xs font-semibold capitalize border transition ${
+                      settings.theme === th
+                        ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {th}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* AI API Keys */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <KeyRound className="w-4 h-4 text-indigo-600" />
+              AI API Keys
+            </h4>
+
+            <div className="space-y-2.5 text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">Gemini</label>
+                <input
+                  type="password"
+                  value={settings.apiKeys.gemini}
+                  onChange={(e) =>
+                    updateSettings({
+                      apiKeys: { ...settings.apiKeys, gemini: e.target.value },
+                    })
+                  }
+                  placeholder="AIzaSy..."
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-slate-500">Groq (Whisper)</label>
+                  <a
+                    href="https://console.groq.com/keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-0.5"
+                  >
+                    Free Key ↗
+                  </a>
+                </div>
+                <input
+                  type="password"
+                  value={settings.apiKeys.groq || ''}
+                  onChange={(e) =>
+                    updateSettings({
+                      apiKeys: { ...settings.apiKeys, groq: e.target.value },
+                    })
+                  }
+                  placeholder="gsk_..."
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">Claude</label>
+                <input
+                  type="password"
+                  value={settings.apiKeys.claude}
+                  onChange={(e) =>
+                    updateSettings({
+                      apiKeys: { ...settings.apiKeys, claude: e.target.value },
+                    })
+                  }
+                  placeholder="sk-ant-..."
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">OpenAI</label>
+                <input
+                  type="password"
+                  value={settings.apiKeys.openai}
+                  onChange={(e) =>
+                    updateSettings({
+                      apiKeys: { ...settings.apiKeys, openai: e.target.value },
+                    })
+                  }
+                  placeholder="sk-..."
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
                 />
               </div>
             </div>
-
-            <div>
-              <div className="flex justify-between mb-1">
-                <span className="text-slate-500">Daily Batched Writes (5s Debounced)</span>
-                <span className="font-mono font-semibold">
-                  {usageStats.writesToday.toLocaleString()} / {usageStats.writeLimit.toLocaleString()}
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-indigo-500 transition-all"
-                  style={{ width: `${Math.max(2, writePct)}%` }}
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
-              <span>
-                Metadata Size: {(usageStats.estimatedBytesUsed / 1024).toFixed(1)} KB / 1 GiB
-              </span>
-              <span className="inline-flex items-center gap-1 text-emerald-600">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Heavy media offloaded to Google Drive
-              </span>
-            </div>
           </div>
-        </div>
 
-        {/* 3. AI Provider Keys & Transcription Engine (FR-7.1, FR-14.4, Open Decision #3) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-          <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-            <KeyRound className="w-4 h-4 text-indigo-600" />
-            AI Provider API Keys (Local Device Vault — FR-14.4)
-          </h3>
+          {/* Meeting Transcription */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <Mic className="w-4 h-4 text-rose-600" />
+              Meeting Transcription
+            </h4>
 
-          <div className="space-y-2.5 text-xs">
-            <div>
-              <label className="block text-slate-500 mb-1">Google Gemini API Key</label>
-              <input
-                type="password"
-                value={settings.apiKeys.gemini}
-                onChange={(e) =>
-                  updateSettings({
-                    apiKeys: { ...settings.apiKeys, gemini: e.target.value },
-                  })
-                }
-                placeholder="AIzaSy... (Used for Gemini 2.5 Pro/Flash & Bilingual Audio)"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
-            </div>
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-slate-500">Groq API Key (Free Whisper Large v3)</label>
-                <a
-                  href="https://console.groq.com/keys"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-0.5"
+            <div className="space-y-2.5 text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">Engine</label>
+                <select
+                  value={settings.transcriptionProvider}
+                  onChange={(e) =>
+                    updateSettings({
+                      transcriptionProvider: e.target.value as TranscriptionProviderId,
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                 >
-                  Free Key ↗
-                </a>
+                  <option value="groq_whisper">Groq Whisper v3 (Free)</option>
+                  <option value="gemini_audio">Gemini Audio</option>
+                  <option value="openai_whisper">OpenAI Whisper</option>
+                  <option value="elevenlabs_scribe">ElevenLabs Scribe</option>
+                </select>
               </div>
-              <input
-                type="password"
-                value={settings.apiKeys.groq || ''}
-                onChange={(e) =>
-                  updateSettings({
-                    apiKeys: { ...settings.apiKeys, groq: e.target.value },
-                  })
-                }
-                placeholder="gsk_... (Free ultra-fast Whisper Large v3 for Hebrew + English meetings)"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
+
+              <div>
+                <label className="block text-slate-500 mb-1">Audio Retention</label>
+                <select
+                  value={settings.audioRetention}
+                  onChange={(e) =>
+                    updateSettings({
+                      audioRetention: e.target.value as any,
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                >
+                  <option value="keep_forever">Keep until deleted</option>
+                  <option value="30_days">Delete after 30 days</option>
+                  <option value="90_days">Delete after 90 days</option>
+                  <option value="delete_after_summary">Delete after summary</option>
+                </select>
+              </div>
             </div>
-            <div>
-              <label className="block text-slate-500 mb-1">Anthropic Claude API Key</label>
-              <input
-                type="password"
-                value={settings.apiKeys.claude}
-                onChange={(e) =>
-                  updateSettings({
-                    apiKeys: { ...settings.apiKeys, claude: e.target.value },
-                  })
-                }
-                placeholder="sk-ant-... (Optional — for Claude 3.7 Sonnet)"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-500 mb-1">OpenAI API Key</label>
-              <input
-                type="password"
-                value={settings.apiKeys.openai}
-                onChange={(e) =>
-                  updateSettings({
-                    apiKeys: { ...settings.apiKeys, openai: e.target.value },
-                  })
-                }
-                placeholder="sk-... (Optional — for GPT-4o & Whisper)"
-                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
+          </div>
+
+          {/* Desktop & Shortcuts */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <Laptop className="w-4 h-4 text-indigo-600" />
+              Desktop &amp; Shortcuts
+            </h4>
+
+            <div className="space-y-2.5 text-xs">
+              <label className="flex items-center justify-between cursor-pointer">
+                <span>Minimize to tray on close</span>
+                <input
+                  type="checkbox"
+                  checked={settings.windowsSettings.minimizeToTray}
+                  onChange={(e) =>
+                    updateSettings({
+                      windowsSettings: {
+                        ...settings.windowsSettings,
+                        minimizeToTray: e.target.checked,
+                      },
+                    })
+                  }
+                  className="w-4 h-4 rounded text-indigo-600"
+                />
+              </label>
+              <label className="flex items-center justify-between cursor-pointer">
+                <span>Launch at startup</span>
+                <input
+                  type="checkbox"
+                  checked={settings.windowsSettings.launchAtStartup}
+                  onChange={(e) =>
+                    updateSettings({
+                      windowsSettings: {
+                        ...settings.windowsSettings,
+                        launchAtStartup: e.target.checked,
+                      },
+                    })
+                  }
+                  className="w-4 h-4 rounded text-indigo-600"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <span className="block text-[10px] text-slate-400">Quick Task</span>
+                  <span className="font-mono font-bold">
+                    {settings.windowsSettings.shortcutQuickTask}
+                  </span>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <span className="block text-[10px] text-slate-400">Open Agent</span>
+                  <span className="font-mono font-bold">
+                    {settings.windowsSettings.shortcutOpenAgent}
+                  </span>
+                </div>
+              </div>
+
+              {notifPermission !== 'unsupported' && (
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                  <span className="text-slate-600 dark:text-slate-300">Desktop notifications</span>
+                  {notifPermission === 'granted' ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-medium">
+                      <Bell className="w-3.5 h-3.5 text-emerald-500" />
+                      On
+                    </span>
+                  ) : notifPermission === 'default' ? (
+                    <button
+                      type="button"
+                      onClick={handleRequestNotifications}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 font-medium transition"
+                    >
+                      <Bell className="w-3.5 h-3.5" />
+                      Enable
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400">
+                      <BellOff className="w-3.5 h-3.5" />
+                      Blocked
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>
+      </section>
 
-        {/* 4. Meeting Transcription & Audio Retention (FR-6.3, FR-6.4, Open Decision #3 & #8) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-          <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-            <Mic className="w-4 h-4 text-rose-600" />
-            Meeting Transcription & Speaker Diarization (FR-6.3–FR-6.6)
-          </h3>
-
-          <div className="space-y-2.5 text-xs">
-            <div>
-              <label className="block text-slate-500 mb-1">
-                Default Transcription & Diarization Engine
-              </label>
-              <select
-                value={settings.transcriptionProvider}
-                onChange={(e) =>
-                  updateSettings({
-                    transcriptionProvider: e.target.value as TranscriptionProviderId,
-                  })
-                }
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-              >
-                <option value="groq_whisper">
-                  Groq Whisper Large v3 (Free, Ultra-Fast Hebrew + English Acoustic ASR)
-                </option>
-                <option value="gemini_audio">
-                  Gemini Native Multimodal Audio (Hebrew/English + Speaker Diarization)
-                </option>
-                <option value="openai_whisper">OpenAI Whisper + Diarization</option>
-                <option value="elevenlabs_scribe">ElevenLabs Scribe v1 (Speaker Separation)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-slate-500 mb-1">
-                Meeting Raw Audio Retention Policy (FR-6.6)
-              </label>
-              <select
-                value={settings.audioRetention}
-                onChange={(e) =>
-                  updateSettings({
-                    audioRetention: e.target.value as any,
-                  })
-                }
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-              >
-                <option value="keep_forever">Keep Raw Audio Until Manually Deleted</option>
-                <option value="30_days">Auto-Delete Raw Audio After 30 Days (Keep Transcript)</option>
-                <option value="90_days">Auto-Delete Raw Audio After 90 Days (Keep Transcript)</option>
-                <option value="delete_after_summary">
-                  Auto-Delete Raw Audio Immediately After Summary
-                </option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        {/* 5. Google Account & Google Workspace (Google Sign-In, Drive, Calendar, Gmail) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 md:col-span-2">
+      {/* =====================================================================
+          2. GOOGLE CONNECT
+         ===================================================================== */}
+      <section className="space-y-3">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+          Google Connect
+        </h3>
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div>
-              <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
                 <svg className="w-4 h-4" viewBox="0 0 24 24">
                   <path
                     fill="#4285F4"
@@ -507,25 +631,10 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                   />
                 </svg>
-                Google Account &amp; Workspace Sync
-                {settings.googleAccount.connected ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                    <CheckCircle2 className="w-3 h-3" />
-                    Connected &amp; Auto-Saving
-                  </span>
-                ) : settings.googleAccount.clientId.trim() ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                    <AlertCircle className="w-3 h-3" />
-                    Ready to Sign In
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                    Not Configured
-                  </span>
-                )}
-              </h3>
+                Google Account
+              </h4>
               <p className="text-xs text-slate-500 mt-0.5">
-                Connect your Google Account once to auto-save uploaded files &amp; meeting recordings to Google Drive, sync Google Calendar tasks, and read allowlisted Gmail messages.
+                Sync Drive files, Calendar events, and allowlisted Gmail.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -535,7 +644,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                 className="py-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition"
               >
                 <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
-                {showGoogleHelp ? 'Hide Setup Guide' : 'Setup Guide'}
+                {showGoogleHelp ? 'Hide Guide' : 'Setup Guide'}
               </button>
               {settings.googleAccount.connected && (
                 <button
@@ -552,13 +661,13 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
             </div>
           </div>
 
-          {/* Step-by-Step Setup Guide for New Users */}
+          {/* Step-by-Step Setup Guide */}
           {showGoogleHelp && (
             <div className="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 space-y-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
                   <Sparkles className="w-4 h-4 text-indigo-600" />
-                  How to connect your Google Account in 5 quick steps (Free)
+                  Google Setup (5 steps)
                 </span>
                 <a
                   href="https://console.cloud.google.com/apis/credentials"
@@ -566,7 +675,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
                 >
-                  Open Google Cloud Console <ExternalLink className="w-3 h-3" />
+                  Google Cloud Console <ExternalLink className="w-3 h-3" />
                 </a>
               </div>
               <ol className="list-decimal list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
@@ -580,17 +689,17 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   >
                     Google Cloud Console
                   </a>{' '}
-                  and select your existing <strong>Firebase project</strong> (or create a new project).
+                  and pick or create a project.
                 </li>
                 <li>
-                  Go to <strong>APIs &amp; Services → Library</strong> and click <strong>Enable</strong> on <strong>Google Drive API</strong> (plus <strong>Google Calendar API</strong> &amp; <strong>Gmail API</strong> if you use them).
+                  Enable <strong>Drive API</strong> (plus <strong>Calendar</strong> &amp; <strong>Gmail</strong> APIs).
                 </li>
                 <li>
-                  Go to <strong>Google Auth Platform → Audience</strong> (or <strong>OAuth consent screen</strong>), choose <strong>External</strong>, and add <strong>your own Google email</strong> under <strong>Test users</strong>.
+                  In <strong>OAuth consent screen / Audience</strong>, set <strong>External</strong> and add your email under <strong>Test users</strong>.
                 </li>
                 <li className="flex flex-wrap items-center gap-1.5">
                   <span>
-                    Go to <strong>APIs &amp; Services → Credentials → Create Credentials → OAuth client ID → Web application</strong>, and under <strong>Authorized JavaScript origins</strong> add:
+                    Create a <strong>Web OAuth client ID</strong> and add this Authorized JS origin:
                   </span>
                   <code className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-indigo-200 dark:border-indigo-800 font-mono text-[11px]">
                     {typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'}
@@ -607,24 +716,30 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium hover:bg-indigo-100 transition"
                   >
                     {copiedOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedOrigin ? 'Copied' : 'Copy URL'}
+                    {copiedOrigin ? 'Copied' : 'Copy'}
                   </button>
                 </li>
                 <li>
-                  Copy the generated <strong>Client ID</strong> (or paste the downloaded OAuth JSON) into the field below — that is the <strong>only info</strong> the app needs — then click <strong>Connect &amp; Start Syncing</strong>.
+                  Paste the <strong>Client ID &amp; Secret</strong> (or the downloaded OAuth JSON) below and click <strong>Connect</strong>. Adding Client Secret keeps you signed in automatically without 1-hour disconnects.
                 </li>
               </ol>
             </div>
           )}
 
-          {/* Primary Connection Row: Required Client ID + One-Click Connect & Sync */}
+          {/* Client ID + Client Secret + Connect */}
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-semibold text-slate-900 dark:text-white">
-                Google OAuth 2.0 Web Client ID *
+                OAuth Client ID *
               </label>
               <span className="text-[11px] text-slate-400">
-                Paste either the Client ID or the full OAuth JSON snippet
+                {settings.googleAccount.refreshToken ? (
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    Auto-refresh active
+                  </span>
+                ) : (
+                  'Client ID or OAuth JSON'
+                )}
               </span>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -633,20 +748,25 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                 value={settings.googleAccount.clientId}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  const extracted = extractGoogleClientId(raw);
+                  const creds = extractGoogleOAuthCredentials(raw);
                   updateSettings({
                     googleAccount: {
                       ...settings.googleAccount,
-                      clientId: extracted || raw,
+                      clientId: creds.clientId || raw,
+                      clientSecret: creds.clientSecret || settings.googleAccount.clientSecret,
                     },
                   });
                 }}
-                placeholder="123456789-abcdef.apps.googleusercontent.com (or paste OAuth JSON)"
-                className="flex-1 min-w-[260px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                placeholder="123456789-abcdef.apps.googleusercontent.com"
+                className="flex-1 min-w-[240px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
               />
               <button
                 type="button"
-                disabled={isSigningInGoogle || !settings.googleAccount.clientId.trim()}
+                disabled={
+                  isSigningInGoogle ||
+                  (!settings.googleAccount.clientId.trim() &&
+                    !settings.googleAccount.androidClientId?.trim())
+                }
                 onClick={async () => {
                   setIsSigningInGoogle(true);
                   setGoogleStatusBanner(null);
@@ -655,14 +775,17 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   setIsSigningInGoogle(false);
                   if (res.success) {
                     setShowGoogleHelp(false);
-                    const folderName = settings.googleAccount.driveFolderName || 'MemoryHub';
+                    const folderName = (settings.googleAccount.driveFolderName || 'MemoryHub').replace(
+                      /^\/+/,
+                      ''
+                    );
                     const warnNote =
                       res.driveErrors && res.driveErrors.length > 0
-                        ? ` Note: ${res.driveErrors[0]}`
+                        ? ` (${res.driveErrors[0]})`
                         : '';
                     setGoogleStatusBanner({
                       success: true,
-                      message: `Connected as ${res.email || 'Google User'}! Linked Google Drive folder "/${folderName}", uploaded ${res.uploaded ?? 0} local files & synced ${res.downloaded ?? 0} cloud files. Future files & meeting recordings auto-save to Google Drive.${warnNote}`,
+                      message: `Connected as ${res.email || 'Google User'} · /${folderName} (${res.uploaded ?? 0} up, ${res.downloaded ?? 0} down)${warnNote}`,
                     });
                   } else {
                     setGoogleStatusBanner({
@@ -679,11 +802,53 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   <LogIn className="w-3.5 h-3.5" />
                 )}
                 {isSigningInGoogle
-                  ? 'Connecting & Syncing...'
+                  ? 'Connecting...'
                   : settings.googleAccount.connected
-                  ? 'Reconnect & Sync Now'
-                  : 'Connect & Start Syncing'}
+                  ? 'Reconnect'
+                  : 'Connect'}
               </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">
+                  Client Secret (for permanent stay-signed-in)
+                </label>
+                <input
+                  type="password"
+                  value={settings.googleAccount.clientSecret || ''}
+                  onChange={(e) =>
+                    updateSettings({
+                      googleAccount: {
+                        ...settings.googleAccount,
+                        clientSecret: e.target.value.trim(),
+                      },
+                    })
+                  }
+                  placeholder="GOCSPX-... (optional)"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">
+                  Android OAuth Client ID (for Android app)
+                </label>
+                <input
+                  type="text"
+                  value={settings.googleAccount.androidClientId || ''}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const extracted = extractGoogleClientId(raw);
+                    updateSettings({
+                      googleAccount: {
+                        ...settings.googleAccount,
+                        androidClientId: extracted || raw,
+                      },
+                    });
+                  }}
+                  placeholder="Optional Android client ID"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                />
+              </div>
             </div>
             {googleStatusBanner && (
               <p
@@ -698,12 +863,12 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
             )}
           </div>
 
-          {/* Account Profile, Drive Folder & Connected Capabilities */}
+          {/* Account, Drive Folder & Services */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col justify-between space-y-3">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-2">
-                  Account Status
+                  Account
                 </span>
                 {settings.googleAccount.connected ? (
                   <div className="flex items-center gap-3">
@@ -715,7 +880,9 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       />
                     ) : (
                       <div className="w-10 h-10 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center text-sm shadow">
-                        {settings.googleAccount.displayName ? settings.googleAccount.displayName[0].toUpperCase() : 'G'}
+                        {settings.googleAccount.displayName
+                          ? settings.googleAccount.displayName[0].toUpperCase()
+                          : 'G'}
                       </div>
                     )}
                     <div className="overflow-hidden">
@@ -728,34 +895,23 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     </div>
                   </div>
                 ) : (
-                  <div className="text-xs text-slate-500">
-                    Enter your Client ID above and click <strong>Connect &amp; Start Syncing</strong> to sign in with Google.
-                  </div>
+                  <div className="text-xs text-slate-500">Not signed in.</div>
                 )}
               </div>
-              {settings.googleAccount.connected && (
-                <div className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  New files &amp; meeting audio auto-upload to Drive
-                </div>
-              )}
             </div>
 
-            {/* Google Drive Dedicated Folder & File Sync */}
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                  <Folder className="w-3.5 h-3.5 text-indigo-500" /> Google Drive Folder
+                  <Folder className="w-3.5 h-3.5 text-indigo-500" /> Drive Folder
                 </span>
                 <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">
-                  {settings.googleAccount.driveFolderId ? 'Folder Linked' : 'Auto-Created'}
+                  {settings.googleAccount.driveFolderId ? 'Linked' : 'Auto'}
                 </span>
               </div>
 
               <div>
-                <label className="text-[11px] text-slate-500 block mb-1">
-                  Drive Folder Name (optional, defaults to MemoryHub)
-                </label>
+                <label className="text-[11px] text-slate-500 block mb-1">Folder Name</label>
                 <input
                   type="text"
                   value={settings.googleAccount.driveFolderName}
@@ -783,14 +939,14 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     setDriveTestStatus({
                       success: res.success,
                       message: res.success
-                        ? `Connected! Folder ID: ${res.folderId} (${res.fileCount ?? 0} files found in Drive)`
-                        : res.error || 'Connection failed',
+                        ? `OK (${res.fileCount ?? 0} files)`
+                        : res.error || 'Failed',
                     });
                   }}
                   className="flex-1 py-1 px-2 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center justify-center gap-1 transition disabled:opacity-40"
                 >
                   <RefreshCw className={`w-3 h-3 ${isTestingDrive ? 'animate-spin' : ''}`} />
-                  Test Drive
+                  Test
                 </button>
                 <button
                   disabled={isSyncingDrive || !settings.googleAccount.connected}
@@ -800,14 +956,14 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                     const res = await syncDriveFiles();
                     setIsSyncingDrive(false);
                     setDriveSyncReport(
-                      `Uploaded ${res.uploaded} files, downloaded ${res.downloaded} files across devices.` +
+                      `Synced: ${res.uploaded} up, ${res.downloaded} down` +
                         (res.errors.length > 0 ? ` (${res.errors.length} skipped)` : '')
                     );
                   }}
                   className="flex-1 py-1 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1 transition disabled:opacity-40"
                 >
                   <Upload className={`w-3 h-3 ${isSyncingDrive ? 'animate-spin' : ''}`} />
-                  Sync Drive
+                  Sync
                 </button>
               </div>
 
@@ -825,78 +981,96 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
               )}
             </div>
 
-            {/* Google Calendar & Gmail Quick Status */}
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-                Google Capabilities
+                Services
               </span>
 
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
                   <div className="flex items-center gap-2">
                     <HardDrive className="w-3.5 h-3.5 text-blue-500" />
-                    <span>Google Drive Files &amp; Audio</span>
+                    <span>Drive</span>
                   </div>
                   <span
-                    className={`text-[10px] font-semibold ${
-                      settings.googleAccount.connected
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-slate-400'
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      isCheckingServices
+                        ? 'bg-slate-300 dark:bg-slate-600 animate-pulse'
+                        : servicesHealth?.drive.connected
+                        ? 'bg-emerald-500'
+                        : 'bg-slate-300 dark:bg-slate-600'
                     }`}
-                  >
-                    {settings.googleAccount.connected
-                      ? `/${settings.googleAccount.driveFolderName || 'MemoryHub'}`
-                      : 'Not Connected'}
-                  </span>
+                    title={
+                      isCheckingServices
+                        ? 'Checking Drive API...'
+                        : servicesHealth?.drive.connected
+                        ? 'Drive API connected'
+                        : servicesHealth?.drive.error || 'Not connected'
+                    }
+                  />
                 </div>
 
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
                   <div className="flex items-center gap-2">
                     <Calendar className="w-3.5 h-3.5 text-indigo-500" />
-                    <span>Google Calendar</span>
+                    <span>Calendar</span>
                   </div>
                   <span
-                    className={`text-[10px] font-semibold ${
-                      settings.googleAccount.connected
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-slate-400'
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      isCheckingServices
+                        ? 'bg-slate-300 dark:bg-slate-600 animate-pulse'
+                        : servicesHealth?.calendar.connected
+                        ? 'bg-emerald-500'
+                        : 'bg-slate-300 dark:bg-slate-600'
                     }`}
-                  >
-                    {settings.googleAccount.connected ? '2-Way Ready' : 'Not Connected'}
-                  </span>
+                    title={
+                      isCheckingServices
+                        ? 'Checking Calendar API...'
+                        : servicesHealth?.calendar.connected
+                        ? 'Calendar API connected'
+                        : servicesHealth?.calendar.error || 'Not connected'
+                    }
+                  />
                 </div>
 
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/60">
                   <div className="flex items-center gap-2">
                     <Mail className="w-3.5 h-3.5 text-rose-500" />
-                    <span>Gmail Read-Only</span>
+                    <span>Gmail</span>
                   </div>
                   <span
-                    className={`text-[10px] font-semibold ${
-                      settings.googleAccount.connected
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-slate-400'
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      isCheckingServices
+                        ? 'bg-slate-300 dark:bg-slate-600 animate-pulse'
+                        : servicesHealth?.gmail.connected
+                        ? 'bg-emerald-500'
+                        : 'bg-slate-300 dark:bg-slate-600'
                     }`}
-                  >
-                    {settings.googleAccount.connected ? 'Allowlist Filtered' : 'Not Connected'}
-                  </span>
+                    title={
+                      isCheckingServices
+                        ? 'Checking Gmail API...'
+                        : servicesHealth?.gmail.connected
+                        ? 'Gmail API connected'
+                        : servicesHealth?.gmail.error || 'Not connected'
+                    }
+                  />
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Direct Access Token for testing or offline dev */}
+          {/* Manual Access Token */}
           <div className="pt-1 border-t border-slate-100 dark:border-slate-800">
             <details className="text-xs text-slate-500">
               <summary className="cursor-pointer hover:text-slate-800 dark:hover:text-slate-200 text-[11px]">
-                Advanced: Manual Access Token (Developer Mode)
+                Manual Access Token
               </summary>
               <div className="flex gap-2 mt-2">
                 <input
                   type="password"
                   value={manualTokenInput}
                   onChange={(e) => setManualTokenInput(e.target.value)}
-                  placeholder="ya29.a0A... (Paste OAuth access token directly)"
+                  placeholder="ya29.a0A..."
                   className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
                 />
                 <button
@@ -917,216 +1091,218 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       const syncRes = await syncDriveFiles({ accessToken: token });
                       setGoogleStatusBanner({
                         success: true,
-                        message: `Access token applied! Uploaded ${syncRes.uploaded} local files & synced ${syncRes.downloaded} cloud files.`,
+                        message: `Token applied (${syncRes.uploaded} up, ${syncRes.downloaded} down).`,
                       });
                     }
                   }}
                   className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-700 text-xs font-semibold hover:bg-slate-300"
                 >
-                  Apply &amp; Sync
+                  Apply
                 </button>
               </div>
             </details>
           </div>
         </div>
+      </section>
 
-        {/* 6. Firebase Firestore Database & Spark Free-Tier Sync Engine */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 md:col-span-2">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-            <div>
+      {/* =====================================================================
+          3. FIREBASE SETTINGS
+         ===================================================================== */}
+      <section className="space-y-3">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+          Firebase
+        </h3>
+
+        <div className="space-y-5">
+          {/* Firebase Firestore Connection */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+                    <Cloud className="w-4 h-4 text-indigo-600" />
+                    Firestore Database
+                  </h4>
+                  {settings.firebaseConfig.connected && settings.firebaseConfig.enabled ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Connected
+                    </span>
+                  ) : settings.firebaseConfig.projectId && settings.firebaseConfig.apiKey ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                      <AlertCircle className="w-3 h-3" />
+                      Not Connected
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                      Not Set
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Sync workspace data across devices.
+                </p>
+              </div>
+
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-                  <Cloud className="w-4 h-4 text-indigo-600" />
-                  Firebase Firestore Cloud Database
-                </h3>
-                {settings.firebaseConfig.connected && settings.firebaseConfig.enabled ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                    <CheckCircle2 className="w-3 h-3" />
-                    Connected &amp; Auto-Saving
-                  </span>
-                ) : settings.firebaseConfig.projectId && settings.firebaseConfig.apiKey ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                    <AlertCircle className="w-3 h-3" />
-                    Not Connected Yet
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                    Not Configured
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Saves your Projects, Subfolders, Tasks, Pages, Files (metadata), Canvases, Meetings, and Routines to your own free Firebase Firestore database and syncs across devices.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowFirebaseGuide(!showFirebaseGuide)}
-                className="py-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition"
-              >
-                <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
-                {showFirebaseGuide ? 'Hide Setup Guide' : 'Setup Guide'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowConfigPasteModal(!showConfigPasteModal)}
-                className="py-1 px-2.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-xs font-medium flex items-center gap-1.5 transition"
-              >
-                <Code className="w-3.5 h-3.5" />
-                {showConfigPasteModal ? 'Hide Snippet Paste' : 'Paste Config Snippet'}
-              </button>
-              <label className="flex items-center gap-2 cursor-pointer bg-slate-50 dark:bg-slate-800 px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700">
-                <input
-                  type="checkbox"
-                  checked={settings.firebaseConfig.enabled}
-                  onChange={(e) =>
-                    updateSettings({
-                      firebaseConfig: {
-                        ...settings.firebaseConfig,
-                        enabled: e.target.checked,
-                      },
-                    })
-                  }
-                  className="w-4 h-4 rounded text-indigo-600"
-                />
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Auto-Save Enabled
-                </span>
-              </label>
-            </div>
-          </div>
-
-          {/* Step-by-Step Setup Guide for New Users */}
-          {showFirebaseGuide && (
-            <div className="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-indigo-600" />
-                  How to connect Firebase in 4 quick steps (Spark $0 Free Tier)
-                </span>
-                <a
-                  href="https://console.firebase.google.com/"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                <button
+                  type="button"
+                  onClick={() => setShowFirebaseGuide(!showFirebaseGuide)}
+                  className="py-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition"
                 >
-                  Open Firebase Console <ExternalLink className="w-3 h-3" />
-                </a>
+                  <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
+                  {showFirebaseGuide ? 'Hide Guide' : 'Setup Guide'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowConfigPasteModal(!showConfigPasteModal)}
+                  className="py-1 px-2.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-xs font-medium flex items-center gap-1.5 transition"
+                >
+                  <Code className="w-3.5 h-3.5" />
+                  {showConfigPasteModal ? 'Hide Paste' : 'Paste Config'}
+                </button>
+                <label className="flex items-center gap-2 cursor-pointer bg-slate-50 dark:bg-slate-800 px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={settings.firebaseConfig.enabled}
+                    onChange={(e) =>
+                      updateSettings({
+                        firebaseConfig: {
+                          ...settings.firebaseConfig,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                    className="w-4 h-4 rounded text-indigo-600"
+                  />
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Auto-Save
+                  </span>
+                </label>
               </div>
-              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
-                <li>
-                  In{' '}
+            </div>
+
+            {/* Setup Guide */}
+            {showFirebaseGuide && (
+              <div className="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    Firebase Setup (4 steps)
+                  </span>
                   <a
                     href="https://console.firebase.google.com/"
                     target="_blank"
                     rel="noreferrer"
-                    className="text-indigo-600 dark:text-indigo-400 underline font-medium"
+                    className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
                   >
-                    Firebase Console
+                    Firebase Console <ExternalLink className="w-3 h-3" />
                   </a>
-                  , click <strong>Create a project</strong> (e.g. <code className="px-1 py-0.5 rounded bg-white/80 dark:bg-slate-800 font-mono text-[11px]">memory-hub</code>).
-                </li>
-                <li>
-                  In the left sidebar, go to <strong>Build → Firestore Database → Create database</strong>, pick any location, and choose <strong>Start in test mode</strong> (allows instant saving without extra login).
-                </li>
-                <li>
-                  Click the <strong>Settings gear</strong> (top-left) → <strong>Project settings</strong> → scroll to <strong>Your apps</strong> → click the <strong>Web (<code className="font-mono">&lt;/&gt;</code>)</strong> icon and register an app.
-                </li>
-                <li>
-                  Copy the <code className="px-1 py-0.5 rounded bg-white/80 dark:bg-slate-800 font-mono text-[11px]">firebaseConfig</code> snippet shown there and paste it below — the only required values are <strong>Project ID</strong> and <strong>Web API Key</strong>.
-                </li>
-              </ol>
-            </div>
-          )}
-
-          {/* Option A: Quick Paste Firebase Config Snippet */}
-          {showConfigPasteModal && (
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Code className="w-3.5 h-3.5 text-indigo-600" />
-                  Easiest: Paste your <code className="font-mono">firebaseConfig</code> snippet from Firebase Console
-                </span>
-                <span className="text-[11px] text-slate-400">
-                  Project Settings &rarr; General &rarr; Your apps &rarr; SDK setup
-                </span>
+                </div>
+                <ol className="list-decimal list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
+                  <li>
+                    Create a project in{' '}
+                    <a
+                      href="https://console.firebase.google.com/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-indigo-600 dark:text-indigo-400 underline font-medium"
+                    >
+                      Firebase Console
+                    </a>
+                    .
+                  </li>
+                  <li>
+                    Open <strong>Build → Firestore Database → Create database</strong> (Test mode).
+                  </li>
+                  <li>
+                    Go to <strong>Project settings → Your apps</strong> and add a <strong>Web</strong> app.
+                  </li>
+                  <li>
+                    Copy <code className="px-1 py-0.5 rounded bg-white/80 dark:bg-slate-800 font-mono text-[11px]">firebaseConfig</code> and paste it below.
+                  </li>
+                </ol>
               </div>
-              <textarea
-                rows={4}
-                value={rawPastedConfig}
-                onChange={(e) => setRawPastedConfig(e.target.value)}
-                placeholder={'const firebaseConfig = {\n  apiKey: "AIzaSy...",\n  authDomain: "memory-hub-personal.firebaseapp.com",\n  projectId: "memory-hub-personal",\n  appId: "1:..."\n};'}
-                className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] text-slate-500">
-                  Automatically extracts your keys, connects to Firestore, and starts saving your data.
-                </span>
-                <button
-                  type="button"
-                  disabled={isConnectingFirestore || !rawPastedConfig.trim()}
-                  onClick={async () => {
-                    const parsed = parsePastedFirebaseConfig(rawPastedConfig);
-                    if (!parsed.projectId || !parsed.apiKey) {
-                      setFirestoreTestStatus({
-                        success: false,
-                        message:
-                          'Could not find projectId and apiKey in the pasted text. Make sure you copied the full firebaseConfig object.',
-                      });
-                      return;
-                    }
-                    setIsConnectingFirestore(true);
-                    setFirestoreTestStatus(null);
-                    setFirestoreSyncReport(null);
-                    const nextCfg = {
-                      ...settings.firebaseConfig,
-                      enabled: true,
-                      projectId: parsed.projectId,
-                      apiKey: parsed.apiKey,
-                      appId: parsed.appId || settings.firebaseConfig.appId,
-                      authDomain: parsed.authDomain || settings.firebaseConfig.authDomain,
-                      storageBucket: parsed.storageBucket || settings.firebaseConfig.storageBucket,
-                      messagingSenderId:
-                        parsed.messagingSenderId || settings.firebaseConfig.messagingSenderId,
-                    };
-                    updateSettings({ firebaseConfig: nextCfg });
-                    const res = await connectAndSyncFirestore(nextCfg);
-                    setIsConnectingFirestore(false);
-                    if (res.success) {
-                      setShowConfigPasteModal(false);
-                      setShowFirebaseGuide(false);
-                      setRawPastedConfig('');
-                      setFirestoreTestStatus({
-                        success: true,
-                        message: `Connected (${res.latencyMs ?? 0}ms)! Pulled ${res.readsCount} cloud items & saved ${res.writesCount} workspace items to Firestore. Future changes auto-save 5s after you stop editing.`,
-                      });
-                    } else {
-                      setFirestoreTestStatus({
-                        success: false,
-                        message: res.error || 'Failed to connect to Firestore.',
-                      });
-                    }
-                  }}
-                  className="py-1.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 transition"
-                >
-                  {isConnectingFirestore ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Check className="w-3.5 h-3.5" />
-                  )}
-                  {isConnectingFirestore ? 'Connecting & Saving...' : 'Paste, Connect & Start Saving'}
-                </button>
-              </div>
-            </div>
-          )}
+            )}
 
-          {/* Option B: Manual Configuration Inputs */}
-          <div className="space-y-2">
-            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
-              Connection Details (Required: Project ID &amp; Web API Key)
-            </div>
+            {/* Quick Paste Config */}
+            {showConfigPasteModal && (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Code className="w-3.5 h-3.5 text-indigo-600" />
+                    Paste <code className="font-mono">firebaseConfig</code>
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    Project Settings → Your apps
+                  </span>
+                </div>
+                <textarea
+                  rows={4}
+                  value={rawPastedConfig}
+                  onChange={(e) => setRawPastedConfig(e.target.value)}
+                  placeholder={'const firebaseConfig = {\n  apiKey: "AIzaSy...",\n  projectId: "memory-hub"\n};'}
+                  className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
+                />
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isConnectingFirestore || !rawPastedConfig.trim()}
+                    onClick={async () => {
+                      const parsed = parsePastedFirebaseConfig(rawPastedConfig);
+                      if (!parsed.projectId || !parsed.apiKey) {
+                        setFirestoreTestStatus({
+                          success: false,
+                          message: 'Missing projectId or apiKey in pasted config.',
+                        });
+                        return;
+                      }
+                      setIsConnectingFirestore(true);
+                      setFirestoreTestStatus(null);
+                      setFirestoreSyncReport(null);
+                      const nextCfg = {
+                        ...settings.firebaseConfig,
+                        enabled: true,
+                        projectId: parsed.projectId,
+                        apiKey: parsed.apiKey,
+                        appId: parsed.appId || settings.firebaseConfig.appId,
+                        authDomain: parsed.authDomain || settings.firebaseConfig.authDomain,
+                        storageBucket: parsed.storageBucket || settings.firebaseConfig.storageBucket,
+                        messagingSenderId:
+                          parsed.messagingSenderId || settings.firebaseConfig.messagingSenderId,
+                      };
+                      updateSettings({ firebaseConfig: nextCfg });
+                      const res = await connectAndSyncFirestore(nextCfg);
+                      setIsConnectingFirestore(false);
+                      if (res.success) {
+                        setShowConfigPasteModal(false);
+                        setShowFirebaseGuide(false);
+                        setRawPastedConfig('');
+                        setFirestoreTestStatus({
+                          success: true,
+                          message: `Connected (${res.latencyMs ?? 0}ms) · ${res.readsCount} read, ${res.writesCount} saved.`,
+                        });
+                      } else {
+                        setFirestoreTestStatus({
+                          success: false,
+                          message: res.error || 'Connection failed.',
+                        });
+                      }
+                    }}
+                    className="py-1.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 transition"
+                  >
+                    {isConnectingFirestore ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    {isConnectingFirestore ? 'Connecting...' : 'Apply & Connect'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Config Inputs */}
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
               <div>
                 <label className="block text-slate-600 dark:text-slate-300 mb-1 font-semibold">
@@ -1143,14 +1319,14 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       },
                     })
                   }
-                  placeholder="memory-hub-personal"
+                  placeholder="memory-hub"
                   className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
                 />
               </div>
 
               <div>
                 <label className="block text-slate-600 dark:text-slate-300 mb-1 font-semibold">
-                  Web API Key *
+                  API Key *
                 </label>
                 <input
                   type="password"
@@ -1169,7 +1345,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
               </div>
 
               <div>
-                <label className="block text-slate-500 mb-1">App ID (optional)</label>
+                <label className="block text-slate-500 mb-1">App ID</label>
                 <input
                   type="text"
                   value={settings.firebaseConfig.appId}
@@ -1181,13 +1357,13 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       },
                     })
                   }
-                  placeholder="1:123456789:web:abcdef"
+                  placeholder="1:123456:web:..."
                   className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
                 />
               </div>
 
               <div>
-                <label className="block text-slate-500 mb-1">Auth Domain (optional)</label>
+                <label className="block text-slate-500 mb-1">Auth Domain</label>
                 <input
                   type="text"
                   value={settings.firebaseConfig.authDomain || ''}
@@ -1199,192 +1375,182 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                       },
                     })
                   }
-                  placeholder="project-id.firebaseapp.com"
+                  placeholder="project.firebaseapp.com"
                   className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
                 />
               </div>
             </div>
-          </div>
 
-          {/* Primary Connect & Secondary Sync Operations */}
-          <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                disabled={
-                  isConnectingFirestore ||
-                  !settings.firebaseConfig.projectId.trim() ||
-                  !settings.firebaseConfig.apiKey.trim()
-                }
-                onClick={async () => {
-                  setIsConnectingFirestore(true);
-                  setFirestoreTestStatus(null);
-                  setFirestoreSyncReport(null);
-                  const res = await connectAndSyncFirestore();
-                  setIsConnectingFirestore(false);
-                  if (res.success) {
-                    setShowFirebaseGuide(false);
-                    setShowConfigPasteModal(false);
-                    setFirestoreTestStatus({
-                      success: true,
-                      message: `Connected (${res.latencyMs ?? 0}ms)! Pulled ${res.readsCount} cloud items & saved ${res.writesCount} workspace items to Firestore. Future changes auto-save 5s after you stop editing.`,
-                    });
-                  } else {
-                    setFirestoreTestStatus({
-                      success: false,
-                      message: res.error || 'Connection failed.',
-                    });
+            {/* Actions */}
+            <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  disabled={
+                    isConnectingFirestore ||
+                    !settings.firebaseConfig.projectId.trim() ||
+                    !settings.firebaseConfig.apiKey.trim()
                   }
-                }}
-                className="py-1.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
-              >
-                <Cloud className={`w-3.5 h-3.5 ${isConnectingFirestore ? 'animate-pulse' : ''}`} />
-                {isConnectingFirestore
-                  ? 'Connecting & Saving...'
-                  : settings.firebaseConfig.connected
-                  ? 'Reconnect & Sync Now'
-                  : 'Connect & Start Saving'}
-              </button>
+                  onClick={async () => {
+                    setIsConnectingFirestore(true);
+                    setFirestoreTestStatus(null);
+                    setFirestoreSyncReport(null);
+                    const res = await connectAndSyncFirestore();
+                    setIsConnectingFirestore(false);
+                    if (res.success) {
+                      setShowFirebaseGuide(false);
+                      setShowConfigPasteModal(false);
+                      setFirestoreTestStatus({
+                        success: true,
+                        message: `Connected (${res.latencyMs ?? 0}ms) · ${res.readsCount} read, ${res.writesCount} saved.`,
+                      });
+                    } else {
+                      setFirestoreTestStatus({
+                        success: false,
+                        message: res.error || 'Connection failed.',
+                      });
+                    }
+                  }}
+                  className="py-1.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
+                >
+                  <Cloud className={`w-3.5 h-3.5 ${isConnectingFirestore ? 'animate-pulse' : ''}`} />
+                  {isConnectingFirestore
+                    ? 'Connecting...'
+                    : settings.firebaseConfig.connected
+                    ? 'Reconnect'
+                    : 'Connect'}
+                </button>
 
-              <button
-                disabled={isTestingFirestore || !settings.firebaseConfig.projectId}
-                onClick={async () => {
-                  setIsTestingFirestore(true);
-                  setFirestoreTestStatus(null);
-                  const res = await testFirestore();
-                  setIsTestingFirestore(false);
-                  setFirestoreTestStatus({
-                    success: res.success,
-                    message: res.success
-                      ? `Firestore Connected! Ping latency: ${res.latencyMs}ms`
-                      : res.error || 'Connection failed.',
-                  });
-                }}
-                className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isTestingFirestore ? 'animate-spin' : ''}`} />
-                Test Ping
-              </button>
+                <button
+                  disabled={isTestingFirestore || !settings.firebaseConfig.projectId}
+                  onClick={async () => {
+                    setIsTestingFirestore(true);
+                    setFirestoreTestStatus(null);
+                    const res = await testFirestore();
+                    setIsTestingFirestore(false);
+                    setFirestoreTestStatus({
+                      success: res.success,
+                      message: res.success
+                        ? `Connected (${res.latencyMs}ms)`
+                        : res.error || 'Connection failed.',
+                    });
+                  }}
+                  className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isTestingFirestore ? 'animate-spin' : ''}`} />
+                  Test
+                </button>
 
-              <button
-                disabled={isPushingFirestore || !settings.firebaseConfig.projectId}
-                onClick={async () => {
-                  setIsPushingFirestore(true);
-                  setFirestoreSyncReport(null);
-                  const res = await pushWorkspaceToFirestore();
-                  setIsPushingFirestore(false);
-                  setFirestoreSyncReport(
-                    res.success
-                      ? `Successfully pushed full workspace to Firestore (${res.writesCount} documents written).`
-                      : `Push failed: ${res.error}`
-                  );
-                }}
-                className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
-              >
-                <Upload className={`w-3.5 h-3.5 ${isPushingFirestore ? 'animate-spin' : ''}`} />
-                Push Local Data
-              </button>
+                <button
+                  disabled={isPushingFirestore || !settings.firebaseConfig.projectId}
+                  onClick={async () => {
+                    setIsPushingFirestore(true);
+                    setFirestoreSyncReport(null);
+                    const res = await pushWorkspaceToFirestore();
+                    setIsPushingFirestore(false);
+                    setFirestoreSyncReport(
+                      res.success
+                        ? `Pushed ${res.writesCount} docs.`
+                        : `Push failed: ${res.error}`
+                    );
+                  }}
+                  className="py-1.5 px-3 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition disabled:opacity-40"
+                >
+                  <Upload className={`w-3.5 h-3.5 ${isPushingFirestore ? 'animate-spin' : ''}`} />
+                  Push
+                </button>
 
-              <button
-                disabled={isPullingFirestore || !settings.firebaseConfig.projectId}
-                onClick={async () => {
-                  setIsPullingFirestore(true);
-                  setFirestoreSyncReport(null);
-                  const res = await pullWorkspaceFromFirestore();
-                  setIsPullingFirestore(false);
-                  setFirestoreSyncReport(
-                    res.success
-                      ? `Successfully pulled cloud workspace (${res.readsCount} documents read & merged).`
-                      : `Pull failed: ${res.error}`
-                  );
-                }}
-                className="py-1.5 px-3 rounded-xl border border-indigo-300 dark:border-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
-              >
-                <Download className={`w-3.5 h-3.5 ${isPullingFirestore ? 'animate-spin' : ''}`} />
-                Pull Cloud Data
-              </button>
-            </div>
-
-            <div className="text-[11px] text-slate-400 font-mono">
-              Debounced 5s batching &bull; Last sync: {usageStats.lastSyncedAt ? new Date(usageStats.lastSyncedAt).toLocaleTimeString() : 'Never'}
-            </div>
-          </div>
-
-          {firestoreTestStatus && (
-            <p
-              className={`text-xs p-2 rounded-lg border ${
-                firestoreTestStatus.success
-                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
-              }`}
-            >
-              {firestoreTestStatus.message}
-            </p>
-          )}
-
-          {firestoreSyncReport && (
-            <p className="text-xs p-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
-              {firestoreSyncReport}
-            </p>
-          )}
-        </div>
-
-        {/* 7. Windows Desktop Tray & Global Shortcuts (FR-13.1 - FR-13.3) */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-          <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
-            <Laptop className="w-4 h-4 text-indigo-600" />
-            Windows System Tray & Global Shortcuts (FR-13.1–FR-13.3)
-          </h3>
-
-          <div className="space-y-2.5 text-xs">
-            <label className="flex items-center justify-between cursor-pointer">
-              <span>Minimize to Windows System Tray on Close (FR-13.1)</span>
-              <input
-                type="checkbox"
-                checked={settings.windowsSettings.minimizeToTray}
-                onChange={(e) =>
-                  updateSettings({
-                    windowsSettings: {
-                      ...settings.windowsSettings,
-                      minimizeToTray: e.target.checked,
-                    },
-                  })
-                }
-                className="w-4 h-4 rounded text-indigo-600"
-              />
-            </label>
-            <label className="flex items-center justify-between cursor-pointer">
-              <span>Launch Memory Hub at Windows Startup (FR-13.3)</span>
-              <input
-                type="checkbox"
-                checked={settings.windowsSettings.launchAtStartup}
-                onChange={(e) =>
-                  updateSettings({
-                    windowsSettings: {
-                      ...settings.windowsSettings,
-                      launchAtStartup: e.target.checked,
-                    },
-                  })
-                }
-                className="w-4 h-4 rounded text-indigo-600"
-              />
-            </label>
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                <span className="block text-[10px] text-slate-400">Quick-Add Task Hotkey</span>
-                <span className="font-mono font-bold">
-                  {settings.windowsSettings.shortcutQuickTask}
-                </span>
+                <button
+                  disabled={isPullingFirestore || !settings.firebaseConfig.projectId}
+                  onClick={async () => {
+                    setIsPullingFirestore(true);
+                    setFirestoreSyncReport(null);
+                    const res = await pullWorkspaceFromFirestore();
+                    setIsPullingFirestore(false);
+                    setFirestoreSyncReport(
+                      res.success
+                        ? `Pulled ${res.readsCount} docs.`
+                        : `Pull failed: ${res.error}`
+                    );
+                  }}
+                  className="py-1.5 px-3 rounded-xl border border-indigo-300 dark:border-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
+                >
+                  <Download className={`w-3.5 h-3.5 ${isPullingFirestore ? 'animate-spin' : ''}`} />
+                  Pull
+                </button>
               </div>
-              <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                <span className="block text-[10px] text-slate-400">Open AI Agent Hotkey</span>
-                <span className="font-mono font-bold">
-                  {settings.windowsSettings.shortcutOpenAgent}
-                </span>
+
+              <div className="text-[11px] text-slate-400 font-mono">
+                Last sync:{' '}
+                {usageStats.lastSyncedAt
+                  ? new Date(usageStats.lastSyncedAt).toLocaleTimeString()
+                  : 'Never'}
               </div>
             </div>
+
+            {firestoreTestStatus && (
+              <p
+                className={`text-xs p-2 rounded-lg border ${
+                  firestoreTestStatus.success
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {firestoreTestStatus.message}
+              </p>
+            )}
+
+            {firestoreSyncReport && (
+              <p className="text-xs p-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
+                {firestoreSyncReport}
+              </p>
+            )}
+          </div>
+
+          {/* Firestore Usage */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <Database className="w-4 h-4 text-emerald-600" />
+              Firestore Quota
+            </h4>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <div className="flex justify-between mb-1">
+                  <span className="text-slate-500">Daily Reads</span>
+                  <span className="font-mono font-semibold">
+                    {usageStats.readsToday.toLocaleString()} / {usageStats.readLimit.toLocaleString()}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-500 transition-all"
+                    style={{ width: `${Math.max(2, readPct)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex justify-between mb-1">
+                  <span className="text-slate-500">Daily Writes</span>
+                  <span className="font-mono font-semibold">
+                    {usageStats.writesToday.toLocaleString()} / {usageStats.writeLimit.toLocaleString()}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-500 transition-all"
+                    style={{ width: `${Math.max(2, writePct)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="pt-1 text-[11px] text-slate-500">
+                <span>Storage: {(usageStats.estimatedBytesUsed / 1024).toFixed(1)} KB / 1 GiB</span>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 };

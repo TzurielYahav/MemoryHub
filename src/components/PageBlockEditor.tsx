@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bold,
+  Check,
   CheckSquare,
   Code,
   Download,
@@ -18,11 +19,13 @@ import {
   Link as LinkIcon,
   List,
   ListOrdered,
+  Loader2,
   Minus,
   Paperclip,
   Plus,
   Quote,
   RotateCcw,
+  Save,
   Sparkles,
   Strikethrough,
   Highlighter,
@@ -47,6 +50,8 @@ import {
 import { useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
 import { DiffReviewCard } from './DiffReviewCard';
+import { serializePageContentForCompare } from '../services/syncEngine';
+import { LiveAgentProgress } from '../services/aiAgentService';
 
 const BLOCK_TYPE_OPTIONS: Array<{ type: BlockType; label: string }> = [
   { type: 'paragraph', label: 'Paragraph' },
@@ -449,7 +454,7 @@ interface ActiveInputRecord {
   selectionEnd: number;
 }
 
-export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
+export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: externalPage }) => {
   const {
     state,
     updatePage,
@@ -464,13 +469,212 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
   const t = useTranslations(state.settings.language);
   const isHe = state.settings.language === 'he';
 
+  // Local draft state decouples fast typing from root WorkspaceContext re-renders,
+  // eliminating per-keystroke lag across the app while flushing cleanly after 350ms
+  // (and immediately on blur, mode switch, page switch, manual save, or unmount).
+  const [page, setDraftPage] = useState<PageDocument>(externalPage);
+  const draftPageRef = useRef<PageDocument>(externalPage);
+  const pendingPatchRef = useRef<Partial<PageDocument> | null>(null);
+  const flushTimerRef = useRef<number | null>(null);
+  const activePageIdRef = useRef<string>(externalPage.id);
+  const updatePageRef = useRef(updatePage);
+  updatePageRef.current = updatePage;
+
   // 1. Distinguish between Display View (default) and Edit Mode
   const [isEditMode, setIsEditMode] = useState(false);
+  const isEditModeRef = useRef(false);
+  isEditModeRef.current = isEditMode;
+  const editSessionBaselineRef = useRef<string | null>(null);
+  const [justSavedManual, setJustSavedManual] = useState(false);
+  const savedIndicatorTimerRef = useRef<number | null>(null);
+
+  const flushPendingDraft = (snapshotReason?: {
+    reason: 'autosave' | 'manual_snapshot';
+    summary: string;
+  }) => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const patch = pendingPatchRef.current;
+    pendingPatchRef.current = null;
+    if (!patch && !snapshotReason) return;
+    updatePageRef.current(activePageIdRef.current, patch || {}, snapshotReason);
+  };
+
+  const finishEditingWithAutosave = () => {
+    const current = draftPageRef.current;
+    const currentSig = serializePageContentForCompare(current.title, current.blocks);
+    const baseline = editSessionBaselineRef.current;
+    const latestSaved = current.versionHistory?.[0];
+    const latestSavedSig = latestSaved
+      ? serializePageContentForCompare(latestSaved.title, latestSaved.blocks)
+      : null;
+
+    const changedDuringSession =
+      baseline !== null ? currentSig !== baseline : pendingPatchRef.current !== null;
+
+    editSessionBaselineRef.current = null;
+
+    if (changedDuringSession && currentSig !== latestSavedSig) {
+      flushPendingDraft({ reason: 'autosave', summary: 'Autosave' });
+    } else {
+      flushPendingDraft();
+    }
+  };
+
+  const handleManualSave = () => {
+    const current = draftPageRef.current;
+    flushPendingDraft({ reason: 'manual_snapshot', summary: 'Manual Save' });
+    if (isEditModeRef.current) {
+      editSessionBaselineRef.current = serializePageContentForCompare(
+        current.title,
+        current.blocks
+      );
+    }
+    setJustSavedManual(true);
+    if (savedIndicatorTimerRef.current !== null) {
+      window.clearTimeout(savedIndicatorTimerRef.current);
+    }
+    savedIndicatorTimerRef.current = window.setTimeout(() => {
+      setJustSavedManual(false);
+      savedIndicatorTimerRef.current = null;
+    }, 1500);
+  };
+
+  const applyDraftPatch = (patch: Partial<PageDocument>, immediate = false) => {
+    const now = new Date().toISOString();
+    const nextDraft: PageDocument = {
+      ...draftPageRef.current,
+      ...patch,
+      updatedAt: now,
+    };
+    draftPageRef.current = nextDraft;
+    setDraftPage(nextDraft);
+    pendingPatchRef.current = {
+      ...(pendingPatchRef.current || {}),
+      ...patch,
+    };
+
+    if (immediate) {
+      flushPendingDraft();
+      return;
+    }
+
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      flushPendingDraft();
+    }, 350);
+  };
+
+  // Flush (and autosave if finishing edit mode) when switching to another page, then load the new page
+  useEffect(() => {
+    if (activePageIdRef.current !== externalPage.id) {
+      if (isEditModeRef.current) {
+        finishEditingWithAutosave();
+      } else {
+        flushPendingDraft();
+      }
+      activePageIdRef.current = externalPage.id;
+      draftPageRef.current = externalPage;
+      setDraftPage(externalPage);
+      setIsEditMode(false);
+      editSessionBaselineRef.current = null;
+      setAgentEditFeedback(null);
+      setShowAgentEditBox(false);
+    }
+  }, [externalPage.id]);
+
+  // Sync external updates (e.g. Version History restore, AI Diff Proposal accept, move/folder change)
+  useEffect(() => {
+    if (externalPage.id !== activePageIdRef.current) return;
+    if (pendingPatchRef.current !== null) return;
+    draftPageRef.current = externalPage;
+    setDraftPage(externalPage);
+  }, [externalPage]);
+
+  // Ensure zero data loss on unmount, tab hide, or window unload
+  useEffect(() => {
+    const handleFlush = () => flushPendingDraft();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flushPendingDraft();
+    };
+    window.addEventListener('beforeunload', handleFlush);
+    window.addEventListener('pagehide', handleFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', handleFlush);
+      window.removeEventListener('pagehide', handleFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (savedIndicatorTimerRef.current !== null) {
+        window.clearTimeout(savedIndicatorTimerRef.current);
+      }
+      if (isEditModeRef.current) {
+        finishEditingWithAutosave();
+      } else {
+        flushPendingDraft();
+      }
+    };
+  }, []);
 
   const [showVersionHistory, setShowVersionHistory] = useState(false);
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [agentEditPrompt, setAgentEditPrompt] = useState('');
   const [showAgentEditBox, setShowAgentEditBox] = useState(false);
+  const [isRunningAgentEdit, setIsRunningAgentEdit] = useState(false);
+  const [agentEditProgress, setAgentEditProgress] = useState<LiveAgentProgress | null>(null);
+  const [agentEditFeedback, setAgentEditFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const agentEditAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      agentEditAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleRunAgentEdit = async () => {
+    if (isRunningAgentEdit) return;
+    flushPendingDraft();
+    const controller = new AbortController();
+    agentEditAbortRef.current = controller;
+    setIsRunningAgentEdit(true);
+    setAgentEditFeedback(null);
+    setAgentEditProgress({
+      currentLabel: isHe ? 'מחבר לסוכן ה-AI...' : 'Connecting to AI Agent...',
+      startedAt: Date.now(),
+      planSteps: [],
+      steps: [],
+    });
+
+    try {
+      const result = await createAgentProposalForPage(
+        page.id,
+        agentEditPrompt || 'Refine page structure, improve clarity, and polish formatting',
+        {
+          latestPageOverride: draftPageRef.current,
+          onProgress: (prog) => setAgentEditProgress(prog),
+          signal: controller.signal,
+        }
+      );
+
+      if (result.ok) {
+        setAgentEditPrompt('');
+        setAgentEditFeedback(null);
+        setShowAgentEditBox(false);
+      } else {
+        setAgentEditFeedback({ ok: false, message: result.message });
+      }
+    } finally {
+      agentEditAbortRef.current = null;
+      setIsRunningAgentEdit(false);
+      setAgentEditProgress(null);
+    }
+  };
   const [dragOverBlockId, setDragOverBlockId] = useState<string | null>(null);
   const [uploadingBlockId, setUploadingBlockId] = useState<string | null>(null);
   const [openStylePicker, setOpenStylePicker] = useState<{
@@ -484,11 +688,6 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
   const activeSelectionByBlockRef = useRef<Record<string, ActiveInputRecord>>({});
   // Hidden computer file inputs for image & file blocks
   const blockFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
-
-  // Reset to Display View when switching to a different page
-  useEffect(() => {
-    setIsEditMode(false);
-  }, [page.id]);
 
   const pendingProposals = state.editProposals.filter(
     (ep) => ep.targetType === 'page' && ep.targetId === page.id && ep.status === 'pending'
@@ -545,10 +744,10 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
 
   const updateBlock = (blockId: string, patch: Partial<PageBlock>) => {
     const now = new Date().toISOString();
-    const nextBlocks = page.blocks.map((b) =>
+    const nextBlocks = draftPageRef.current.blocks.map((b) =>
       b.id === blockId ? { ...b, ...patch, updatedAt: now } : b
     );
-    updatePage(page.id, { blocks: nextBlocks });
+    applyDraftPatch({ blocks: nextBlocks }, false);
   };
 
   const addBlockAfter = (afterIndex: number, type: BlockType = 'paragraph') => {
@@ -577,26 +776,29 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
       dir: 'auto',
       updatedAt: now,
     };
-    const nextBlocks = [...page.blocks];
+    const nextBlocks = [...draftPageRef.current.blocks];
     nextBlocks.splice(afterIndex + 1, 0, newBlock);
-    updatePage(page.id, { blocks: nextBlocks });
+    applyDraftPatch({ blocks: nextBlocks }, true);
     focusBlockItem(newBlockId, 0, 0, 0);
   };
 
   const removeBlock = (blockId: string) => {
-    if (page.blocks.length <= 1) return;
-    updatePage(page.id, {
-      blocks: page.blocks.filter((b) => b.id !== blockId),
-    });
+    if (draftPageRef.current.blocks.length <= 1) return;
+    applyDraftPatch(
+      {
+        blocks: draftPageRef.current.blocks.filter((b) => b.id !== blockId),
+      },
+      true
+    );
   };
 
   const moveBlock = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
-    if (targetIdx < 0 || targetIdx >= page.blocks.length) return;
-    const nextBlocks = [...page.blocks];
+    if (targetIdx < 0 || targetIdx >= draftPageRef.current.blocks.length) return;
+    const nextBlocks = [...draftPageRef.current.blocks];
     const [moved] = nextBlocks.splice(index, 1);
     nextBlocks.splice(targetIdx, 0, moved);
-    updatePage(page.id, { blocks: nextBlocks });
+    applyDraftPatch({ blocks: nextBlocks }, true);
   };
 
   /**
@@ -1214,32 +1416,19 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
   };
 
   return (
-    <div className="max-w-4xl mx-auto space-y-5">
+    <div className="w-full max-w-[1400px] mx-auto space-y-5">
       {/* Page Header & Action Bar */}
       <div className="rounded-xl border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-notion-border dark:border-notion-darkBorder">
           <div className="flex items-center gap-3 flex-1 min-w-[240px]">
-            {isEditMode ? (
-              <input
-                type="text"
-                value={page.icon}
-                onChange={(e) => updatePage(page.id, { icon: e.target.value })}
-                className="w-11 h-11 text-2xl text-center rounded-xl bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder"
-                title="Page emoji icon"
-              />
-            ) : (
-              <div className="w-11 h-11 text-2xl flex items-center justify-center rounded-xl bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder select-none">
-                {page.icon}
-              </div>
-            )}
-
             <div className="flex-1 min-w-0">
               {isEditMode ? (
                 <input
                   type="text"
                   dir={detectTextDirection(page.title)}
                   value={page.title}
-                  onChange={(e) => updatePage(page.id, { title: e.target.value })}
+                  onChange={(e) => applyDraftPatch({ title: e.target.value }, false)}
+                  onBlur={() => flushPendingDraft()}
                   className="w-full text-xl font-bold bg-transparent focus:outline-none border-b border-dashed border-indigo-300 dark:border-indigo-700 pb-0.5"
                   placeholder="Page Title..."
                 />
@@ -1285,7 +1474,18 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
             {/* Primary Toggle: Display View <-> Edit Mode */}
             <button
               type="button"
-              onClick={() => setIsEditMode((v) => !v)}
+              onClick={() => {
+                if (isEditMode) {
+                  finishEditingWithAutosave();
+                  setIsEditMode(false);
+                } else {
+                  editSessionBaselineRef.current = serializePageContentForCompare(
+                    draftPageRef.current.title,
+                    draftPageRef.current.blocks
+                  );
+                  setIsEditMode(true);
+                }
+              }}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition ${
                 isEditMode
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
@@ -1293,7 +1493,7 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
               }`}
               title={
                 isEditMode
-                  ? 'Switch to clean Markdown Display View'
+                  ? 'Finish editing and autosave'
                   : 'Switch to Block Edit Mode'
               }
             >
@@ -1312,7 +1512,10 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
 
             <button
               type="button"
-              onClick={() => setShowAgentEditBox((v) => !v)}
+              onClick={() => {
+                setShowAgentEditBox((v) => !v);
+                setAgentEditFeedback(null);
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 transition"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -1321,17 +1524,21 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
 
             <button
               type="button"
-              onClick={() =>
-                updatePage(
-                  page.id,
-                  {},
-                  { reason: 'manual_snapshot', summary: 'Manual checkpoint saved by user' }
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder"
-              title="Save a checkpoint in Version History"
+              onClick={handleManualSave}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder transition"
+              title="Create a manual save of this page"
             >
-              + Checkpoint
+              {justSavedManual ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <span className="text-emerald-700 dark:text-emerald-400">Saved</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save</span>
+                </>
+              )}
             </button>
 
             <button
@@ -1356,7 +1563,7 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
               type="button"
               onClick={() => setShowMoveMenu((v) => !v)}
               className="p-1.5 rounded-lg bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder text-notion-muted"
-              title="Move page to another project or subfolder (FR-1.4)"
+              title="Move page to another project or subfolder"
             >
               <FolderInput className="w-4 h-4" />
             </button>
@@ -1385,7 +1592,7 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
                 .filter((p) => !p.isDeleted)
                 .map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.icon} {p.name}
+                    {p.name}
                   </option>
                 ))}
             </select>
@@ -1410,37 +1617,68 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
 
         {/* Propose Agent Edit Prompt Bar (FR-7.8, FR-7.9) */}
         {showAgentEditBox && (
-          <div className="mt-3 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 flex flex-col sm:flex-row items-center gap-2">
-            <input
-              type="text"
-              dir={detectTextDirection(agentEditPrompt)}
-              value={agentEditPrompt}
-              onChange={(e) => setAgentEditPrompt(e.target.value)}
-              placeholder="Tell the AI Agent how to edit or expand this page (creates a Side-by-Side Diff Proposal for your approval)..."
-              className="flex-1 w-full rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-notion-darkCard px-3 py-1.5 text-xs focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                createAgentProposalForPage(
-                  page.id,
-                  agentEditPrompt || 'Refine page structure and add executive summary'
-                );
-                setAgentEditPrompt('');
-                setShowAgentEditBox(false);
-              }}
-              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold whitespace-nowrap"
-            >
-              Generate Diff Proposal
-            </button>
+          <div className="mt-3 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-2">
+            <div className="flex flex-col sm:flex-row items-center gap-2">
+              <input
+                type="text"
+                dir={detectTextDirection(agentEditPrompt)}
+                value={agentEditPrompt}
+                disabled={isRunningAgentEdit}
+                onChange={(e) => setAgentEditPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isRunningAgentEdit) {
+                    e.preventDefault();
+                    void handleRunAgentEdit();
+                  }
+                }}
+                placeholder="Tell the AI Agent how to edit or expand this page (creates a Side-by-Side Diff Proposal for your approval)..."
+                className="flex-1 w-full rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-notion-darkCard px-3 py-1.5 text-xs focus:outline-none disabled:opacity-60"
+              />
+              {isRunningAgentEdit ? (
+                <button
+                  type="button"
+                  onClick={() => agentEditAbortRef.current?.abort()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleRunAgentEdit()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Generate Diff Proposal
+                </button>
+              )}
+            </div>
+
+            {isRunningAgentEdit && (
+              <div className="flex items-center gap-2 text-xs text-indigo-700 dark:text-indigo-300">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span className="truncate">
+                  {agentEditProgress?.currentLabel || 'Running AI Agent...'}
+                </span>
+              </div>
+            )}
+
+            {agentEditFeedback && !isRunningAgentEdit && (
+              <div
+                dir={detectTextDirection(agentEditFeedback.message)}
+                className="p-2.5 rounded-lg bg-white dark:bg-notion-darkCard border border-amber-200 dark:border-amber-800 text-xs text-slate-700 dark:text-slate-200 whitespace-pre-wrap"
+              >
+                {agentEditFeedback.message}
+              </div>
+            )}
           </div>
         )}
 
-        {/* Version History Drawer (FR-7.12 & Section 6.5) */}
+        {/* Saves List Drawer */}
         {showVersionHistory && (
           <div className="mt-3 p-3.5 rounded-xl bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder space-y-2">
-            <div className="text-xs font-semibold flex items-center justify-between">
-              <span>Page Version History (FR-7.12 — Undo Agent Edits & Conflict Backups)</span>
+            <div className="text-xs font-semibold flex items-center justify-end">
               <button
                 type="button"
                 onClick={() => setShowVersionHistory(false)}
@@ -1451,32 +1689,68 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page }) => {
             </div>
             {!page.versionHistory || page.versionHistory.length === 0 ? (
               <p className="text-xs text-notion-muted">
-                No snapshots yet. Accepting an AI Agent edit or clicking "+ Checkpoint" saves a snapshot here.
+                No saves yet. Finish editing for an autosave (up to 5), click Save for a manual save, or apply AI Agent changes.
               </p>
             ) : (
-              <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                {page.versionHistory.map((ver) => (
-                  <div
-                    key={ver.id}
-                    className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-notion-darkCard border border-notion-border dark:border-notion-darkBorder text-xs"
-                  >
-                    <div>
-                      <span className="font-semibold">{ver.summary}</span>
-                      <div className="text-[11px] text-notion-muted">
-                        {new Date(ver.timestamp).toLocaleString()} • {ver.blocks.length} blocks •{' '}
-                        <span className="uppercase">{ver.reason}</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => restorePageVersion(page.id, ver.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium"
+              <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                {page.versionHistory.map((ver) => {
+                  const badge =
+                    ver.reason === 'manual_snapshot'
+                      ? {
+                          label: 'Manual Save',
+                          cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300',
+                        }
+                      : ver.reason === 'autosave'
+                      ? {
+                          label: 'Autosave',
+                          cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                        }
+                      : ver.reason === 'agent_edit'
+                      ? {
+                          label: 'Agent Save',
+                          cls: 'bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300',
+                        }
+                      : {
+                          label: 'Conflict Backup',
+                          cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
+                        };
+
+                  return (
+                    <div
+                      key={ver.id}
+                      className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-notion-darkCard border border-notion-border dark:border-notion-darkBorder text-xs"
                     >
-                      <RotateCcw className="w-3 h-3" />
-                      Restore
-                    </button>
-                  </div>
-                ))}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="font-semibold truncate">{ver.summary}</span>
+                        </div>
+                        <div className="text-[11px] text-notion-muted mt-0.5">
+                          {new Date(ver.timestamp).toLocaleString()} • {ver.blocks.length} blocks
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (flushTimerRef.current !== null) {
+                            window.clearTimeout(flushTimerRef.current);
+                            flushTimerRef.current = null;
+                          }
+                          pendingPatchRef.current = null;
+                          restorePageVersion(page.id, ver.id);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Restore
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

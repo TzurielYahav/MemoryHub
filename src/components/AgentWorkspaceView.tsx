@@ -12,12 +12,15 @@ import {
   Bot,
   User,
   GitCompare,
+  RefreshCw,
   RotateCcw,
-  Wrench,
   AlertCircle,
   Loader2,
   Brain,
   ChevronRight,
+  ChevronDown,
+  PanelLeftOpen,
+  PanelLeftClose,
   Pencil,
   Check,
   X,
@@ -133,11 +136,12 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     setAgentPromptRefs,
     agentSelectedConvId,
     setAgentSelectedConvId,
+    agentAutoStartVoice,
+    setAgentAutoStartVoice,
     liveAgentRunState,
     sendAgentPrompt,
     cancelAgentRun,
     resetAiTokenUsage,
-    createNewConversation,
     deleteConversation,
     clearConversationMessages,
     getAgentToolExecutors,
@@ -156,11 +160,12 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   } = useWorkspace();
   const t = useTranslations(state.settings.language);
 
-  const selectedConvId = agentSelectedConvId || state.conversations[0]?.id || 'conv-main';
-  const setSelectedConvId = (id: string) => setAgentSelectedConvId(id);
+  const selectedConvId = agentSelectedConvId;
+  const setSelectedConvId = (id: string | null) => setAgentSelectedConvId(id);
   const promptInput = agentPromptDraft;
   const setPromptInput = setAgentPromptDraft;
   const [isSending, setIsSending] = useState(false);
+  const [reviewOriginFilter, setReviewOriginFilter] = useState<'all' | 'routine' | 'chat'>('all');
   const [isLiveThinkingExpanded, setIsLiveThinkingExpanded] = useState(true);
   const [liveElapsedMs, setLiveElapsedMs] = useState(0);
 
@@ -191,6 +196,11 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     assistantText: '',
   });
 
+  // Gemini-style Expandable Sidebar & Inline Model Picker state
+  const [isAgentSidebarOpen, setIsAgentSidebarOpen] = useState(false);
+  const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
+  const modelPickerRef = useRef<HTMLDivElement | null>(null);
+
   // Persistent Agent Memory Sidebar UI state
   const [isMemoryPanelOpen, setIsMemoryPanelOpen] = useState(true);
   const [isAddingMemory, setIsAddingMemory] = useState(false);
@@ -198,6 +208,24 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   const [newMemoryCategory, setNewMemoryCategory] = useState<AgentMemoryCategory>('preference');
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [editingMemoryText, setEditingMemoryText] = useState('');
+
+  useEffect(() => {
+    if (!isModelPickerOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (modelPickerRef.current && !modelPickerRef.current.contains(e.target as Node)) {
+        setIsModelPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsModelPickerOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isModelPickerOpen]);
 
   const liveSessionRef = useRef<GeminiLiveVoiceSession | null>(null);
   const stateRef = useRef(state);
@@ -221,9 +249,16 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
   const availableModelsForProvider = PROVIDER_MODELS[state.settings.selectedProvider].models;
 
+  const savedConversations = useMemo(
+    () => state.conversations.filter((c) => c.messages.length > 0),
+    [state.conversations]
+  );
+
   const activeConversation = useMemo(
     () =>
-      state.conversations.find((c) => c.id === selectedConvId) || state.conversations[0],
+      selectedConvId
+        ? state.conversations.find((c) => c.id === selectedConvId) || null
+        : null,
     [state.conversations, selectedConvId]
   );
 
@@ -348,7 +383,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
         id: p.id,
         name: p.name,
         projectId: p.id,
-        icon: p.icon || '🚀',
+        icon: '',
         subtitle: p.description || 'Project',
         badge: 'PROJECT',
       });
@@ -497,8 +532,9 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
   const handleSend = async (customPrompt?: string) => {
     const baseText = (customPrompt ?? promptInput).trim();
-    if (!baseText || !activeConversation) return;
+    if (!baseText) return;
 
+    const targetConvId = activeConversation?.id || `conv-${Date.now()}`;
     const refsSnapshot = [...agentPromptRefs];
     const refFooter =
       refsSnapshot.length > 0
@@ -512,7 +548,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     setSlashState(null);
     setIsSending(true);
     try {
-      await sendAgentPrompt(`${baseText}${refFooter}`, activeConversation.id, null);
+      await sendAgentPrompt(`${baseText}${refFooter}`, targetConvId, null);
     } finally {
       setIsSending(false);
     }
@@ -520,10 +556,8 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
   const handleDeleteConversation = (convId: string) => {
     if (activeConversation?.id === convId) {
-      const next = state.conversations.find((c) => c.id !== convId);
-      if (next) {
-        setSelectedConvId(next.id);
-      }
+      const next = savedConversations.find((c) => c.id !== convId);
+      setSelectedConvId(next ? next.id : null);
     }
     deleteConversation(convId);
   };
@@ -561,16 +595,24 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
       return;
     }
 
-    if (!activeConversation) return;
     setLiveVoiceError(null);
     setLiveVoiceMuted(false);
     setLiveVoiceToolLabel(null);
-    const convId = activeConversation.id;
+    const nowIso = new Date().toISOString();
+    const convForSession = activeConversation || {
+      id: `conv-${Date.now()}`,
+      title: 'Voice Chat',
+      scopeProjectId: null,
+      messages: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const convId = convForSession.id;
 
     const session = new GeminiLiveVoiceSession({
       getState: () => stateRef.current,
       getExecutors: () => executorsRef.current(),
-      conversation: activeConversation,
+      conversation: convForSession,
       callbacks: {
         onStatusChange: (status, detail) => {
           setLiveVoiceStatus(status);
@@ -600,6 +642,15 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     await session.start();
   };
 
+  // Auto-start real voice conversation when launched from Android widget voice button
+  useEffect(() => {
+    if (mode !== 'chat' || !agentAutoStartVoice) return;
+    setAgentAutoStartVoice(false);
+    if (liveVoiceStatus === 'idle') {
+      void toggleGeminiLiveVoice();
+    }
+  }, [mode, agentAutoStartVoice]);
+
   const toggleLiveVoiceMute = () => {
     const next = !liveVoiceMuted;
     setLiveVoiceMuted(next);
@@ -608,8 +659,17 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
   // Dedicated Review Inbox Mode (FR-10.6 & FR-7.9)
   if (mode === 'review-inbox') {
-    const pendingProposals = state.editProposals.filter((p) => p.status === 'pending');
-    const resolvedProposals = state.editProposals.filter((p) => p.status !== 'pending');
+    const matchesOrigin = (origin: 'chat' | 'routine') =>
+      reviewOriginFilter === 'all' ? true : origin === reviewOriginFilter;
+
+    const allPending = state.editProposals.filter((p) => p.status === 'pending');
+    const routinePendingCount = allPending.filter((p) => p.origin === 'routine').length;
+    const chatPendingCount = allPending.filter((p) => p.origin === 'chat').length;
+
+    const pendingProposals = allPending.filter((p) => matchesOrigin(p.origin));
+    const resolvedProposals = state.editProposals.filter(
+      (p) => p.status !== 'pending' && matchesOrigin(p.origin)
+    );
 
     return (
       <div className="space-y-6">
@@ -617,17 +677,57 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <GitCompare className="w-5 h-5 text-indigo-600" />
-              {t.nav.reviewInbox} ({pendingProposals.length} Pending)
+              {t.nav.reviewInbox} ({allPending.length} Pending)
             </h2>
             <p className="text-xs text-slate-500 mt-1">
-              Every edit proposed by the AI Agent or background Routines waits here for your side-by-side before/after approval (FR-7.9, FR-10.6).
+              Every Page or Canvas creation/edit proposed by the AI Agent or Automated Routines waits here for your side-by-side approval.
             </p>
+          </div>
+
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50 dark:bg-slate-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setReviewOriginFilter('all')}
+              className={`px-3 py-1.5 font-semibold transition ${
+                reviewOriginFilter === 'all'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              All ({allPending.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewOriginFilter('routine')}
+              className={`px-3 py-1.5 font-semibold transition ${
+                reviewOriginFilter === 'routine'
+                  ? 'bg-amber-500 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              From Routines ({routinePendingCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewOriginFilter('chat')}
+              className={`px-3 py-1.5 font-semibold transition ${
+                reviewOriginFilter === 'chat'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              From AI Chat ({chatPendingCount})
+            </button>
           </div>
         </div>
 
         {pendingProposals.length === 0 ? (
           <div className="p-10 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-slate-500 text-sm">
-            🎉 No pending agent edit proposals! You can ask the AI Agent to edit any page or run a Routine to generate a new diff proposal.
+            {reviewOriginFilter === 'routine'
+              ? '🎉 No pending file changes from Routines right now.'
+              : reviewOriginFilter === 'chat'
+              ? '🎉 No pending file changes from AI Chat right now.'
+              : '🎉 No pending agent edit proposals! Ask the AI Agent to edit a page/canvas or run a Routine to queue changes here.'}
           </div>
         ) : (
           <div className="space-y-4">
@@ -651,421 +751,445 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     );
   }
 
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 h-[calc(100vh-11rem)] min-h-[580px]">
-      {/* Left Sidebar: Conversations, Model Switcher, Privacy Firewall & Agent Memory */}
-      <div className="lg:col-span-4 flex flex-col gap-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 overflow-y-auto">
-        <div className="flex items-center justify-between">
-          <h3 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-indigo-600" />
-            {t.agent.title}
-          </h3>
-          <button
-            onClick={() => {
-              const created = createNewConversation(null);
-              setSelectedConvId(created.id);
-            }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
-          >
-            <Plus className="w-3.5 h-3.5" /> New Chat
-          </button>
-        </div>
+  const activeModelId = availableModelsForProvider.includes(state.settings.selectedModelId)
+    ? state.settings.selectedModelId
+    : availableModelsForProvider[0];
+  const activeModelShortLabel = (MODEL_LABELS[activeModelId] || activeModelId).replace(
+    /\s*\(Default\)$/i,
+    ''
+  );
+  const hasActiveApiKey = Boolean(
+    state.settings.apiKeys[state.settings.selectedProvider]?.trim()
+  );
+  const pendingReviewCount = useMemo(
+    () => state.editProposals.filter((p) => p.status === 'pending').length,
+    [state.editProposals]
+  );
 
-        {/* Switchable AI Provider & Model (FR-7.1) */}
-        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              AI Provider &amp; Model
-            </label>
-            {state.settings.apiKeys[state.settings.selectedProvider]?.trim() ? (
-              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                <CheckCircle2 className="w-3 h-3" /> Key Ready
-              </span>
-            ) : (
+  return (
+    <div className="flex flex-1 min-h-0 h-full w-full bg-white dark:bg-slate-900 overflow-hidden relative">
+      {/* Mobile Slide-Over Backdrop (matches App sidebar) */}
+      {isAgentSidebarOpen && (
+        <div
+          onClick={() => setIsAgentSidebarOpen(false)}
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+
+      {/* Expandable Agent Sidebar (styled like App sidebar: slide-over on mobile, docked on md+) */}
+      {isAgentSidebarOpen && (
+        <aside className="fixed inset-y-0 start-0 z-50 md:static md:z-auto w-72 md:w-80 max-w-[85vw] shrink-0 flex flex-col gap-4 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 shadow-2xl md:shadow-none pt-safe pb-safe p-3.5 md:p-4 overflow-y-auto select-none">
+          {/* Sidebar Header: Title on Left, Collapse Button on Right, New Chat Underneath */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-sm">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <h3 className="font-extrabold text-sm tracking-tight text-slate-900 dark:text-white">
+                  {t.agent.title}
+                </h3>
+              </div>
               <button
                 type="button"
-                onClick={() => setActiveNav('settings')}
-                className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
+                onClick={() => setIsAgentSidebarOpen(false)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                title="Collapse sidebar"
               >
-                <AlertCircle className="w-3 h-3" /> Add API Key
+                <PanelLeftClose className="w-4 h-4" />
               </button>
-            )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (liveVoiceStatus !== 'idle') stopGeminiLiveVoice();
+                setSelectedConvId(null);
+                setIsAgentSidebarOpen(false);
+              }}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 shadow-2xs transition"
+            >
+              <Plus className="w-3.5 h-3.5" /> New Chat
+            </button>
           </div>
-          <div className="grid grid-cols-3 gap-1">
-            {(['gemini', 'claude', 'openai'] as AIProviderId[]).map((prov) => (
-              <button
-                key={prov}
-                onClick={() =>
-                  updateSettings({
-                    selectedProvider: prov,
-                    selectedModelId: PROVIDER_MODELS[prov].models[0],
-                  })
-                }
-                className={`py-1.5 px-2 rounded-lg text-xs font-semibold capitalize transition ${
-                  state.settings.selectedProvider === prov
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                {prov}
-              </button>
-            ))}
-          </div>
-          <select
-            value={
-              availableModelsForProvider.includes(state.settings.selectedModelId)
-                ? state.settings.selectedModelId
-                : availableModelsForProvider[0]
-            }
-            onChange={(e) => updateSettings({ selectedModelId: e.target.value })}
-            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-          >
-            {availableModelsForProvider.map((m) => (
-              <option key={m} value={m}>
-                {MODEL_LABELS[m] || m}
-              </option>
-            ))}
-          </select>
-        </div>
 
-        {/* Token Usage Tracker (Per Day / Per Model) */}
-        <div className="p-3 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-              <Coins className="w-3.5 h-3.5" />
-              Token Usage
-            </span>
-            <div className="flex items-center gap-1.5">
-              <select
-                value={selectedTokenDate}
-                onChange={(e) => setSelectedTokenDate(e.target.value)}
-                className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
-                title="Select day for per-model token breakdown"
-              >
-                {availableTokenDates.map((d) => (
-                  <option key={d} value={d}>
-                    {d === todayDateKey ? `Today (${d})` : d}
-                  </option>
-                ))}
-              </select>
-              {(state.aiTokenUsage?.totalTokens || 0) > 0 && (
+          {/* 1. Conversations List (only conversations with at least one message) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Conversations ({savedConversations.length})
+              </span>
+              {activeConversation && activeConversation.messages.length > 0 && (
                 <button
                   type="button"
-                  onClick={resetAiTokenUsage}
-                  className="text-[10px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
-                  title="Reset token usage counters"
+                  onClick={() => clearConversationMessages(activeConversation.id)}
+                  className="text-[11px] text-slate-400 hover:text-slate-600 inline-flex items-center gap-1"
+                  title="Clear messages in this conversation"
                 >
-                  Reset
+                  <RotateCcw className="w-3 h-3" /> Reset
                 </button>
+              )}
+            </div>
+            <div className="space-y-1 max-h-56 overflow-y-auto pr-0.5">
+              {savedConversations.length === 0 ? (
+                <p className="text-[11px] text-slate-400 italic px-2 py-1">
+                  No chats yet. Send a message to save a conversation.
+                </p>
+              ) : (
+                savedConversations.map((c) => {
+                  const isActive = activeConversation?.id === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      className={`group flex items-center gap-1 rounded-xl transition ${
+                        isActive
+                          ? 'bg-indigo-600 text-white font-semibold shadow-2xs'
+                          : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedConvId(c.id);
+                          if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                            setIsAgentSidebarOpen(false);
+                          }
+                        }}
+                        className="flex-1 min-w-0 text-left px-3 py-2 text-xs truncate"
+                      >
+                        {c.title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteConversation(c.id);
+                        }}
+                        title="Delete conversation"
+                        className={`p-1.5 mr-1 rounded-lg transition ${
+                          isActive
+                            ? 'text-indigo-100 hover:text-white hover:bg-indigo-500'
+                            : 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 opacity-60 group-hover:opacity-100'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
-              <div className="text-[10px] text-slate-500">
-                {selectedTokenDate === todayDateKey ? 'Today Total' : selectedTokenDate}
-              </div>
-              <div className="font-mono font-bold text-amber-700 dark:text-amber-300">
-                {formatTokenCount(selectedDayTotalTokens)}
-              </div>
-              <div className="text-[10px] text-slate-400 font-mono">
-                {selectedDayModelEntries.length} model{selectedDayModelEntries.length === 1 ? '' : 's'}
-              </div>
-            </div>
-            <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
-              <div className="text-[10px] text-slate-500">This Chat</div>
-              <div className="font-mono font-bold text-slate-900 dark:text-white">
-                {formatTokenCount(conversationTokenTotals.total)}
-              </div>
-              <div className="text-[10px] text-slate-400 font-mono">
-                {formatTokenCount(conversationTokenTotals.prompt)} in ·{' '}
-                {formatTokenCount(conversationTokenTotals.completion)} out
-              </div>
-            </div>
-          </div>
-
-          {/* Per-Model Breakdown for Selected Day */}
-          <div className="space-y-1">
-            {selectedDayModelEntries.length === 0 ? (
-              <p className="text-[10px] text-slate-400 text-center py-1">
-                No tokens recorded for {selectedTokenDate === todayDateKey ? 'today' : selectedTokenDate}.
-              </p>
-            ) : (
-              selectedDayModelEntries.map(([modelName, bucket]) => (
-                <div
-                  key={modelName}
-                  className="px-2 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-amber-200/50 dark:border-amber-900/40 flex items-center justify-between gap-2 text-[11px]"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">
-                      {modelName}
-                    </div>
-                    <div className="text-[10px] text-slate-400 font-mono">
-                      {bucket.requestsCount} turn{bucket.requestsCount === 1 ? '' : 's'} ·{' '}
-                      {formatTokenCount(bucket.promptTokens)} in ·{' '}
-                      {formatTokenCount(bucket.completionTokens)} out
-                      {bucket.thoughtsTokens > 0
-                        ? ` · ${formatTokenCount(bucket.thoughtsTokens)} think`
-                        : ''}
-                    </div>
-                  </div>
-                  <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0">
-                    {formatTokenCount(bucket.totalTokens)}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-
-        {/* Persistent Agent Memory Panel (Synced via Firestore) */}
-        <div className="p-3 rounded-xl bg-fuchsia-50/40 dark:bg-fuchsia-950/20 border border-fuchsia-200/80 dark:border-fuchsia-900/60 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          {/* Routines & Review Inbox Links (above Memory) */}
+          <nav className="space-y-1 text-xs font-medium pt-2 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
-              onClick={() => setIsMemoryPanelOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100"
+              onClick={() => {
+                setIsAgentSidebarOpen(false);
+                setActiveNav('routines');
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
             >
-              <ChevronRight
-                className={`w-3.5 h-3.5 text-fuchsia-600 transition-transform ${
-                  isMemoryPanelOpen ? 'rotate-90' : ''
-                }`}
-              />
-              <Brain className="w-3.5 h-3.5 text-fuchsia-600 dark:text-fuchsia-400" />
-              <span>Agent Memory ({activeMemories.length})</span>
+              <span className="flex items-center gap-2.5 truncate">
+                <RefreshCw className="w-4 h-4 shrink-0" />
+                <span>{t.nav.routines}</span>
+              </span>
             </button>
             <button
               type="button"
               onClick={() => {
-                setIsMemoryPanelOpen(true);
-                setIsAddingMemory((prev) => !prev);
+                setIsAgentSidebarOpen(false);
+                setActiveNav('review-inbox');
               }}
-              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-fuchsia-600 text-white text-[11px] font-semibold hover:bg-fuchsia-700"
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
             >
-              <Plus className="w-3 h-3" /> Add
+              <span className="flex items-center gap-2.5 truncate">
+                <GitCompare className="w-4 h-4 shrink-0" />
+                <span>{t.nav.reviewInbox}</span>
+              </span>
+              {pendingReviewCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                  {pendingReviewCount}
+                </span>
+              )}
             </button>
-          </div>
+          </nav>
 
-          {isMemoryPanelOpen && (
-            <div className="space-y-2 pt-1">
-              {isAddingMemory && (
-                <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800 space-y-1.5">
-                  <textarea
-                    rows={2}
-                    dir={detectTextDirection(newMemoryText)}
-                    value={newMemoryText}
-                    onChange={(e) => setNewMemoryText(e.target.value)}
-                    placeholder="e.g. Always schedule focus blocks in Grape color..."
-                    className="w-full px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 resize-none focus:outline-none focus:ring-1 focus:ring-fuchsia-500"
-                  />
-                  <div className="flex items-center justify-between gap-1.5">
-                    <select
-                      value={newMemoryCategory}
-                      onChange={(e) =>
-                        setNewMemoryCategory(e.target.value as AgentMemoryCategory)
-                      }
-                      className="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-                    >
-                      <option value="preference">Preference</option>
-                      <option value="workflow">Workflow</option>
-                      <option value="project_fact">Project Fact</option>
-                      <option value="personal">Personal</option>
-                    </select>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsAddingMemory(false);
-                          setNewMemoryText('');
-                        }}
-                        className="px-2 py-1 rounded text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+          {/* 2. Persistent Agent Memory Panel */}
+          <div className="p-3 rounded-xl bg-fuchsia-50/40 dark:bg-fuchsia-950/20 border border-fuchsia-200/80 dark:border-fuchsia-900/60 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setIsMemoryPanelOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100"
+              >
+                <ChevronRight
+                  className={`w-3.5 h-3.5 text-fuchsia-600 transition-transform ${
+                    isMemoryPanelOpen ? 'rotate-90' : ''
+                  }`}
+                />
+                <Brain className="w-3.5 h-3.5 text-fuchsia-600 dark:text-fuchsia-400" />
+                <span>Agent Memory ({activeMemories.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMemoryPanelOpen(true);
+                  setIsAddingMemory((prev) => !prev);
+                }}
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-fuchsia-600 text-white text-[11px] font-semibold hover:bg-fuchsia-700"
+              >
+                <Plus className="w-3 h-3" /> Add
+              </button>
+            </div>
+
+            {isMemoryPanelOpen && (
+              <div className="space-y-2 pt-1">
+                {isAddingMemory && (
+                  <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800 space-y-1.5">
+                    <textarea
+                      rows={2}
+                      dir={detectTextDirection(newMemoryText)}
+                      value={newMemoryText}
+                      onChange={(e) => setNewMemoryText(e.target.value)}
+                      placeholder="e.g. Always schedule focus blocks in Grape color..."
+                      className="w-full px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 resize-none focus:outline-none focus:ring-1 focus:ring-fuchsia-500"
+                    />
+                    <div className="flex items-center justify-between gap-1.5">
+                      <select
+                        value={newMemoryCategory}
+                        onChange={(e) =>
+                          setNewMemoryCategory(e.target.value as AgentMemoryCategory)
+                        }
+                        className="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
                       >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleSaveNewMemory}
-                        disabled={!newMemoryText.trim()}
-                        className="px-2.5 py-1 rounded bg-fuchsia-600 text-white text-[11px] font-semibold hover:bg-fuchsia-700 disabled:opacity-40"
-                      >
-                        Save
-                      </button>
+                        <option value="preference">Preference</option>
+                        <option value="workflow">Workflow</option>
+                        <option value="project_fact">Project Fact</option>
+                        <option value="personal">Personal</option>
+                      </select>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsAddingMemory(false);
+                            setNewMemoryText('');
+                          }}
+                          className="px-2 py-1 rounded text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveNewMemory}
+                          disabled={!newMemoryText.trim()}
+                          className="px-2.5 py-1 rounded bg-fuchsia-600 text-white text-[11px] font-semibold hover:bg-fuchsia-700 disabled:opacity-40"
+                        >
+                          Save
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {activeMemories.length === 0 ? (
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  No saved memories yet. Tell the agent <em>"Remember that..."</em> or add rules here — synced across devices via Firestore.
-                </p>
-              ) : (
-                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
-                  {activeMemories.map((mem) => {
-                    const isEditing = editingMemoryId === mem.id;
-                    return (
-                      <div
-                        key={mem.id}
-                        className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 text-xs space-y-1"
-                      >
-                        {isEditing ? (
-                          <div className="space-y-1.5">
-                            <textarea
-                              rows={2}
-                              dir={detectTextDirection(editingMemoryText)}
-                              value={editingMemoryText}
-                              onChange={(e) => setEditingMemoryText(e.target.value)}
-                              className="w-full px-2 py-1 text-xs rounded border border-fuchsia-300 dark:border-fuchsia-700 bg-slate-50 dark:bg-slate-800 resize-none focus:outline-none"
-                            />
-                            <div className="flex justify-end gap-1">
-                              <button
-                                type="button"
-                                onClick={() => setEditingMemoryId(null)}
-                                className="p-1 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                                title="Cancel"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSaveEditedMemory(mem.id)}
-                                className="p-1 rounded text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
-                                title="Save"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-fuchsia-100 dark:bg-fuchsia-950 text-fuchsia-700 dark:text-fuchsia-300">
-                                {mem.category.replace('_', ' ')}
-                              </span>
-                              <div className="flex items-center gap-0.5">
+                {activeMemories.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    No saved memories yet. Tell the agent <em>"Remember that..."</em> or add rules here — synced across devices via Firestore.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                    {activeMemories.map((mem) => {
+                      const isEditing = editingMemoryId === mem.id;
+                      return (
+                        <div
+                          key={mem.id}
+                          className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 text-xs space-y-1"
+                        >
+                          {isEditing ? (
+                            <div className="space-y-1.5">
+                              <textarea
+                                rows={2}
+                                dir={detectTextDirection(editingMemoryText)}
+                                value={editingMemoryText}
+                                onChange={(e) => setEditingMemoryText(e.target.value)}
+                                className="w-full px-2 py-1 text-xs rounded border border-fuchsia-300 dark:border-fuchsia-700 bg-slate-50 dark:bg-slate-800 resize-none focus:outline-none"
+                              />
+                              <div className="flex justify-end gap-1">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setEditingMemoryId(mem.id);
-                                    setEditingMemoryText(mem.content);
-                                  }}
-                                  className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800"
-                                  title="Edit memory"
+                                  onClick={() => setEditingMemoryId(null)}
+                                  className="p-1 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  title="Cancel"
                                 >
-                                  <Pencil className="w-3 h-3" />
+                                  <X className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => deleteAgentMemory(mem.id)}
-                                  className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                                  title="Delete memory"
+                                  onClick={() => handleSaveEditedMemory(mem.id)}
+                                  className="p-1 rounded text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                                  title="Save"
                                 >
-                                  <Trash2 className="w-3 h-3" />
+                                  <Check className="w-3.5 h-3.5" />
                                 </button>
                               </div>
                             </div>
-                            <p
-                              dir={detectTextDirection(mem.content)}
-                              className="text-[11px] text-slate-700 dark:text-slate-200 leading-snug"
-                            >
-                              {mem.content}
-                            </p>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
+                          ) : (
+                            <>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-fuchsia-100 dark:bg-fuchsia-950 text-fuchsia-700 dark:text-fuchsia-300">
+                                  {mem.category.replace('_', ' ')}
+                                </span>
+                                <div className="flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMemoryId(mem.id);
+                                      setEditingMemoryText(mem.content);
+                                    }}
+                                    className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                    title="Edit memory"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteAgentMemory(mem.id)}
+                                    className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                                    title="Delete memory"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                              <p
+                                dir={detectTextDirection(mem.content)}
+                                className="text-[11px] text-slate-700 dark:text-slate-200 leading-snug"
+                              >
+                                {mem.content}
+                              </p>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Token Usage Tracker (Per Day / Per Model) */}
+          <div className="p-3 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                <Coins className="w-3.5 h-3.5" />
+                Token Usage
+              </span>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedTokenDate}
+                  onChange={(e) => setSelectedTokenDate(e.target.value)}
+                  className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+                  title="Select day for per-model token breakdown"
+                >
+                  {availableTokenDates.map((d) => (
+                    <option key={d} value={d}>
+                      {d === todayDateKey ? `Today (${d})` : d}
+                    </option>
+                  ))}
+                </select>
+                {(state.aiTokenUsage?.totalTokens || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={resetAiTokenUsage}
+                    className="text-[10px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                    title="Reset token usage counters"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
+                <div className="text-[10px] text-slate-500">
+                  {selectedTokenDate === todayDateKey ? 'Today Total' : selectedTokenDate}
                 </div>
+                <div className="font-mono font-bold text-amber-700 dark:text-amber-300">
+                  {formatTokenCount(selectedDayTotalTokens)}
+                </div>
+                <div className="text-[10px] text-slate-400 font-mono">
+                  {selectedDayModelEntries.length} model{selectedDayModelEntries.length === 1 ? '' : 's'}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
+                <div className="text-[10px] text-slate-500">This Chat</div>
+                <div className="font-mono font-bold text-slate-900 dark:text-white">
+                  {formatTokenCount(conversationTokenTotals.total)}
+                </div>
+                <div className="text-[10px] text-slate-400 font-mono">
+                  {formatTokenCount(conversationTokenTotals.prompt)} in ·{' '}
+                  {formatTokenCount(conversationTokenTotals.completion)} out
+                </div>
+              </div>
+            </div>
+
+            {/* Per-Model Breakdown for Selected Day */}
+            <div className="space-y-1">
+              {selectedDayModelEntries.length === 0 ? (
+                <p className="text-[10px] text-slate-400 text-center py-1">
+                  No tokens recorded for {selectedTokenDate === todayDateKey ? 'today' : selectedTokenDate}.
+                </p>
+              ) : (
+                selectedDayModelEntries.map(([modelName, bucket]) => (
+                  <div
+                    key={modelName}
+                    className="px-2 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-amber-200/50 dark:border-amber-900/40 flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">
+                        {modelName}
+                      </div>
+                      <div className="text-[10px] text-slate-400 font-mono">
+                        {bucket.requestsCount} turn{bucket.requestsCount === 1 ? '' : 's'} ·{' '}
+                        {formatTokenCount(bucket.promptTokens)} in ·{' '}
+                        {formatTokenCount(bucket.completionTokens)} out
+                        {bucket.thoughtsTokens > 0
+                          ? ` · ${formatTokenCount(bucket.thoughtsTokens)} think`
+                          : ''}
+                      </div>
+                    </div>
+                    <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                      {formatTokenCount(bucket.totalTokens)}
+                    </span>
+                  </div>
+                ))
               )}
             </div>
-          )}
-        </div>
-
-        {/* Conversations List */}
-        <div className="flex-1 space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              Conversations ({state.conversations.length})
-            </span>
-            {activeConversation && (
-              <button
-                onClick={() => clearConversationMessages(activeConversation.id)}
-                className="text-[11px] text-slate-400 hover:text-slate-600 inline-flex items-center gap-1"
-                title="Clear messages in this conversation"
-              >
-                <RotateCcw className="w-3 h-3" /> Reset
-              </button>
-            )}
           </div>
-          {state.conversations.map((c) => {
-            const isActive = activeConversation?.id === c.id;
-            return (
-              <div
-                key={c.id}
-                className={`group flex items-center gap-1 rounded-xl border transition ${
-                  isActive
-                    ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                    : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setSelectedConvId(c.id)}
-                  className="flex-1 min-w-0 text-left px-3 py-2 text-xs font-medium truncate"
-                >
-                  💬 {c.title}
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteConversation(c.id);
-                  }}
-                  title="Delete conversation"
-                  className="p-1.5 mr-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 opacity-60 group-hover:opacity-100 transition"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+        </aside>
+      )}
 
-      {/* Right Column: Chat Stream, Plan & Steps Telemetry, Diff Review Cards & Input */}
-      <div className="lg:col-span-8 flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xs">
-        {/* Safety Guardrail & Telemetry Header */}
-        <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="text-slate-600 dark:text-slate-300 font-medium">
-            🛡️ {t.agent.safetyNotice}
-          </span>
-          <div className="flex items-center gap-2">
-            {activeConversation?.rollingSummary && (
-              <span
-                title={activeConversation.rollingSummary}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-fuchsia-100 dark:bg-fuchsia-950 text-fuchsia-700 dark:text-fuchsia-300 text-[10px] font-semibold"
-              >
-                <Brain className="w-3 h-3" /> Rolling Summary Active
-              </span>
-            )}
-            {conversationTokenTotals.total > 0 && (
-              <span
-                title={`Input: ${formatTokenCount(conversationTokenTotals.prompt)} | Output: ${formatTokenCount(conversationTokenTotals.completion)}${conversationTokenTotals.thoughts > 0 ? ` | Thinking: ${formatTokenCount(conversationTokenTotals.thoughts)}` : ''}`}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-mono text-[10px] font-semibold"
-              >
-                <Coins className="w-3 h-3" />
-                {formatTokenCount(conversationTokenTotals.total)} tok
-              </span>
-            )}
-            <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">
-              Model: {state.settings.selectedModelId}
-            </span>
+      {/* Full-Page Gemini-Style Chat Column */}
+      <div className="flex-1 flex flex-col min-w-0 relative">
+        {/* Minimal Floating Sidebar Expand Control (when sidebar is collapsed) */}
+        {!isAgentSidebarOpen && (
+          <div className="absolute top-3 start-3 z-20 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setIsAgentSidebarOpen(true)}
+              className="p-2 rounded-xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-xs border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-300 shadow-2xs transition"
+              title="Open Agent sidebar (Conversations, Memory & Token Usage)"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
           </div>
-        </div>
+        )}
 
-        {/* Messages Scroll Area */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {/* Messages Scroll Area (centered like Gemini) */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-8 pt-14 pb-6">
+          <div className="max-w-3xl mx-auto space-y-5">
           {activeConversation?.messages.map((msg) => {
             const isUser = msg.role === 'user';
             const dir = detectTextDirection(msg.content);
@@ -1180,46 +1304,6 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                     {isUser ? msg.content : <MarkdownMessage content={msg.content} />}
                   </div>
 
-                  {/* Assistant Model & Token Usage Footer */}
-                  {!isUser && (msg.tokenUsage || msg.modelUsed) && (
-                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400 dark:text-slate-500 px-1">
-                      {msg.modelUsed && (
-                        <span className="font-mono">{msg.modelUsed}</span>
-                      )}
-                      {msg.tokenUsage && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800/90 text-slate-600 dark:text-slate-300 font-mono">
-                          <Coins className="w-2.5 h-2.5 text-amber-500" />
-                          {formatTokenCount(msg.tokenUsage.totalTokens)} tokens (
-                          {formatTokenCount(msg.tokenUsage.promptTokens)} in ·{' '}
-                          {formatTokenCount(msg.tokenUsage.completionTokens)} out
-                          {msg.tokenUsage.thoughtsTokens
-                            ? ` · ${formatTokenCount(msg.tokenUsage.thoughtsTokens)} think`
-                            : ''}
-                          )
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Compact Tool Summary Pills */}
-                  {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {msg.toolCalls.map((tc, idx) => (
-                        <span
-                          key={`${tc.name}-${idx}`}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border ${
-                            tc.ok
-                              ? 'bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200/70 dark:border-indigo-800/70'
-                              : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                          }`}
-                        >
-                          <Wrench className="w-3 h-3 shrink-0" />
-                          <span>{tc.summary}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
                   {/* Created / Edited Items Badges */}
                   {msg.createdItems && msg.createdItems.length > 0 && (
                     <div className="flex flex-wrap gap-2">
@@ -1227,11 +1311,19 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                         <button
                           key={`${ci.id}-${ci.action || 'created'}`}
                           onClick={() => navigateToItem(ci.type, ci.id, ci.projectId)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 transition"
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                            ci.action === 'trashed'
+                              ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800 hover:bg-amber-100'
+                              : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                          }`}
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           <span>
-                            {ci.action === 'edited' ? 'Edited' : 'Created'}{' '}
+                            {ci.action === 'trashed'
+                              ? 'Moved to Trash'
+                              : ci.action === 'edited'
+                              ? 'Edited'
+                              : 'Created'}{' '}
                             {ci.type === 'calendar_event' ? 'event' : ci.type}: {ci.title}
                           </span>
                           <ExternalLink className="w-3 h-3" />
@@ -1251,7 +1343,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                     <div className="p-4 rounded-2xl border-2 border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30 space-y-2">
                       <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-bold text-xs uppercase tracking-wider">
                         <ShieldAlert className="w-4 h-4" />
-                        Non-Deletion Guardrail (FR-7.10) — Manual User Action Required
+                        Manual Confirmation Required
                       </div>
                       <p className="text-xs text-slate-700 dark:text-slate-300">
                         The AI Agent is strictly prohibited from deleting any item directly. It identified{' '}
@@ -1490,6 +1582,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           )}
 
           <div ref={messagesEndRef} />
+          </div>
         </div>
 
         {/* Gemini Live Real-Time Voice Session Banner */}
@@ -1575,11 +1668,12 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           </div>
         )}
 
-        {/* Bottom Prompt Bar with Slash ("/") Reference Menu & Gemini Live Voice Chat */}
-        <div className="relative p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900 space-y-2">
+        {/* Bottom Gemini-Style Centered Prompt Composer with Model Selector, Slash ("/") Menu & Voice */}
+        <div className="px-4 sm:px-8 pb-4 pt-2 bg-white dark:bg-slate-900">
+          <div className="relative max-w-3xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 p-2.5 shadow-sm focus-within:border-indigo-400 dark:focus-within:border-indigo-600 focus-within:ring-2 focus-within:ring-indigo-500/20 transition space-y-2">
           {/* Floating Slash ("/") Autocomplete Popover */}
           {slashState && (
-            <div className="absolute bottom-full left-3 right-3 mb-2 z-30 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+            <div className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
               <div className="px-3 py-1.5 bg-indigo-50/70 dark:bg-indigo-950/50 border-b border-indigo-100 dark:border-indigo-900 flex items-center justify-between text-[11px]">
                 <span className="font-bold text-indigo-700 dark:text-indigo-300">
                   Reference a Project, Folder, Page, or File
@@ -1612,7 +1706,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="shrink-0">{item.icon}</span>
+                          {item.icon && <span className="shrink-0">{item.icon}</span>}
                           <div className="min-w-0">
                             <div
                               dir={detectTextDirection(item.name)}
@@ -1638,7 +1732,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
           {/* Attached "/" Reference Chips */}
           {agentPromptRefs.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 px-1">
               {agentPromptRefs.map((ref) => (
                 <span
                   key={`${ref.type}-${ref.id}`}
@@ -1663,90 +1757,193 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
             </div>
           )}
 
-          <div className="flex items-end gap-2">
-            <button
-              type="button"
-              onClick={toggleGeminiLiveVoice}
-              className={`p-2.5 rounded-xl border transition ${
-                liveVoiceStatus !== 'idle'
-                  ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
-                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40'
-              }`}
-              title={
-                liveVoiceStatus !== 'idle'
-                  ? 'End Gemini Live Voice Chat'
-                  : 'Start Real-Time Gemini Live Voice Chat (Auto-detects Hebrew & English)'
-              }
-            >
-              {liveVoiceStatus !== 'idle' ? (
-                <PhoneOff className="w-4 h-4" />
-              ) : (
-                <Mic className="w-4 h-4" />
-              )}
-            </button>
-
-            <textarea
-              ref={promptTextareaRef}
-              dir={detectTextDirection(promptInput)}
-              value={promptInput}
-              onChange={(e) => {
-                const val = e.target.value;
-                setPromptInput(val);
-                detectSlashTrigger(val, e.target.selectionStart ?? val.length);
-              }}
-              onClick={(e) => {
-                const target = e.currentTarget;
-                detectSlashTrigger(target.value, target.selectionStart ?? target.value.length);
-              }}
-              onKeyDown={(e) => {
-                if (slashState && filteredSlashItems.length > 0) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setSlashActiveIndex((prev) => (prev + 1) % filteredSlashItems.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setSlashActiveIndex((prev) =>
-                      prev === 0 ? filteredSlashItems.length - 1 : prev - 1
-                    );
-                    return;
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault();
-                    const picked = filteredSlashItems[slashActiveIndex] || filteredSlashItems[0];
-                    if (picked) handleSelectSlashItem(picked);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setSlashState(null);
-                    return;
-                  }
-                } else if (slashState && e.key === 'Escape') {
+          <textarea
+            ref={promptTextareaRef}
+            dir={detectTextDirection(promptInput)}
+            value={promptInput}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPromptInput(val);
+              detectSlashTrigger(val, e.target.selectionStart ?? val.length);
+            }}
+            onClick={(e) => {
+              const target = e.currentTarget;
+              detectSlashTrigger(target.value, target.selectionStart ?? target.value.length);
+            }}
+            onKeyDown={(e) => {
+              if (slashState && filteredSlashItems.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashActiveIndex((prev) => (prev + 1) % filteredSlashItems.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashActiveIndex((prev) =>
+                    prev === 0 ? filteredSlashItems.length - 1 : prev - 1
+                  );
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  const picked = filteredSlashItems[slashActiveIndex] || filteredSlashItems[0];
+                  if (picked) handleSelectSlashItem(picked);
+                  return;
+                }
+                if (e.key === 'Escape') {
                   e.preventDefault();
                   setSlashState(null);
                   return;
                 }
+              } else if (slashState && e.key === 'Escape') {
+                e.preventDefault();
+                setSlashState(null);
+                return;
+              }
 
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            rows={2}
+            placeholder={`${t.agent.placeholder} (Type / to reference a project, folder, or file)`}
+            className="w-full px-2.5 py-1.5 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none resize-none"
+          />
+
+          {/* Composer Action Row: Model Picker on Left, Voice + Send on Right */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {/* Inline Model Picker Button + Popover */}
+            <div ref={modelPickerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setIsModelPickerOpen((open) => !open)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-xs font-semibold text-slate-700 dark:text-slate-200 transition"
+                title="Switch AI provider & model"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span>{activeModelShortLabel}</span>
+                {!hasActiveApiKey && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-amber-500"
+                    title="API key missing — click to configure"
+                  />
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                    isModelPickerOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {isModelPickerOpen && (
+                <div className="absolute bottom-full start-0 mb-2 z-40 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Choose Model
+                    </span>
+                    {hasActiveApiKey ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3 h-3" /> Key Ready
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsModelPickerOpen(false);
+                          setActiveNav('settings');
+                        }}
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
+                      >
+                        <AlertCircle className="w-3 h-3" /> Add API Key
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Provider Tabs */}
+                  <div className="grid grid-cols-3 gap-1">
+                    {(['gemini', 'claude', 'openai'] as AIProviderId[]).map((prov) => (
+                      <button
+                        key={prov}
+                        type="button"
+                        onClick={() =>
+                          updateSettings({
+                            selectedProvider: prov,
+                            selectedModelId: PROVIDER_MODELS[prov].models[0],
+                          })
+                        }
+                        className={`py-1 px-2 rounded-lg text-xs font-semibold capitalize transition ${
+                          state.settings.selectedProvider === prov
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {prov}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Models for Selected Provider */}
+                  <div className="space-y-1">
+                    {availableModelsForProvider.map((m) => {
+                      const isSelected = activeModelId === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            updateSettings({ selectedModelId: m });
+                            setIsModelPickerOpen(false);
+                          }}
+                          className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition ${
+                            isSelected
+                              ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold'
+                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="truncate">{MODEL_LABELS[m] || m}</span>
+                          {isSelected && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleGeminiLiveVoice}
+                className={`p-2 rounded-xl border transition ${
+                  liveVoiceStatus !== 'idle'
+                    ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40'
+                }`}
+                title={
+                  liveVoiceStatus !== 'idle'
+                    ? 'End Gemini Live Voice Chat'
+                    : 'Start Real-Time Gemini Live Voice Chat (Auto-detects Hebrew & English)'
                 }
-              }}
-              rows={2}
-              placeholder={`${t.agent.placeholder} (Type / to reference a project, folder, or file)`}
-              className="flex-1 px-3.5 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
-            />
+              >
+                {liveVoiceStatus !== 'idle' ? (
+                  <PhoneOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
 
-            <button
-              onClick={() => handleSend()}
-              disabled={isSending || !promptInput.trim()}
-              className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm inline-flex items-center gap-1.5 transition disabled:opacity-40"
-            >
-              <Send className="w-4 h-4" />
-              <span>{isSending ? 'Running...' : 'Send'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => handleSend()}
+                disabled={isSending || !promptInput.trim()}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-40"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{isSending ? 'Running...' : 'Send'}</span>
+              </button>
+            </div>
+          </div>
           </div>
         </div>
       </div>

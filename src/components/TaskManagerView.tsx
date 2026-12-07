@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Clock,
   ExternalLink,
@@ -10,12 +12,14 @@ import {
   Paperclip,
   Plus,
   Repeat,
+  SlidersHorizontal,
   Sparkles,
   Tag,
   Trash2,
   Mic,
   Mail,
   Bot,
+  X,
 } from 'lucide-react';
 import { PriorityLevel, RecurrenceRule, Task } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
@@ -35,13 +39,15 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
   const {
     state,
     createTask,
-    updateTask,
     toggleTaskCompletion,
     deleteTaskToTrash,
     createTag,
+    deleteTag,
     uploadWorkspaceFile,
     moveItemToLocation,
     navigateToItem,
+    focusedTaskId,
+    setFocusedTaskId,
   } = useWorkspace();
   const t = useTranslations(state.settings.language);
 
@@ -51,6 +57,15 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
   const [projectFilter, setProjectFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'dueDate' | 'priority' | 'createdAt'>('dueDate');
+  const [showFilters, setShowFilters] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [isComposerOpen, setIsComposerOpen] = useState(false);
+
+  const activeFilterCount =
+    (projectFilter !== 'all' ? 1 : 0) +
+    (priorityFilter !== 'all' ? 1 : 0) +
+    (tagFilter !== 'all' ? 1 : 0);
 
   // New task creation state
   const [title, setTitle] = useState('');
@@ -58,7 +73,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
   const [dueDate, setDueDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [dueTime, setDueTime] = useState('');
   const [priority, setPriority] = useState<PriorityLevel>('medium');
-  const [reminderMinutes, setReminderMinutes] = useState<number | null>(15);
+  const [reminderMinutes, setReminderMinutes] = useState<number | null>(null);
   const [recurrenceFreq, setRecurrenceFreq] = useState<RecurrenceRule['frequency']>('none');
   const [customIntervalDays, setCustomIntervalDays] = useState<number>(3);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
@@ -66,13 +81,78 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
     projectId || ''
   );
 
-  // New tag creation inline
+  // New tag creation inline & right-click context menu to delete tags
   const [showNewTagForm, setShowNewTagForm] = useState(false);
   const [newTagName, setNewTagName] = useState('');
   const [newTagColor, setNewTagColor] = useState('#6366F1');
+  const [tagContextMenu, setTagContextMenu] = useState<{
+    tagId: string;
+    tagName: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
-  // Move modal / expanded task ID
-  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  // Expanded task details (supports expanding multiple tasks independently) & inline move selector
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+
+  // Auto-expand and scroll to a task opened directly from the Android home-screen widget
+  useEffect(() => {
+    if (!focusedTaskId) return;
+    const target = state.tasks.find((task) => task.id === focusedTaskId && !task.isDeleted);
+    if (target) {
+      setViewBucket(target.completed ? 'completed' : 'all');
+      setProjectFilter('all');
+      setPriorityFilter('all');
+      setTagFilter('all');
+      setExpandedTaskIds((prev) => ({ ...prev, [focusedTaskId]: true }));
+      window.setTimeout(() => {
+        const el = document.querySelector(`[data-task-id="${focusedTaskId}"]`);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    }
+    setFocusedTaskId(null);
+  }, [focusedTaskId, state.tasks, setFocusedTaskId]);
+
+  useEffect(() => {
+    if (!tagContextMenu) return;
+    const closeMenu = () => setTagContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTagContextMenu(null);
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tagContextMenu]);
+
+  const handleOpenTagContextMenu = (
+    e: React.MouseEvent,
+    tagId: string,
+    tagName: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setTagContextMenu({
+      tagId,
+      tagName,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
+  const handleConfirmDeleteTag = (tagId: string) => {
+    deleteTag(tagId);
+    setSelectedTags((prev) => prev.filter((id) => id !== tagId));
+    if (tagFilter === tagId) setTagFilter('all');
+    setTagContextMenu(null);
+  };
+
+  const toggleTaskExpanded = (taskId: string) => {
+    setExpandedTaskIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
 
   const todayStr = new Date().toISOString().slice(0, 10);
 
@@ -138,7 +218,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
 
     createTask({
       projectId: effectiveProjectId,
-      folderId: projectId ? folderId : null,
+      folderId: null,
       title,
       description,
       dueDate: dueDate || undefined,
@@ -154,6 +234,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
 
     setTitle('');
     setDescription('');
+    setIsComposerOpen(false);
   };
 
   const handleCreateNewTag = () => {
@@ -186,110 +267,159 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Global / Bucket Filter Tabs (FR-2.7) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-notion-border dark:border-notion-darkBorder pb-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { id: 'all', label: t.tasks.all },
-              { id: 'today', label: t.tasks.today },
-              { id: 'upcoming', label: t.tasks.upcoming },
-              { id: 'overdue', label: t.tasks.overdue },
-              { id: 'completed', label: t.tasks.completed },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setViewBucket(tab.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                viewBucket === tab.id
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'bg-notion-sidebar dark:bg-notion-darkCard text-notion-text dark:text-notion-darkText hover:bg-notion-hover dark:hover:bg-notion-darkHover'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+      {/* Global / Bucket Filter Tabs & Collapsible Filter Controls */}
+      <div className="space-y-2.5 border-b border-notion-border dark:border-notion-darkBorder pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: t.tasks.all },
+                { id: 'today', label: t.tasks.today },
+                { id: 'upcoming', label: t.tasks.upcoming },
+                { id: 'overdue', label: t.tasks.overdue },
+                { id: 'completed', label: t.tasks.completed },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setViewBucket(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                  viewBucket === tab.id
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'bg-notion-sidebar dark:bg-notion-darkCard text-notion-text dark:text-notion-darkText hover:bg-notion-hover dark:hover:bg-notion-darkHover'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFilters((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+              showFilters || activeFilterCount > 0
+                ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                : 'border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard text-notion-muted hover:text-notion-text dark:hover:text-notion-darkText'
+            }`}
+            title={showFilters ? 'Hide filters' : 'Show filters'}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Filters</span>
+            {activeFilterCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-bold">
+                {activeFilterCount}
+              </span>
+            )}
+            {showFilters ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
         </div>
 
-        {/* Sort & Filter Controls (FR-2.6) */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {isGlobalView && (
+        {/* Collapsible Sort & Filter Controls */}
+        {showFilters && (
+          <div className="flex flex-wrap items-center gap-2 text-xs pt-0.5">
+            {isGlobalView && (
+              <select
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                className="max-w-full min-w-0 rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
+              >
+                <option value="all">All Projects</option>
+                <option value="none">No Project</option>
+                {state.projects
+                  .filter((p) => !p.isDeleted)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+            )}
+
             <select
-              value={projectFilter}
-              onChange={(e) => setProjectFilter(e.target.value)}
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value as PriorityLevel | 'all')}
               className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
             >
-              <option value="all">All Projects</option>
-              <option value="none">📥 No Project</option>
-              {state.projects
-                .filter((p) => !p.isDeleted)
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.icon} {p.name}
-                  </option>
-                ))}
+              <option value="all">All Priorities</option>
+              <option value="high">High Priority</option>
+              <option value="medium">Medium Priority</option>
+              <option value="low">Low Priority</option>
+              <option value="none">No Priority</option>
             </select>
-          )}
 
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value as PriorityLevel | 'all')}
-            className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
-          >
-            <option value="all">All Priorities</option>
-            <option value="high">High Priority</option>
-            <option value="medium">Medium Priority</option>
-            <option value="low">Low Priority</option>
-            <option value="none">No Priority</option>
-          </select>
+            <select
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+              className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
+            >
+              <option value="all">All Tags</option>
+              {state.tags.map((tg) => (
+                <option key={tg.id} value={tg.id}>
+                  {tg.name}
+                </option>
+              ))}
+            </select>
 
-          <select
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
-          >
-            <option value="all">All Tags</option>
-            {state.tags.map((tg) => (
-              <option key={tg.id} value={tg.id}>
-                🏷️ {tg.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as 'dueDate' | 'priority' | 'createdAt')}
-            className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
-          >
-            <option value="dueDate">Sort: Due Date</option>
-            <option value="priority">Sort: Priority</option>
-            <option value="createdAt">Sort: Newest</option>
-          </select>
-        </div>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'dueDate' | 'priority' | 'createdAt')}
+              className="rounded-lg border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard px-2.5 py-1.5"
+            >
+              <option value="dueDate">Sort: Due Date</option>
+              <option value="priority">Sort: Priority</option>
+              <option value="createdAt">Sort: Newest</option>
+            </select>
+          </div>
+        )}
       </div>
 
-      {/* Rich Task Composer (FR-2.1 - FR-2.5, Tags, Calendar Sync) */}
+      {/* Collapsible Task Composer (only expands options when clicking to add a task) */}
+      {!isComposerOpen ? (
+        <button
+          type="button"
+          onClick={() => setIsComposerOpen(true)}
+          className="w-full flex items-center gap-2 px-4 py-2.5 rounded-xl border border-dashed border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard hover:border-indigo-400 dark:hover:border-indigo-600 text-sm text-notion-muted hover:text-indigo-600 dark:hover:text-indigo-400 transition shadow-2xs"
+        >
+          <Plus className="w-4 h-4 text-indigo-600" />
+          <span>{t.tasks.addTask}</span>
+        </button>
+      ) : (
       <form
         onSubmit={handleAddTask}
-        className="rounded-xl border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard p-4 shadow-sm space-y-3"
+        className="rounded-xl border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard p-3.5 sm:p-4 shadow-sm space-y-3 overflow-hidden"
       >
         <div className="flex flex-col sm:flex-row gap-2">
           <input
             type="text"
+            autoFocus
             dir={detectTextDirection(title, state.settings.language === 'he' ? 'rtl' : 'ltr')}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder={t.tasks.addTask}
-            className="flex-1 rounded-lg border border-notion-border dark:border-notion-darkBorder bg-notion-sidebar/50 dark:bg-notion-darkBg px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="flex-1 min-w-0 rounded-lg border border-notion-border dark:border-notion-darkBorder bg-notion-sidebar/50 dark:bg-notion-darkBg px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium shadow-sm transition"
-          >
-            <Plus className="w-4 h-4" />
-            Add Task
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium shadow-sm transition"
+            >
+              <Plus className="w-4 h-4" />
+              Add Task
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsComposerOpen(false)}
+              className="p-2 rounded-lg border border-notion-border dark:border-notion-darkBorder text-notion-muted hover:text-notion-text dark:hover:text-notion-darkText transition"
+              title="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <input
@@ -301,57 +431,57 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
           className="w-full rounded-lg border border-notion-border/70 dark:border-notion-darkBorder bg-transparent px-3 py-1.5 text-xs text-notion-muted dark:text-notion-darkMuted focus:outline-none focus:ring-1 focus:ring-indigo-500"
         />
 
-        <div className="flex flex-wrap items-center gap-2.5 pt-1 text-xs">
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-xs min-w-0">
           {isGlobalView && (
-            <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-              <span className="text-notion-muted">Project:</span>
+            <label className="flex items-center gap-1.5 w-full sm:w-auto min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+              <span className="text-notion-muted shrink-0">Project:</span>
               <select
                 value={targetProjectForNew}
                 onChange={(e) => setTargetProjectForNew(e.target.value)}
-                className="bg-transparent font-medium focus:outline-none"
+                className="bg-transparent font-medium focus:outline-none min-w-0 flex-1 max-w-full truncate"
               >
                 <option value="" className="dark:bg-notion-darkCard">
-                  📥 No Project
+                  No Project
                 </option>
                 {state.projects
                   .filter((p) => !p.isDeleted)
                   .map((p) => (
                     <option key={p.id} value={p.id} className="dark:bg-notion-darkCard">
-                      {p.icon} {p.name}
+                      {p.name}
                     </option>
                   ))}
               </select>
             </label>
           )}
 
-          {/* Due Date & Time (FR-2.2) */}
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-            <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+          {/* Due Date & Time */}
+          <label className="flex items-center gap-1.5 min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+            <Calendar className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
             <input
               type="date"
               value={dueDate}
               onChange={(e) => setDueDate(e.target.value)}
-              className="bg-transparent focus:outline-none"
+              className="bg-transparent focus:outline-none min-w-0"
             />
           </label>
 
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-            <Clock className="w-3.5 h-3.5 text-indigo-500" />
+          <label className="flex items-center gap-1.5 min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+            <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
             <input
               type="time"
               value={dueTime}
               onChange={(e) => setDueTime(e.target.value)}
-              className="bg-transparent focus:outline-none"
+              className="bg-transparent focus:outline-none min-w-0"
             />
           </label>
 
-          {/* Priority (FR-2.3) */}
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-            <span className="text-notion-muted">{t.tasks.priority}:</span>
+          {/* Priority */}
+          <label className="flex items-center gap-1.5 min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+            <span className="text-notion-muted shrink-0">{t.tasks.priority}:</span>
             <select
               value={priority}
               onChange={(e) => setPriority(e.target.value as PriorityLevel)}
-              className="bg-transparent font-medium focus:outline-none"
+              className="bg-transparent font-medium focus:outline-none min-w-0"
             >
               <option value="none" className="dark:bg-notion-darkCard">{t.tasks.priorityNone}</option>
               <option value="low" className="dark:bg-notion-darkCard">{t.tasks.priorityLow}</option>
@@ -360,15 +490,15 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
             </select>
           </label>
 
-          {/* Reminder (FR-2.4) */}
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-            <Bell className="w-3.5 h-3.5 text-amber-500" />
+          {/* Reminder */}
+          <label className="flex items-center gap-1.5 min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+            <Bell className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <select
               value={reminderMinutes === null ? 'none' : String(reminderMinutes)}
               onChange={(e) =>
                 setReminderMinutes(e.target.value === 'none' ? null : Number(e.target.value))
               }
-              className="bg-transparent focus:outline-none"
+              className="bg-transparent focus:outline-none min-w-0"
             >
               <option value="none" className="dark:bg-notion-darkCard">No Reminder</option>
               <option value="0" className="dark:bg-notion-darkCard">At due time</option>
@@ -379,15 +509,15 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
             </select>
           </label>
 
-          {/* Recurrence (FR-2.5) */}
-          <label className="flex items-center gap-1.5 bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
-            <Repeat className="w-3.5 h-3.5 text-emerald-500" />
+          {/* Recurrence */}
+          <label className="flex items-center gap-1.5 min-w-0 max-w-full bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5 rounded-lg border border-notion-border dark:border-notion-darkBorder">
+            <Repeat className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
             <select
               value={recurrenceFreq}
               onChange={(e) =>
                 setRecurrenceFreq(e.target.value as RecurrenceRule['frequency'])
               }
-              className="bg-transparent focus:outline-none"
+              className="bg-transparent focus:outline-none min-w-0"
             >
               <option value="none" className="dark:bg-notion-darkCard">{t.tasks.repeatNone}</option>
               <option value="daily" className="dark:bg-notion-darkCard">{t.tasks.repeatDaily}</option>
@@ -396,15 +526,21 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
               <option value="custom" className="dark:bg-notion-darkCard">{t.tasks.repeatCustom}</option>
             </select>
             {recurrenceFreq === 'custom' && (
-              <input
-                type="number"
-                min={1}
-                max={365}
-                value={customIntervalDays}
-                onChange={(e) => setCustomIntervalDays(Number(e.target.value))}
-                className="w-12 px-1 py-0.5 rounded border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard text-center"
-                title="Interval in days"
-              />
+              <span className="inline-flex items-center gap-1 ps-1 border-s border-notion-border dark:border-notion-darkBorder">
+                <span className="text-notion-muted">Every</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={customIntervalDays}
+                  onChange={(e) => setCustomIntervalDays(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-12 px-1 py-0.5 rounded border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard text-center font-mono"
+                  title="Repeat interval in days"
+                />
+                <span className="text-notion-muted">
+                  {customIntervalDays === 1 ? 'day' : 'days'}
+                </span>
+              </span>
             )}
           </label>
         </div>
@@ -425,6 +561,8 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                     prev.includes(tg.id) ? prev.filter((x) => x !== tg.id) : [...prev, tg.id]
                   )
                 }
+                onContextMenu={(e) => handleOpenTagContextMenu(e, tg.id, tg.name)}
+                title="Click to select · Right-click to delete tag"
                 style={{
                   borderColor: tg.color,
                   backgroundColor: active ? tg.color : 'transparent',
@@ -470,6 +608,7 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
           )}
         </div>
       </form>
+      )}
 
       {/* Task List Items */}
       <div className="space-y-2">
@@ -485,12 +624,23 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
               (f) => !f.isDeleted && (task.attachmentFileIds.includes(f.id) || f.taskId === task.id)
             );
             const isOverdue = !task.completed && !!task.dueDate && task.dueDate < todayStr;
-            const isExpanded = expandedTaskId === task.id;
+            const isExpanded = Boolean(expandedTaskIds[task.id]);
+            const isMoving = movingTaskId === task.id;
+            const hasSecondaryDetails =
+              Boolean(task.description) ||
+              task.recurrence.frequency !== 'none' ||
+              task.reminderMinutesBefore != null ||
+              task.sourceType !== 'user' ||
+              taskTags.length > 0 ||
+              taskAttachments.length > 0 ||
+              isGlobalView;
 
             return (
               <div
                 key={task.id}
-                className={`rounded-xl border transition p-3.5 ${
+                data-task-id={task.id}
+                onClick={() => toggleTaskExpanded(task.id)}
+                className={`rounded-xl border transition p-3.5 cursor-pointer ${
                   task.completed
                     ? 'bg-notion-sidebar/50 dark:bg-notion-darkCard/40 border-notion-border/60 dark:border-notion-darkBorder/60 opacity-75'
                     : 'bg-white dark:bg-notion-darkCard border-notion-border dark:border-notion-darkBorder hover:border-indigo-300 dark:hover:border-indigo-800 shadow-sm'
@@ -499,7 +649,11 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-3 flex-1 min-w-0">
                     <button
-                      onClick={() => toggleTaskCompletion(task.id)}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleTaskCompletion(task.id);
+                      }}
                       className="mt-0.5 text-notion-muted hover:text-indigo-600 transition flex-shrink-0"
                       title={
                         task.recurrence.frequency !== 'none'
@@ -515,158 +669,246 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                     </button>
 
                     <div className="flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
+                      {/* Top Line: Task Name Only */}
+                      <div className="flex items-center gap-2">
                         <span
                           dir={detectTextDirection(task.title)}
-                          onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
-                          className={`text-sm font-medium cursor-pointer ${
+                          className={`text-sm font-medium ${
                             task.completed ? 'line-through text-notion-muted' : ''
                           }`}
                         >
                           {task.title}
                         </span>
-
-                        {/* Priority Badge */}
-                        {task.priority !== 'none' && (
-                          <span
-                            className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded border ${priorityBadge(
-                              task.priority
-                            )}`}
-                          >
-                            {task.priority}
-                          </span>
-                        )}
-
-                        {/* Recurrence Badge (FR-2.5) */}
-                        {task.recurrence.frequency !== 'none' && (
-                          <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
-                            <Repeat className="w-3 h-3" />
-                            {task.recurrence.frequency === 'custom'
-                              ? `Every ${task.recurrence.intervalDays}d`
-                              : task.recurrence.frequency}
-                          </span>
-                        )}
-
-                        {/* Source Attribution & Backlink Badge (FR-2.9) */}
-                        {task.sourceType !== 'user' && (
-                          <button
-                            onClick={() => {
-                              if (task.sourceType === 'meeting' && task.sourceId) {
-                                navigateToItem('meeting', task.sourceId, task.projectId);
-                              } else if (task.sourceType === 'email') {
-                                navigateToItem('email', task.sourceId || '');
-                              } else if (task.sourceType === 'agent') {
-                                navigateToItem('agent', '');
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800 hover:underline"
-                            title="Click to jump to source (FR-2.9)"
-                          >
-                            {task.sourceType === 'agent' && <Sparkles className="w-3 h-3" />}
-                            {task.sourceType === 'meeting' && <Mic className="w-3 h-3" />}
-                            {task.sourceType === 'email' && <Mail className="w-3 h-3" />}
-                            {task.sourceType === 'routine' && <Bot className="w-3 h-3" />}
-                            <span>
-                              {task.sourceType === 'agent' && t.tasks.sourceAgent}
-                              {task.sourceType === 'meeting' &&
-                                `${t.tasks.sourceMeeting}: ${task.sourceTitle || ''}`}
-                              {task.sourceType === 'email' &&
-                                `${t.tasks.sourceEmail}: ${task.sourceTitle || ''}`}
-                              {task.sourceType === 'routine' &&
-                                `${t.tasks.sourceRoutine}: ${task.sourceTitle || ''}`}
-                            </span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </button>
-                        )}
                       </div>
 
-                      {task.description && (
+                      {/* Expanded Description */}
+                      {isExpanded && task.description && (
                         <p
                           dir={detectTextDirection(task.description)}
-                          className="text-xs text-notion-muted dark:text-notion-darkMuted mt-1"
+                          className="text-xs text-notion-muted dark:text-notion-darkMuted mt-1.5 leading-relaxed whitespace-pre-wrap"
                         >
                           {task.description}
                         </p>
                       )}
 
-                      {/* Meta Row: Project, Due Date, Tags, Attachments, Calendar Sync */}
-                      <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
-                        {isGlobalView && proj && (
-                          <button
-                            onClick={() => navigateToItem('project', proj.id)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-notion-sidebar dark:bg-notion-darkBg text-notion-text dark:text-notion-darkText hover:underline"
-                          >
-                            <span>{proj.icon}</span>
-                            <span>{proj.name}</span>
-                          </button>
-                        )}
-                        {isGlobalView && !proj && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                            📥 No Project
-                          </span>
-                        )}
+                      {/* Bottom Properties Row: Unexpanded = Priority + Date/Time ONLY; Expanded = all properties next to Date */}
+                      {(task.dueDate ||
+                        task.dueTime ||
+                        task.priority !== 'none' ||
+                        (isExpanded && hasSecondaryDetails)) && (
+                        <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+                          {/* Priority Badge (displayed before the date) */}
+                          {task.priority !== 'none' && (
+                            <span
+                              className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded border ${priorityBadge(
+                                task.priority
+                              )}`}
+                            >
+                              {task.priority}
+                            </span>
+                          )}
 
-                        {task.dueDate && (
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
-                              isOverdue
-                                ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
-                                : 'bg-notion-sidebar dark:bg-notion-darkBg text-notion-muted dark:text-notion-darkMuted'
-                            }`}
-                          >
-                            <Calendar className="w-3 h-3" />
-                            {task.dueDate}
-                            {task.dueTime ? ` • ${task.dueTime}` : ''}
-                            {isOverdue ? ' (Overdue)' : ''}
-                          </span>
-                        )}
+                          {/* Date & Time */}
+                          {(task.dueDate || task.dueTime) && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
+                                isOverdue
+                                  ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                                  : 'bg-notion-sidebar dark:bg-notion-darkBg text-notion-muted dark:text-notion-darkMuted'
+                              }`}
+                            >
+                              <Calendar className="w-3 h-3" />
+                              {task.dueDate || 'No date'}
+                              {task.dueTime ? ` • ${task.dueTime}` : ''}
+                              {isOverdue ? ' (Overdue)' : ''}
+                            </span>
+                          )}
 
-                        {task.reminderMinutesBefore != null && (
-                          <span className="inline-flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
-                            <Bell className="w-3 h-3" />
-                            {task.reminderMinutesBefore === 0
-                              ? 'At due time'
-                              : `${task.reminderMinutesBefore}m before`}
-                          </span>
-                        )}
+                          {/* Secondary Properties (shown only when expanded) */}
+                          {isExpanded && (
+                            <>
+                              {proj ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    navigateToItem('project', proj.id);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-notion-sidebar dark:bg-notion-darkBg text-notion-text dark:text-notion-darkText hover:underline"
+                                >
+                                  <span>{proj.name}</span>
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                  No Project
+                                </span>
+                              )}
 
-                        {/* Color-coded Tags */}
-                        {taskTags.map((tg) => (
-                          <span
-                            key={tg.id}
-                            style={{
-                              backgroundColor: `${tg.color}18`,
-                              color: tg.color,
-                              borderColor: `${tg.color}50`,
-                            }}
-                            className="px-2 py-0.5 rounded-full text-[11px] font-medium border"
-                          >
-                            #{tg.name}
-                          </span>
-                        ))}
+                              {/* Recurrence Badge (FR-2.5) */}
+                              {task.recurrence.frequency !== 'none' && (
+                                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                                  <Repeat className="w-3 h-3" />
+                                  {task.recurrence.frequency === 'custom'
+                                    ? `Every ${task.recurrence.intervalDays} ${
+                                        task.recurrence.intervalDays === 1 ? 'day' : 'days'
+                                      }`
+                                    : task.recurrence.frequency}
+                                </span>
+                              )}
 
-                        {/* Direct Task File Attachments */}
-                        {taskAttachments.map((att) => (
-                          <button
-                            key={att.id}
-                            onClick={() => navigateToItem('file', att.id, task.projectId)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-[11px] hover:underline"
-                          >
-                            <Paperclip className="w-3 h-3" />
-                            {att.name}
-                          </button>
-                        ))}
-                      </div>
+                              {/* Reminder Badge */}
+                              {task.reminderMinutesBefore != null && (
+                                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60">
+                                  <Bell className="w-3 h-3" />
+                                  {task.reminderMinutesBefore === 0
+                                    ? 'At due time'
+                                    : task.reminderMinutesBefore === 1440
+                                    ? '1 day before'
+                                    : task.reminderMinutesBefore === 60
+                                    ? '1 hour before'
+                                    : `${task.reminderMinutesBefore}m before`}
+                                </span>
+                              )}
+
+                              {/* Source Attribution & Backlink Badge (FR-2.9) */}
+                              {task.sourceType !== 'user' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (task.sourceType === 'meeting' && task.sourceId) {
+                                      navigateToItem('meeting', task.sourceId, task.projectId);
+                                    } else if (task.sourceType === 'email') {
+                                      navigateToItem('email', task.sourceId || '');
+                                    } else if (task.sourceType === 'agent') {
+                                      navigateToItem('agent', '');
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800 hover:underline"
+                                  title="Click to jump to source"
+                                >
+                                  {task.sourceType === 'agent' && <Sparkles className="w-3 h-3" />}
+                                  {task.sourceType === 'meeting' && <Mic className="w-3 h-3" />}
+                                  {task.sourceType === 'email' && <Mail className="w-3 h-3" />}
+                                  {task.sourceType === 'routine' && <Bot className="w-3 h-3" />}
+                                  <span>
+                                    {task.sourceType === 'agent' && t.tasks.sourceAgent}
+                                    {task.sourceType === 'meeting' &&
+                                      `${t.tasks.sourceMeeting}: ${task.sourceTitle || ''}`}
+                                    {task.sourceType === 'email' &&
+                                      `${t.tasks.sourceEmail}: ${task.sourceTitle || ''}`}
+                                    {task.sourceType === 'routine' &&
+                                      `${t.tasks.sourceRoutine}: ${task.sourceTitle || ''}`}
+                                  </span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+
+                              {/* Color-coded Tags (right-click to delete) */}
+                              {taskTags.map((tg) => (
+                                <span
+                                  key={tg.id}
+                                  onContextMenu={(e) => handleOpenTagContextMenu(e, tg.id, tg.name)}
+                                  title="Right-click to delete tag"
+                                  style={{
+                                    backgroundColor: `${tg.color}18`,
+                                    color: tg.color,
+                                    borderColor: `${tg.color}50`,
+                                  }}
+                                  className="px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-context-menu"
+                                >
+                                  #{tg.name}
+                                </span>
+                              ))}
+
+                              {/* Direct Task File Attachments */}
+                              {taskAttachments.map((att) => (
+                                <button
+                                  type="button"
+                                  key={att.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    navigateToItem('file', att.id, task.projectId);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-[11px] hover:underline"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  {att.name}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  {/* Quick Actions: Attach File, Move, Delete */}
-                  <div className="flex items-center gap-1 flex-shrink-0">
-                    <label
-                      className="p-1.5 rounded-lg hover:bg-notion-hover dark:hover:bg-notion-darkHover text-notion-muted cursor-pointer"
-                      title="Attach file directly to this task"
+                  {/* Quick Actions: on mobile only show compact expand chevron so task properties get full width; full action row on sm+ */}
+                  <div
+                    className="flex items-center gap-1 flex-shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleTaskExpanded(task.id)}
+                      className={`p-1.5 rounded-lg transition ${
+                        isExpanded
+                          ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+                          : 'hover:bg-notion-hover dark:hover:bg-notion-darkHover text-notion-muted'
+                      }`}
+                      title={isExpanded ? 'Collapse task details' : 'Expand task details'}
                     >
-                      <Paperclip className="w-4 h-4" />
+                      {isExpanded ? (
+                        <ChevronUp className="w-4 h-4" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" />
+                      )}
+                    </button>
+                    <div className="hidden sm:flex items-center gap-1">
+                      <label
+                        className="p-1.5 rounded-lg hover:bg-notion-hover dark:hover:bg-notion-darkHover text-notion-muted cursor-pointer"
+                        title="Attach file directly to this task"
+                      >
+                        <Paperclip className="w-4 h-4" />
+                        <input
+                          type="file"
+                          onChange={(e) => handleAttachFileToTask(task, e)}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setMovingTaskId(isMoving ? null : task.id)}
+                        className={`p-1.5 rounded-lg transition ${
+                          isMoving
+                            ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+                            : 'hover:bg-notion-hover dark:hover:bg-notion-darkHover text-notion-muted'
+                        }`}
+                        title="Move task to another project"
+                      >
+                        <FolderInput className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteTaskToTrash(task.id)}
+                        className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-notion-muted hover:text-rose-600"
+                        title="Move task to Trash"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Mobile Action Row (shown below properties when expanded so narrow screens stay spacious) */}
+                {isExpanded && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="sm:hidden mt-3 pt-2.5 border-t border-notion-border/70 dark:border-notion-darkBorder/70 flex items-center gap-2 text-xs"
+                  >
+                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-notion-sidebar dark:bg-notion-darkBg text-notion-muted hover:text-notion-text cursor-pointer">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>Attach</span>
                       <input
                         type="file"
                         onChange={(e) => handleAttachFileToTask(task, e)}
@@ -674,61 +916,50 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
                       />
                     </label>
                     <button
-                      onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
-                      className="p-1.5 rounded-lg hover:bg-notion-hover dark:hover:bg-notion-darkHover text-notion-muted"
-                      title="Edit / Move task between projects & folders (FR-1.4)"
+                      type="button"
+                      onClick={() => setMovingTaskId(isMoving ? null : task.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition ${
+                        isMoving
+                          ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+                          : 'bg-notion-sidebar dark:bg-notion-darkBg text-notion-muted'
+                      }`}
                     >
-                      <FolderInput className="w-4 h-4" />
+                      <FolderInput className="w-3.5 h-3.5" />
+                      <span>Move</span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => deleteTaskToTrash(task.id)}
-                      className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-notion-muted hover:text-rose-600"
-                      title="Move task to Trash"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 ms-auto"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
                     </button>
                   </div>
-                </div>
+                )}
 
-                {/* Expanded Task Drawer: Edit fields or Move to another Project / Subfolder (FR-1.4) */}
-                {isExpanded && (
-                  <div className="mt-3 pt-3 border-t border-notion-border dark:border-notion-darkBorder flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-notion-muted">Move Task (FR-1.4):</span>
+                {/* Move Task Between Projects Drawer (Project root only — no subfolder option) */}
+                {isMoving && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-3 pt-3 border-t border-notion-border dark:border-notion-darkBorder flex flex-wrap items-center justify-between gap-3 text-xs cursor-default"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+                      <span className="font-medium text-notion-muted shrink-0">Move to Project:</span>
                       <select
-                        value={task.projectId}
-                        onChange={(e) =>
-                          moveItemToLocation('task', task.id, e.target.value, null)
-                        }
-                        className="rounded border border-notion-border dark:border-notion-darkBorder bg-notion-sidebar dark:bg-notion-darkBg px-2 py-1"
+                        value={task.projectId || ''}
+                        onChange={(e) => {
+                          moveItemToLocation('task', task.id, e.target.value, null);
+                          setMovingTaskId(null);
+                        }}
+                        className="max-w-full min-w-0 flex-1 sm:flex-initial rounded-lg border border-notion-border dark:border-notion-darkBorder bg-notion-sidebar dark:bg-notion-darkBg px-2.5 py-1.5"
                       >
+                        <option value="">No Project</option>
                         {state.projects
                           .filter((p) => !p.isDeleted)
                           .map((p) => (
                             <option key={p.id} value={p.id}>
-                              Project: {p.icon} {p.name}
-                            </option>
-                          ))}
-                      </select>
-
-                      <select
-                        value={task.folderId || ''}
-                        onChange={(e) =>
-                          moveItemToLocation(
-                            'task',
-                            task.id,
-                            task.projectId,
-                            e.target.value || null
-                          )
-                        }
-                        className="rounded border border-notion-border dark:border-notion-darkBorder bg-notion-sidebar dark:bg-notion-darkBg px-2 py-1"
-                      >
-                        <option value="">(Root of Project)</option>
-                        {state.subfolders
-                          .filter((sf) => !sf.isDeleted && sf.projectId === task.projectId)
-                          .map((sf) => (
-                            <option key={sf.id} value={sf.id}>
-                              Folder: {sf.icon} {sf.name}
+                              {p.name}
                             </option>
                           ))}
                       </select>
@@ -740,6 +971,24 @@ export const TaskManagerView: React.FC<TaskManagerViewProps> = ({
           })
         )}
       </div>
+
+      {/* Right-Click Context Menu for Deleting Tags */}
+      {tagContextMenu && (
+        <div
+          style={{ top: tagContextMenu.y, left: tagContextMenu.x }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 min-w-[160px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1"
+        >
+          <button
+            type="button"
+            onClick={() => handleConfirmDeleteTag(tagContextMenu.tagId)}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition text-left"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Delete tag &quot;{tagContextMenu.tagName}&quot;</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

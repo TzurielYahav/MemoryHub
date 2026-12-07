@@ -2,12 +2,8 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Calendar as CalendarIcon,
   Mail,
-  ShieldCheck,
   Plus,
-  Play,
   Clock,
-  Laptop,
-  Smartphone,
   CheckCircle2,
   AlertTriangle,
   ExternalLink,
@@ -28,13 +24,14 @@ import { CalendarEvent, Task } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
 import { isEmailAllowedByPolicy } from '../services/searchEngine';
+import { getDaysRemainingInEmailTrash } from '../services/syncEngine';
 import {
   DEFAULT_EVENT_COLOR_ID,
   GOOGLE_CALENDAR_EVENT_COLORS,
 } from '../services/googleWorkspaceService';
 
 interface CalendarAndIntegrationsViewProps {
-  section: 'calendar' | 'gmail' | 'routines';
+  section: 'calendar' | 'gmail';
 }
 
 // ============================================================================
@@ -140,15 +137,14 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
     deleteTaskToTrash,
     extractTaskFromGmailMessage,
     deleteGmailMessage,
+    restoreTrashedGmailMessage,
+    permanentlyDeleteTrashedGmailMessage,
+    emptyGmailTrash,
     restoreDismissedGmailMessages,
     syncGmailMessages,
     syncGoogleCalendarEvents,
     createCalendarEvent,
     deleteCalendarEvent,
-    createRoutine,
-    updateRoutine,
-    deleteRoutine,
-    executeRoutineNow,
     updateSettings,
     navigateToItem,
     signInWithGoogle,
@@ -161,6 +157,9 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
   const [calendarViewMode, setCalendarViewMode] = useState<'month' | 'week'>('month');
   const [cursorDate, setCursorDate] = useState<Date>(() => new Date());
   const [selectedDate, setSelectedDate] = useState<string>(() => toDateKey(new Date()));
+  const [isMonthPickerOpen, setIsMonthPickerOpen] = useState(false);
+  const [monthPickerYear, setMonthPickerYear] = useState<number>(() => new Date().getFullYear());
+  const monthPickerRef = useRef<HTMLDivElement | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
   const [newEventTitle, setNewEventTitle] = useState('');
   const [newEventStartTime, setNewEventStartTime] = useState('10:00');
@@ -217,6 +216,25 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
     };
   }, []);
 
+  // Close Calendar month quick-picker on outside click or Escape
+  useEffect(() => {
+    if (!isMonthPickerOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (monthPickerRef.current && !monthPickerRef.current.contains(e.target as Node)) {
+        setIsMonthPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMonthPickerOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMonthPickerOpen]);
+
   // --- Gmail State ---
   const [newAllowedLabel, setNewAllowedLabel] = useState('');
   const [newAllowedSender, setNewAllowedSender] = useState('');
@@ -227,23 +245,12 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
     message: string;
   } | null>(null);
   const [expandedEmailIds, setExpandedEmailIds] = useState<Record<string, boolean>>({});
+  const [gmailListTab, setGmailListTab] = useState<'inbox' | 'trash'>('inbox');
   const [extractedToastId, setExtractedToastId] = useState<string | null>(null);
   const [targetExtractProjectId, setTargetExtractProjectId] = useState<string>(
-    state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026'
+    state.projects.find((p) => !p.isDeleted)?.id || ''
   );
   const didInitialGmailSyncRef = useRef(false);
-
-  // --- Routines State ---
-  const [showNewRoutineModal, setShowNewRoutineModal] = useState(false);
-  const [routineName, setRoutineName] = useState('');
-  const [routineInstruction, setRoutineInstruction] = useState('');
-  const [routineTime, setRoutineTime] = useState('08:30');
-  const [routineTrigger, setRoutineTrigger] = useState<'schedule' | 'email_event' | 'both'>(
-    'schedule'
-  );
-  const [routineProjectId, setRoutineProjectId] = useState<string>(
-    state.projects.find((p) => !p.isDeleted && !p.excludeFromAgent)?.id || 'proj-product-2026'
-  );
 
   // Auto-scroll Weekly view to ~07:30 on switch to week mode
   useEffect(() => {
@@ -446,9 +453,107 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
               </button>
             </div>
 
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white ms-1">
-              {headerTitle}
-            </h3>
+            {/* Clickable Month/Year Quick-Picker (Google Calendar style) */}
+            <div ref={monthPickerRef} className="relative ms-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMonthPickerYear(cursorDate.getFullYear());
+                  setIsMonthPickerOpen((open) => !open);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-base font-extrabold text-slate-900 dark:text-white transition"
+                title="Jump to another month or year"
+              >
+                <span>{headerTitle}</span>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-500 transition-transform ${
+                    isMonthPickerOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {isMonthPickerOpen && (
+                <div className="absolute start-0 top-full mt-2 z-40 w-64 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-3">
+                  {/* Year Switcher */}
+                  <div className="flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setMonthPickerYear((y) => y - 1)}
+                      className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition"
+                      title="Previous Year"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                      {monthPickerYear}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setMonthPickerYear((y) => y + 1)}
+                      className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition"
+                      title="Next Year"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* 12 Months Grid */}
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {Array.from({ length: 12 }, (_, monthIdx) => {
+                      const monthDate = new Date(monthPickerYear, monthIdx, 1);
+                      const monthLabel = monthDate.toLocaleString(
+                        state.settings.language === 'he' ? 'he-IL' : 'en-US',
+                        { month: 'short' }
+                      );
+                      const isCurrentViewed =
+                        cursorDate.getFullYear() === monthPickerYear &&
+                        cursorDate.getMonth() === monthIdx;
+                      const isRealCurrentMonth =
+                        nowDate.getFullYear() === monthPickerYear &&
+                        nowDate.getMonth() === monthIdx;
+
+                      return (
+                        <button
+                          key={monthIdx}
+                          type="button"
+                          onClick={() => {
+                            const nextDate = isRealCurrentMonth
+                              ? new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate())
+                              : new Date(monthPickerYear, monthIdx, 1);
+                            setCursorDate(nextDate);
+                            setSelectedDate(toDateKey(nextDate));
+                            setIsMonthPickerOpen(false);
+                          }}
+                          className={`py-2 px-1 rounded-xl text-xs font-semibold transition ${
+                            isCurrentViewed
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : isRealCurrentMonth
+                              ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-300 dark:ring-indigo-700 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
+                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {monthLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Quick Jump Back to Today */}
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        jumpToToday();
+                        setIsMonthPickerOpen(false);
+                      }}
+                      className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    >
+                      Jump to Today
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1243,6 +1348,7 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
         state.settings.gmailAllowlist.allowedSenders
       )
     );
+    const trashedEmails = state.trashedGmailMessages || [];
     const dismissedCount = (state.settings.gmailAllowlist.dismissedGmailIds || []).length;
 
     const triggerGmailSync = async (override?: {
@@ -1348,7 +1454,7 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
             <div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Mail className="w-5 h-5 text-indigo-600" />
-                Emails — Allowed Senders &amp; Labels
+                Emails
               </h2>
               <p className="text-xs text-slate-500 mt-1">
                 Only fetches Gmail messages matching your allowed labels or sender addresses below (read-only access). Deleting an email removes it from this list without modifying your Gmail inbox.
@@ -1356,11 +1462,6 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-xs font-semibold border border-emerald-200 dark:border-emerald-800">
-                <ShieldCheck className="w-4 h-4" />
-                {allowedEmails.length} Email{allowedEmails.length === 1 ? '' : 's'}
-              </span>
-
               {state.settings.googleAccount.connected ? (
                 <button
                   type="button"
@@ -1433,7 +1534,7 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
                       key={lbl}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-medium"
                     >
-                      🏷️ {lbl}
+                      {lbl}
                       <button
                         type="button"
                         onClick={() => handleRemoveAllowedLabel(lbl)}
@@ -1495,7 +1596,7 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
                       key={snd}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-violet-50 dark:bg-violet-950 text-violet-700 dark:text-violet-300 font-medium"
                     >
-                      ✉️ {snd}
+                      {snd}
                       <button
                         type="button"
                         onClick={() => handleRemoveAllowedSender(snd)}
@@ -1531,14 +1632,37 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
           </div>
         </div>
 
-        {/* Allowed Emails List with Delete & One-Click Task Extraction */}
+        {/* Allowed Emails List & 30-Day Email Trash */}
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Matching Emails ({allowedEmails.length})
-              </h3>
-              {dismissedCount > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setGmailListTab('inbox')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition ${
+                    gmailListTab === 'inbox'
+                      ? 'bg-indigo-600 text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  Matching Emails ({allowedEmails.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGmailListTab('trash')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition ${
+                    gmailListTab === 'trash'
+                      ? 'bg-rose-600 text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Trash ({trashedEmails.length})
+                </button>
+              </div>
+              {gmailListTab === 'inbox' && dismissedCount > trashedEmails.length && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1548,30 +1672,158 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
                   className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  Restore {dismissedCount} deleted
+                  Re-sync {dismissedCount - trashedEmails.length} previously dismissed
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-slate-500">Extract tasks into:</span>
-              <select
-                value={targetExtractProjectId}
-                onChange={(e) => setTargetExtractProjectId(e.target.value)}
-                className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                {state.projects
-                  .filter((p) => !p.isDeleted)
-                  .map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.icon} {p.name}
-                    </option>
-                  ))}
-              </select>
-            </div>
+            {gmailListTab === 'inbox' ? (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500">Extract tasks into:</span>
+                <select
+                  value={targetExtractProjectId}
+                  onChange={(e) => setTargetExtractProjectId(e.target.value)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {state.projects
+                    .filter((p) => !p.isDeleted)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            ) : (
+              trashedEmails.length > 0 && (
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => restoreDismissedGmailMessages()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold hover:bg-emerald-100 transition"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restore All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => emptyGmailTrash()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-semibold hover:bg-rose-100 transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Empty Trash
+                  </button>
+                </div>
+              )
+            )}
           </div>
 
-          {allowedEmails.length === 0 ? (
+          {gmailListTab === 'trash' ? (
+            <div className="space-y-2.5">
+              <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                <Clock className="w-4 h-4 shrink-0" />
+                <span>
+                  Deleted emails are held here for <strong>30 days</strong> before being automatically removed from Memory Hub. Your real Gmail account is never modified or deleted.
+                </span>
+              </div>
+
+              {trashedEmails.length === 0 ? (
+                <div className="p-10 rounded-2xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
+                  <Trash2 className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+                    Email Trash is empty
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Emails deleted by you or the AI Agent will appear here for 30 days so you can restore them anytime.
+                  </p>
+                </div>
+              ) : (
+                trashedEmails.map((email) => {
+                  const isExpanded = Boolean(expandedEmailIds[`trash-${email.id}`]);
+                  const daysLeft = getDaysRemainingInEmailTrash(email.trashedAt);
+                  return (
+                    <div
+                      key={email.id}
+                      className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/50 space-y-2.5 shadow-2xs"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedEmailIds((prev) => ({
+                              ...prev,
+                              [`trash-${email.id}`]: !prev[`trash-${email.id}`],
+                            }))
+                          }
+                          className="text-start flex-1 min-w-[220px] group"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h4
+                              dir={detectTextDirection(email.subject)}
+                              className="font-bold text-sm text-slate-900 dark:text-white group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition"
+                            >
+                              {email.subject}
+                            </h4>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                              Deletes in {daysLeft} {daysLeft === 1 ? 'day' : 'days'}
+                            </span>
+                            {email.trashedBy === 'agent' && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
+                                Deleted by AI Agent
+                              </span>
+                            )}
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            From: <strong>{email.fromName}</strong> &lt;{email.fromEmail}&gt; &bull;
+                            Trashed {new Date(email.trashedAt).toLocaleString()}
+                          </p>
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => restoreTrashedGmailMessage(email.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> Restore
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => permanentlyDeleteTrashedGmailMessage(email.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium transition"
+                            title="Permanently remove from Memory Hub Trash"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Delete Forever
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded ? (
+                        <div
+                          dir={detectTextDirection(email.bodyText)}
+                          className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-700 dark:text-slate-200 whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto"
+                        >
+                          {email.bodyText || email.snippet}
+                        </div>
+                      ) : (
+                        <p
+                          dir={detectTextDirection(email.snippet || email.bodyText)}
+                          className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2"
+                        >
+                          {email.snippet || email.bodyText}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          ) : allowedEmails.length === 0 ? (
             <div className="p-10 rounded-2xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
               <Mail className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
               <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
@@ -1702,246 +1954,5 @@ export const CalendarAndIntegrationsView: React.FC<CalendarAndIntegrationsViewPr
     );
   }
 
-  // ============================================================================
-  // 3. AUTOMATED ROUTINES & MULTI-DEVICE CLAIM LOCK VIEW (FR-10.1 - FR-10.7)
-  // ============================================================================
-  return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <RefreshCw className="w-5 h-5 text-indigo-600" />
-            {t.nav.routines} — Multi-Device Claim Lock & Late-Run Recovery (FR-10.1–FR-10.7)
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Routines run on your active Windows or Android device. Before running, the device writes a slot claim to Firestore (`routineClaims`) so a routine never runs twice across your PC and phone (FR-10.4). Any edits go straight to the Review Inbox (FR-10.6).
-          </p>
-        </div>
-
-        <button
-          onClick={() => setShowNewRoutineModal(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs transition"
-        >
-          <Plus className="w-4 h-4" /> New Routine
-        </button>
-      </div>
-
-      {/* Routines Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {state.routines.map((rt) => {
-          const proj = state.projects.find((p) => p.id === rt.targetProjectId);
-          return (
-            <div
-              key={rt.id}
-              className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 shadow-2xs"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3
-                      dir={detectTextDirection(rt.name)}
-                      className="font-bold text-base text-slate-900 dark:text-white"
-                    >
-                      ⚡ {rt.name}
-                    </h3>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        rt.enabled
-                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                          : 'bg-slate-100 text-slate-500'
-                      }`}
-                    >
-                      {rt.enabled ? 'ENABLED' : 'PAUSED'}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Target Project: {proj ? `${proj.icon} ${proj.name}` : 'Global'} • Schedule:{' '}
-                    <span className="font-mono font-semibold">{rt.scheduleTime}</span> (
-                    {rt.scheduleFrequency})
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => updateRoutine(rt.id, { enabled: !rt.enabled })}
-                    className="px-2.5 py-1 rounded-lg text-xs border border-slate-200 dark:border-slate-700"
-                  >
-                    {rt.enabled ? 'Pause' : 'Enable'}
-                  </button>
-                  <button
-                    onClick={() => deleteRoutine(rt.id)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <p
-                dir={detectTextDirection(rt.instruction)}
-                className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl leading-relaxed"
-              >
-                {rt.instruction}
-              </p>
-
-              {/* Interactive Execution & Multi-Device Claim Testing Controls */}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <button
-                  onClick={() => executeRoutineNow(rt.id, 0)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition"
-                >
-                  <Play className="w-3.5 h-3.5" /> Run Now
-                </button>
-                <button
-                  onClick={() => executeRoutineNow(rt.id, 47)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-xs font-medium hover:bg-amber-100 transition"
-                  title="FR-10.5: Simulate device coming online 47m after scheduled time"
-                >
-                  <Clock className="w-3.5 h-3.5" /> Simulate Late Run (+47m)
-                </button>
-                <button
-                  onClick={() =>
-                    executeRoutineNow(rt.id, 0, 'Pixel 9 Pro (Android Companion)')
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                  title="FR-10.4: Test multi-device claim lock when a second device attempts the same slot"
-                >
-                  <Smartphone className="w-3.5 h-3.5" /> Test 2nd Device Lock
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Routine Execution Log & Multi-Device Slot Claims Table (FR-10.4, FR-10.5, FR-10.7) */}
-      <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-          Routine Run History & Multi-Device Claim Log (FR-10.7)
-        </h3>
-
-        <div className="space-y-2.5">
-          {state.routineLogs.map((log) => (
-            <div
-              key={log.id}
-              className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-sm text-slate-900 dark:text-white">
-                    {log.routineName}
-                  </span>
-                  {log.status === 'success' ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-semibold">
-                      <CheckCircle2 className="w-3 h-3" /> Executed
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-300 font-semibold">
-                      <ShieldCheck className="w-3 h-3" /> Skipped (Already Claimed by Other Device)
-                    </span>
-                  )}
-
-                  {log.wasLate && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800 font-semibold">
-                      <AlertTriangle className="w-3 h-3" /> Ran Late (+{log.lateByMinutes}m after offline)
-                    </span>
-                  )}
-                </div>
-
-                <p className="text-xs text-slate-600 dark:text-slate-300">
-                  {log.actionsSummary}
-                </p>
-              </div>
-
-              <div className="text-right text-[11px] text-slate-500 space-y-0.5">
-                <div className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
-                  <Laptop className="w-3.5 h-3.5" /> {log.deviceName}
-                </div>
-                <div>{new Date(log.executedAt).toLocaleString()}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Create New Routine Modal */}
-      {showNewRoutineModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-6 border border-slate-200 dark:border-slate-800 shadow-xl space-y-4">
-            <h3 className="font-bold text-base">Create Automated Routine (FR-10.1)</h3>
-            <input
-              type="text"
-              dir={detectTextDirection(routineName)}
-              value={routineName}
-              onChange={(e) => setRoutineName(e.target.value)}
-              placeholder="Routine Name (e.g., Morning Action Digest / סיכום בוקר)..."
-              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-            />
-            <textarea
-              dir={detectTextDirection(routineInstruction)}
-              value={routineInstruction}
-              onChange={(e) => setRoutineInstruction(e.target.value)}
-              rows={3}
-              placeholder="Instruction for the AI Agent (e.g., Check allowed Gmail messages, create follow-up tasks, and propose updates to the project roadmap page)..."
-              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-            />
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-500 mb-1">Trigger Type (FR-10.2)</label>
-                <select
-                  value={routineTrigger}
-                  onChange={(e) => setRoutineTrigger(e.target.value as any)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                >
-                  <option value="schedule">Daily / Weekly Schedule</option>
-                  <option value="email_event">Matching Allowed Gmail</option>
-                  <option value="both">Both Schedule & Email</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-slate-500 mb-1">Scheduled Time</label>
-                <input
-                  type="time"
-                  value={routineTime}
-                  onChange={(e) => setRoutineTime(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                onClick={() => setShowNewRoutineModal(false)}
-                className="px-4 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  if (!routineName.trim()) return;
-                  createRoutine({
-                    name: routineName.trim(),
-                    instruction:
-                      routineInstruction.trim() ||
-                      'Summarize new items and propose updates to Review Inbox.',
-                    targetProjectId: routineProjectId,
-                    enabled: true,
-                    triggerType: routineTrigger,
-                    scheduleTime: routineTime,
-                    scheduleFrequency: 'daily',
-                  });
-                  setRoutineName('');
-                  setRoutineInstruction('');
-                  setShowNewRoutineModal(false);
-                }}
-                className="px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 text-white"
-              >
-                Save Routine
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  return null;
 };

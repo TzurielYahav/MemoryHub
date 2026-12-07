@@ -101,7 +101,7 @@ export function buildMinimalSystemContext(
   const excludedProjects = state.projects.filter((p) => !p.isDeleted && p.excludeFromAgent);
   const allowedProjectIds = new Set(allowedProjects.map((p) => p.id));
   const excludedProjectIds = new Set(excludedProjects.map((p) => p.id));
-  const defaultProjectId = allowedProjects[0]?.id || 'proj-product-2026';
+  const defaultProjectId = allowedProjects[0]?.id || '';
 
   const now = new Date();
   const todayStr = now.toISOString().slice(0, 10);
@@ -119,7 +119,7 @@ export function buildMinimalSystemContext(
     allowedProjects
       .map(
         (p) =>
-          `- ${p.icon ? `${p.icon} ` : ''}${p.name} (id: ${p.id})${
+          `- ${p.name} (id: ${p.id})${
             p.description ? ` — ${p.description}` : ''
           }`
       )
@@ -173,7 +173,7 @@ ORCHESTRATION & SAFETY RULES:
 3. DEEP GROUNDING: Call \`read_page\`, \`read_canvas\`, \`read_meeting\`, \`read_file\`, or \`read_email\` before answering details or editing.
 4. PAGE & CANVAS REVIEW GUARDRAIL: Creating or editing pages/canvases emits a "Review Changes" preview card for user approval before saving. Always \`read_page\`/\`read_canvas\` before proposing edits. For flowcharts/mindmaps in \`create_canvas\`, include \`connectors\` linking node IDs.
 5. SEPARATE TASKS & EVENTS: Use \`create_task\`/\`edit_task\` for project tasks, and \`create_event\`/\`edit_event\` for Google Calendar events (colorIds: ${colorList}; default 9=Blueberry).
-6. NON-DELETION GUARDRAIL: Never delete items directly. When asked to delete anything, call \`suggest_deletion\` to attach a manual confirmation button.
+6. NON-DELETION GUARDRAIL: Never delete tasks/pages/files/events directly (use \`suggest_deletion\`). For emails, \`delete_email\` safely moves allowlisted items to Memory Hub's 30-day Email Trash without touching Gmail.
 7. PERSISTENT MEMORY: When the user states a lasting preference, personal rule, or recurring workflow, call \`save_memory\` so you remember it across future chats.
 8. PRIVACY FIREWALL: Excluded projects (${
     excludedProjects.map((p) => p.name).join(', ') || 'None'
@@ -717,6 +717,7 @@ export async function runAgentTurn(
     canvases: [...state.canvases],
     subfolders: [...state.subfolders],
     calendarEvents: [...state.calendarEvents],
+    gmailMessages: [...state.gmailMessages],
     agentMemories: [...(state.agentMemories || [])],
   };
   let planSteps: string[] = [];

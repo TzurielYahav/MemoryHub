@@ -10,8 +10,11 @@ import {
   Volume2,
   Send,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
+import { PriorityLevel } from '../types/domain';
 
 export const AndroidWidgetPreviewView: React.FC = () => {
   const {
@@ -45,7 +48,7 @@ export const AndroidWidgetPreviewView: React.FC = () => {
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 shadow-2xs">
           <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <Smartphone className="w-5 h-5 text-indigo-600" />
-            Android Home-Screen Widget & Quick-Entry (FR-12.1–FR-12.7)
+            Android Home-Screen Widget & Quick-Entry
           </h2>
           <p className="text-xs text-slate-500 leading-relaxed">
             The native Android <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">MemoryHubTaskWidgetProvider.kt</code> reads your selected task lists from shared offline storage. You can check off tasks directly on your Android home screen, or tap the quick-action buttons to open the lightweight overlay for adding a task or speaking to the AI Agent (ChatGPT-style).
@@ -53,7 +56,7 @@ export const AndroidWidgetPreviewView: React.FC = () => {
 
           <div className="pt-2 space-y-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              Select Task Lists to Display in Widget (FR-12.1)
+              Select Task Lists to Display in Widget
             </h3>
             {state.taskLists.map((list) => {
               const proj = state.projects.find((p) => p.id === list.projectId);
@@ -67,7 +70,7 @@ export const AndroidWidgetPreviewView: React.FC = () => {
                       {list.name}
                     </p>
                     <p className="text-xs text-slate-500">
-                      Project: {proj ? `${proj.icon} ${proj.name}` : list.projectId}
+                      Project: {proj ? proj.name : list.projectId}
                     </p>
                   </div>
                   <input
@@ -85,7 +88,7 @@ export const AndroidWidgetPreviewView: React.FC = () => {
         {/* Test Quick-Entry Overlays Directly */}
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            Test Widget Quick-Entry Overlays (FR-12.3, FR-12.5, FR-12.6)
+            Test Widget Quick-Entry Overlays
           </h3>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <button
@@ -146,21 +149,21 @@ export const AndroidWidgetPreviewView: React.FC = () => {
                 <button
                   onClick={() => setQuickCaptureMode('task')}
                   className="p-2 rounded-xl bg-slate-800 hover:bg-indigo-600 text-white transition"
-                  title="FR-12.3: Quick Add Task"
+                  title="Quick Add Task"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
                 <button
                   onClick={() => setQuickCaptureMode('text-agent')}
                   className="p-2 rounded-xl bg-slate-800 hover:bg-violet-600 text-white transition"
-                  title="FR-12.5: Quick Text to Agent"
+                  title="Quick Text to Agent"
                 >
                   <MessageSquare className="w-4 h-4" />
                 </button>
                 <button
                   onClick={() => setQuickCaptureMode('voice-agent')}
                   className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white transition shadow-sm"
-                  title="FR-12.6: Instant Voice to Agent (ChatGPT-Style)"
+                  title="Instant Voice to Agent"
                 >
                   <Mic className="w-4 h-4" />
                 </button>
@@ -220,41 +223,69 @@ export const QuickCaptureModal: React.FC = () => {
     state,
     quickCaptureMode,
     setQuickCaptureMode,
+    quickCaptureLaunchedFromWidget,
+    setQuickCaptureLaunchedFromWidget,
     createTask,
     sendAgentPrompt,
     setActiveNav,
   } = useWorkspace();
 
   const [taskTitle, setTaskTitle] = useState('');
-  const [taskProjectId, setTaskProjectId] = useState(
-    state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026'
-  );
+  const [taskProjectId, setTaskProjectId] = useState('');
   const [taskDueDate, setTaskDueDate] = useState(() =>
     new Date().toISOString().slice(0, 10)
   );
+  const [taskPriority, setTaskPriority] = useState<PriorityLevel>('medium');
   const [agentText, setAgentText] = useState('');
   const [voiceActive, setVoiceActive] = useState(true);
   const [voiceReply, setVoiceReply] = useState<string | null>(null);
 
   if (quickCaptureMode === 'none') return null;
 
+  const closeModal = () => {
+    setVoiceReply(null);
+    setQuickCaptureMode('none');
+    setQuickCaptureLaunchedFromWidget(false);
+  };
+
   const handleQuickAddTask = (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskTitle.trim()) return;
+    const shouldCloseApp = quickCaptureLaunchedFromWidget;
+
     createTask({
       projectId: taskProjectId,
+      folderId: null,
       title: taskTitle.trim(),
-      dueDate: taskDueDate,
-      priority: 'medium',
+      dueDate: taskDueDate || undefined,
+      priority: taskPriority,
+      reminderMinutesBefore: null,
     });
+
     setTaskTitle('');
+    setTaskProjectId('');
+    setTaskPriority('medium');
     setQuickCaptureMode('none');
+    setQuickCaptureLaunchedFromWidget(false);
+
+    if (shouldCloseApp && Capacitor.isNativePlatform()) {
+      window.setTimeout(() => {
+        const win = window as unknown as {
+          MemoryHubAndroidBridge?: { closeApp?: () => void };
+        };
+        if (win.MemoryHubAndroidBridge?.closeApp) {
+          win.MemoryHubAndroidBridge.closeApp();
+        } else {
+          void CapacitorApp.minimizeApp().catch(() => {});
+        }
+      }, 220);
+    }
   };
 
   const handleQuickAgentSend = async (promptToUse: string) => {
     const clean = promptToUse.trim();
     if (!clean) return;
-    const convId = state.conversations[0]?.id || 'conv-main';
+    const convId = `conv-${Date.now()}`;
     await sendAgentPrompt(clean, convId, null);
     if (quickCaptureMode === 'voice-agent') {
       setVoiceReply(
@@ -262,28 +293,25 @@ export const QuickCaptureModal: React.FC = () => {
       );
     } else {
       setAgentText('');
-      setQuickCaptureMode('none');
+      closeModal();
       setActiveNav('agent');
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4">
+      <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-5 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4">
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-            <Sparkles className="w-4 h-4" />
+            <Plus className="w-4 h-4" />
             {quickCaptureMode === 'task'
-              ? 'Quick Add Task (Widget / Ctrl+Shift+Space)'
+              ? 'New Task'
               : quickCaptureMode === 'voice-agent'
-              ? 'Instant Voice to Agent (FR-12.6)'
-              : 'Quick Text to Agent (FR-12.5)'}
+              ? 'Instant Voice to Agent'
+              : 'Quick Text to Agent'}
           </span>
           <button
-            onClick={() => {
-              setVoiceReply(null);
-              setQuickCaptureMode('none');
-            }}
+            onClick={closeModal}
             className="p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <X className="w-4 h-4" />
@@ -298,35 +326,48 @@ export const QuickCaptureModal: React.FC = () => {
               dir={detectTextDirection(taskTitle)}
               value={taskTitle}
               onChange={(e) => setTaskTitle(e.target.value)}
-              placeholder="What needs to be done? / מה צריך לבצע?"
+              placeholder="Task name..."
               className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
-            <div className="grid grid-cols-2 gap-2 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
               <select
                 value={taskProjectId}
                 onChange={(e) => setTaskProjectId(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                className="w-full min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 truncate"
               >
+                <option value="">No Project</option>
                 {state.projects
                   .filter((p) => !p.isDeleted)
                   .map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.icon} {p.name}
+                      {p.name}
                     </option>
                   ))}
               </select>
-              <input
-                type="date"
-                value={taskDueDate}
-                onChange={(e) => setTaskDueDate(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={taskDueDate}
+                  onChange={(e) => setTaskDueDate(e.target.value)}
+                  className="w-full min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+                <select
+                  value={taskPriority}
+                  onChange={(e) => setTaskPriority(e.target.value as PriorityLevel)}
+                  className="w-full min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                >
+                  <option value="none">No Priority</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+              </div>
             </div>
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm"
+              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm transition"
             >
-              Save Task Immediately
+              Save Task
             </button>
           </form>
         )}

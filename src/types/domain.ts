@@ -138,7 +138,7 @@ export interface PageVersionSnapshot {
   id: string;
   pageId: string;
   timestamp: string;
-  reason: 'agent_edit' | 'conflict_backup' | 'manual_snapshot';
+  reason: 'autosave' | 'manual_snapshot' | 'agent_edit' | 'conflict_backup';
   summary: string;
   title: string;
   blocks: PageBlock[];
@@ -353,6 +353,7 @@ export interface AgentEditProposal {
   createdAt: string;
   origin: 'chat' | 'routine';
   routineId?: string;
+  routineName?: string;
   status: 'pending' | 'accepted_all' | 'accepted_partial' | 'rejected';
   blockChanges: AgentDiffBlockChange[];
   beforeCanvasState?: {
@@ -410,11 +411,11 @@ export interface AgentMessage {
   citations?: AgentSourceCitation[];
   editProposalIds?: string[];
   createdItems?: Array<{
-    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move';
+    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move' | 'email';
     id: string;
     title: string;
     projectId?: string;
-    action?: 'created' | 'edited';
+    action?: 'created' | 'edited' | 'trashed';
   }>;
   toolCalls?: Array<{
     name: string;
@@ -476,45 +477,98 @@ export interface GmailMessage {
   gmailWebUrl: string;
 }
 
+export interface TrashedGmailMessage extends GmailMessage {
+  trashedAt: string;
+  trashedBy?: 'user' | 'agent';
+}
+
+export type RoutineScheduleFrequency = 'daily' | 'weekly' | 'monthly';
+export type RoutineMissedRunPolicy = 'catch_up_once' | 'skip';
+
+export interface RoutineReferencedItem {
+  type: 'project' | 'folder' | 'page' | 'file' | 'meeting' | 'canvas';
+  id: string;
+  name: string;
+  projectId?: string;
+}
+
 export interface Routine {
   id: string;
   name: string;
   instruction: string;
-  targetProjectId: string;
+  /** Target project ID, or null/'' for All Allowed Projects */
+  targetProjectId: string | null;
   enabled: boolean;
-  triggerType: 'schedule' | 'email_event' | 'both'; // FR-10.2
-  scheduleTime: string; // HH:mm
-  scheduleFrequency: 'daily' | 'weekdays' | 'weekly';
+  /** Legacy field kept optional for backward compatibility */
+  triggerType?: 'schedule' | 'email_event' | 'both';
+  scheduleFrequency: RoutineScheduleFrequency;
+  /** 24-hour local time in "HH:mm" format */
+  scheduleTime: string;
+  /** 0 = Sunday .. 6 = Saturday (used when scheduleFrequency === 'weekly') */
+  scheduleDayOfWeek?: number;
+  /** 1..31 (used when scheduleFrequency === 'monthly'; clamped to last day of shorter months) */
+  scheduleDayOfMonth?: number;
+  /** What happens when all devices were offline at the scheduled time */
+  missedRunPolicy: RoutineMissedRunPolicy;
+  /** Optional per-routine AI model override (empty/undefined = workspace default model) */
+  modelId?: string;
+  /** Optional slash-referenced workspace items attached to the routine instruction */
+  referencedItems?: RoutineReferencedItem[];
+  /** Send a desktop/browser notification when execution completes or queues review items */
+  notifyOnComplete?: boolean;
+  /** Baseline timestamp for missed-run evaluation so newly created/edited schedules don't retroactively fire */
+  scheduleUpdatedAt?: string;
   emailFilterLabel?: string;
   emailFilterSender?: string;
   lastRunAt?: string;
+  lastRunStatus?: RoutineRunLog['status'];
   lastSlotClaimed?: string;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface RoutineClaim {
-  slotKey: string; // FR-10.4: e.g. "routine-1_2026-10-21_08:00"
+  slotKey: string; // e.g. "routine-1_2026-12-06_08:00"
   routineId: string;
   claimedByDeviceId: string;
   claimedByDeviceName: string;
   claimedAt: string;
+  outcome?: 'executed' | 'skipped_missed_offline';
 }
 
 export interface RoutineRunLog {
   id: string;
   routineId: string;
   routineName: string;
+  slotKey?: string;
+  triggerSource?: 'scheduled' | 'manual' | 'catch_up';
   scheduledFor: string;
   executedAt: string;
   wasLate: boolean; // FR-10.5
   lateByMinutes: number;
   deviceId: string; // FR-10.7
   deviceName: string;
-  status: 'success' | 'skipped_already_claimed' | 'error';
+  status: 'success' | 'skipped_already_claimed' | 'skipped_missed_offline' | 'error';
   actionsSummary: string;
+  aiResponseText?: string;
+  toolCalls?: Array<{
+    name: string;
+    summary: string;
+    ok: boolean;
+  }>;
+  createdItems?: Array<{
+    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move' | 'email';
+    id: string;
+    title: string;
+    projectId?: string;
+    action?: 'created' | 'edited' | 'trashed';
+  }>;
   createdTaskIds: string[];
   proposedEditIds: string[];
+  modelUsed?: string;
+  durationMs?: number;
+  tokenUsage?: AgentTokenUsage;
+  errorMessage?: string;
 }
 
 export interface FirestoreUsageStats {
@@ -553,7 +607,10 @@ export interface AppSettings {
     displayName: string;
     avatarUrl?: string;
     clientId: string;
+    clientSecret?: string;
+    androidClientId?: string;
     accessToken: string;
+    refreshToken?: string;
     tokenExpiresAt?: number;
     driveFolderId?: string;
     driveFolderName: string;
@@ -615,6 +672,7 @@ export interface WorkspaceState {
   editProposals: AgentEditProposal[];
   calendarEvents: CalendarEvent[];
   gmailMessages: GmailMessage[];
+  trashedGmailMessages: TrashedGmailMessage[];
   routines: Routine[];
   routineClaims: RoutineClaim[];
   routineLogs: RoutineRunLog[];

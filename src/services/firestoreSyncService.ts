@@ -20,21 +20,25 @@ import {
   getDocs,
   writeBatch,
   onSnapshot,
+  runTransaction,
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  AgentEditProposal,
   AgentMemoryItem,
   CanvasBoard,
   MeetingNote,
   PageDocument,
   Project,
   Routine,
+  RoutineClaim,
+  RoutineRunLog,
   Subfolder,
   Task,
   WorkspaceFile,
   WorkspaceState,
 } from '../types/domain';
-import { SyncMutation } from './syncEngine';
+import { LEGACY_SEED_PLACEHOLDER_IDS, SyncMutation } from './syncEngine';
 
 export interface FirebaseConfigInput {
   projectId: string;
@@ -307,6 +311,9 @@ export async function pullAllWorkspaceFromFirestore(
       'canvases',
       'meetings',
       'routines',
+      'routine_claims',
+      'routine_logs',
+      'edit_proposals',
       'agent_memories',
     ] as const;
 
@@ -315,30 +322,88 @@ export async function pullAllWorkspaceFromFirestore(
       totalReads += snap.size;
       const docs = snap.docs.map((d) => hydrateFromFirestore(d.data()));
 
+      const dummyProj = LEGACY_SEED_PLACEHOLDER_IDS.projects;
+      const dummyFolder = LEGACY_SEED_PLACEHOLDER_IDS.subfolders;
+
       switch (colName) {
         case 'projects':
-          result.projects = docs as Project[];
+          result.projects = (docs as Project[]).filter((p) => !dummyProj.has(p.id));
           break;
         case 'subfolders':
-          result.subfolders = docs as Subfolder[];
+          result.subfolders = (docs as Subfolder[]).filter(
+            (f) => !dummyFolder.has(f.id) && !dummyProj.has(f.projectId)
+          );
           break;
         case 'tasks':
-          result.tasks = docs as Task[];
+          result.tasks = (docs as Task[])
+            .filter((t) => !LEGACY_SEED_PLACEHOLDER_IDS.tasks.has(t.id))
+            .map((t) =>
+              dummyProj.has(t.projectId) || (t.folderId && dummyFolder.has(t.folderId))
+                ? {
+                    ...t,
+                    projectId: dummyProj.has(t.projectId) ? '' : t.projectId,
+                    folderId: null,
+                  }
+                : t
+            );
           break;
         case 'pages':
-          result.pages = docs as PageDocument[];
+          result.pages = (docs as PageDocument[])
+            .filter((p) => !LEGACY_SEED_PLACEHOLDER_IDS.pages.has(p.id))
+            .map((p) =>
+              dummyProj.has(p.projectId) || (p.folderId && dummyFolder.has(p.folderId))
+                ? { ...p, projectId: dummyProj.has(p.projectId) ? '' : p.projectId, folderId: null }
+                : p
+            );
           break;
         case 'files':
-          result.files = docs as WorkspaceFile[];
+          result.files = (docs as WorkspaceFile[])
+            .filter((f) => !LEGACY_SEED_PLACEHOLDER_IDS.files.has(f.id))
+            .map((f) =>
+              dummyProj.has(f.projectId) || (f.folderId && dummyFolder.has(f.folderId))
+                ? { ...f, projectId: dummyProj.has(f.projectId) ? '' : f.projectId, folderId: null }
+                : f
+            );
           break;
         case 'canvases':
-          result.canvases = docs as CanvasBoard[];
+          result.canvases = (docs as CanvasBoard[])
+            .filter((c) => !LEGACY_SEED_PLACEHOLDER_IDS.canvases.has(c.id))
+            .map((c) =>
+              dummyProj.has(c.projectId) || (c.folderId && dummyFolder.has(c.folderId))
+                ? { ...c, projectId: dummyProj.has(c.projectId) ? '' : c.projectId, folderId: null }
+                : c
+            );
           break;
         case 'meetings':
-          result.meetings = docs as MeetingNote[];
+          result.meetings = (docs as MeetingNote[])
+            .filter((m) => !LEGACY_SEED_PLACEHOLDER_IDS.meetings.has(m.id))
+            .map((m) =>
+              dummyProj.has(m.projectId) || (m.folderId && dummyFolder.has(m.folderId))
+                ? { ...m, projectId: dummyProj.has(m.projectId) ? '' : m.projectId, folderId: null }
+                : m
+            );
           break;
         case 'routines':
-          result.routines = docs as Routine[];
+          result.routines = (docs as Routine[])
+            .filter((r) => !LEGACY_SEED_PLACEHOLDER_IDS.routines.has(r.id))
+            .map((r) =>
+              r.targetProjectId && dummyProj.has(r.targetProjectId)
+                ? { ...r, targetProjectId: null }
+                : r
+            );
+          break;
+        case 'routine_claims':
+          result.routineClaims = docs as RoutineClaim[];
+          break;
+        case 'routine_logs':
+          result.routineLogs = (docs as RoutineRunLog[])
+            .filter((l) => !LEGACY_SEED_PLACEHOLDER_IDS.routineLogs.has(l.id))
+            .sort((a, b) => (b.executedAt || '').localeCompare(a.executedAt || ''));
+          break;
+        case 'edit_proposals':
+          result.editProposals = (docs as AgentEditProposal[])
+            .filter((p) => !LEGACY_SEED_PLACEHOLDER_IDS.editProposals.has(p.id))
+            .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
           break;
         case 'agent_memories':
           result.agentMemories = docs as AgentMemoryItem[];
@@ -373,15 +438,18 @@ export async function pushFullWorkspaceToFirestore(
   }
 
   const collections = [
-    { name: 'projects', items: state.projects },
-    { name: 'subfolders', items: state.subfolders },
-    { name: 'tasks', items: state.tasks },
-    { name: 'pages', items: state.pages },
-    { name: 'files', items: state.files },
-    { name: 'canvases', items: state.canvases },
-    { name: 'meetings', items: state.meetings },
-    { name: 'routines', items: state.routines },
-    { name: 'agent_memories', items: state.agentMemories || [] },
+    { name: 'projects', items: state.projects, idKey: 'id' },
+    { name: 'subfolders', items: state.subfolders, idKey: 'id' },
+    { name: 'tasks', items: state.tasks, idKey: 'id' },
+    { name: 'pages', items: state.pages, idKey: 'id' },
+    { name: 'files', items: state.files, idKey: 'id' },
+    { name: 'canvases', items: state.canvases, idKey: 'id' },
+    { name: 'meetings', items: state.meetings, idKey: 'id' },
+    { name: 'routines', items: state.routines, idKey: 'id' },
+    { name: 'routine_claims', items: (state.routineClaims || []).slice(0, 120), idKey: 'slotKey' },
+    { name: 'routine_logs', items: (state.routineLogs || []).slice(0, 100), idKey: 'id' },
+    { name: 'edit_proposals', items: (state.editProposals || []).slice(0, 80), idKey: 'id' },
+    { name: 'agent_memories', items: state.agentMemories || [], idKey: 'id' },
   ];
 
   let totalWrites = 0;
@@ -397,7 +465,9 @@ export async function pushFullWorkspaceToFirestore(
         const batch = writeBatch(db);
 
         for (const item of chunk) {
-          const docRef = doc(db, col.name, (item as any).id);
+          const docId = String((item as any)[col.idKey]);
+          if (!docId) continue;
+          const docRef = doc(db, col.name, docId);
           const sanitized = sanitizePayloadForFirestore(col.name, item);
           batch.set(docRef, { ...sanitized, _syncedAt: new Date().toISOString() }, { merge: true });
           totalWrites++;
@@ -413,6 +483,56 @@ export async function pushFullWorkspaceToFirestore(
       success: false,
       writesCount: totalWrites,
       error: err?.message || 'Failed to push workspace state to Firestore.',
+    };
+  }
+}
+
+/**
+ * Atomically claims a routine execution slot in Firestore using a transaction so that
+ * even if multiple devices (e.g. Windows PC and Android phone) wake up simultaneously,
+ * ONLY the first device claims and runs the slot while all other devices skip it.
+ */
+export async function tryClaimRoutineSlotInFirestore(
+  config: FirebaseConfigInput,
+  claim: RoutineClaim
+): Promise<{
+  claimed: boolean;
+  existingClaim?: RoutineClaim;
+  usedCloudTransaction: boolean;
+  error?: string;
+}> {
+  const db = getOrInitFirestore(config);
+  if (!db) {
+    return { claimed: true, usedCloudTransaction: false };
+  }
+
+  try {
+    const claimRef = doc(db, 'routine_claims', claim.slotKey);
+    const txResult = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(claimRef);
+      if (snap.exists()) {
+        const existing = hydrateFromFirestore(snap.data()) as RoutineClaim;
+        return { claimed: false, existingClaim: existing };
+      }
+      const cleanClaim = sanitizePayloadForFirestore('routine_claims', claim);
+      tx.set(claimRef, {
+        ...cleanClaim,
+        _syncedAt: new Date().toISOString(),
+      });
+      return { claimed: true as const };
+    });
+
+    return {
+      claimed: txResult.claimed,
+      existingClaim: txResult.existingClaim,
+      usedCloudTransaction: true,
+    };
+  } catch (err: any) {
+    console.warn('Firestore routine claim transaction failed, falling back to local lock:', err);
+    return {
+      claimed: true,
+      usedCloudTransaction: false,
+      error: err?.message || 'Firestore transaction unavailable',
     };
   }
 }

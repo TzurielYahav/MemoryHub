@@ -1649,7 +1649,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
   const gridSpacing = Math.max(10, Math.round(22 * (activeCanvas?.viewport.zoom || 1)));
 
   return (
-    <div className="flex flex-col h-[calc(100vh-11rem)] min-h-[600px] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
+    <div className="flex flex-col h-[calc(100vh-6rem)] lg:h-full min-h-[600px] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
       {/* Hidden File Input for Image Shapes */}
       <input
         ref={imageUploadInputRef}
@@ -1664,7 +1664,6 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
         <div className="flex items-center gap-2">
           {activeCanvas && (
             <>
-              <span className="text-base">🎨</span>
               <input
                 type="text"
                 dir={detectTextDirection(activeCanvas.title)}
@@ -3615,7 +3614,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium flex items-center justify-between"
                     >
                       <span>
-                        {proj.icon} {proj.name} (Root)
+                        {proj.name} (Root)
                       </span>
                     </button>
                     {state.subfolders

@@ -30,13 +30,21 @@ let minimizeToTrayEnabled = true;
 
 const VAULT_FILE = path.join(app.getPath('userData'), 'memoryhub-credentials.enc');
 
+function getAppIconPath() {
+  const packagedIcon = path.join(__dirname, '../dist/app-icon.png');
+  const devIcon = path.join(__dirname, '../public/app-icon.png');
+  return fs.existsSync(packagedIcon) ? packagedIcon : devIcon;
+}
+
 function createMainWindow() {
+  const iconPath = getAppIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 680,
     title: 'Memory Hub',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -72,7 +80,10 @@ function createMainWindow() {
 }
 
 function createSystemTray() {
-  const icon = nativeImage.createEmpty();
+  const iconPath = getAppIconPath();
+  const icon = fs.existsSync(iconPath)
+    ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+    : nativeImage.createEmpty();
   tray = new Tray(icon);
   tray.setToolTip('Memory Hub — Personal Workspace & AI Agent');
 

@@ -2,7 +2,6 @@
   "appId": "com.personal.memoryhub",
   "appName": "Memory Hub",
   "webDir": "dist",
-  "bundledWebRuntime": false,
   "server": {
     "androidScheme": "https"
   },

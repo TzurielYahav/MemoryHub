@@ -4,10 +4,11 @@ import {
   FileText,
   Image as ImageIcon,
   CheckCircle2,
+  CloudOff,
   ScanText,
   Trash2,
   FolderInput,
-  Eye,
+  Download,
   RefreshCw,
   ExternalLink,
   Loader2,
@@ -15,7 +16,7 @@ import {
 import { WorkspaceFile } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
-import { dataUrlToBlob } from '../services/googleDriveService';
+import { dataUrlToBlob, isPlaceholderDriveFileId } from '../services/googleDriveService';
 
 interface FilesAndOcrViewProps {
   projectId: string;
@@ -27,6 +28,27 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getShortFileType(file: WorkspaceFile): string {
+  const dotIdx = file.name.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < file.name.length - 1) {
+    const ext = file.name.slice(dotIdx + 1).trim().toLowerCase();
+    if (ext.length <= 10) return ext;
+  }
+
+  const mime = (file.mimeType || '').toLowerCase();
+  if (mime.includes('wordprocessingml')) return 'docx';
+  if (mime.includes('spreadsheetml')) return 'xlsx';
+  if (mime.includes('presentationml')) return 'pptx';
+  if (mime === 'text/plain') return 'txt';
+  if (mime === 'text/markdown') return 'md';
+  if (mime === 'image/jpeg') return 'jpg';
+  if (mime === 'image/svg+xml') return 'svg';
+
+  const subtype = mime.includes('/') ? mime.split('/').pop() || '' : mime;
+  const cleaned = subtype.split('+')[0].replace(/^x-/, '').trim();
+  return cleaned || 'file';
 }
 
 export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
@@ -108,8 +130,7 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
       !activeFile ||
       activeFile.dataUrl ||
       activeFile.driveSyncStatus === 'syncing' ||
-      !activeFile.driveFileId ||
-      activeFile.driveFileId.startsWith('gdrive-') ||
+      isPlaceholderDriveFileId(activeFile.driveFileId) ||
       !state.settings.googleAccount.connected ||
       !state.settings.googleAccount.accessToken
     ) {
@@ -211,27 +232,25 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
                   {activeFile.name}
                 </h4>
                 <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-slate-500">
-                  <span>{activeFile.mimeType}</span>
+                  <span>{getShortFileType(activeFile)}</span>
                   <span>•</span>
                   <span>{formatBytes(activeFile.sizeBytes)}</span>
                   <span>•</span>
                   {isFileLoading ? (
                     <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-medium">
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      {isDownloadingFromDrive
-                        ? 'Downloading from Google Drive...'
-                        : state.settings.googleAccount.connected
-                        ? 'Uploading to Google Drive...'
-                        : 'Loading file...'}
+                      Syncing...
                     </span>
-                  ) : (
+                  ) : activeFile.driveSyncStatus === 'synced' &&
+                    !isPlaceholderDriveFileId(activeFile.driveFileId) ? (
                     <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      {activeFile.driveSyncStatus === 'synced'
-                        ? activeFile.dataUrl
-                          ? `Drive (${state.settings.googleAccount.driveFolderName}) + Offline Cached`
-                          : `Drive (${state.settings.googleAccount.driveFolderName}) • Cloud Only`
-                        : 'Offline Local Cache'}
+                      In Drive
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-500 font-medium">
+                      <CloudOff className="w-3.5 h-3.5" />
+                      Not in Drive
                     </span>
                   )}
                 </div>
@@ -272,22 +291,9 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
                   download={activeFile.name}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
                 >
-                  <Eye className="w-3.5 h-3.5" /> Download / Open Copy
+                  <Download className="w-3.5 h-3.5" /> Download
                 </a>
               )}
-
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isUploading}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 text-xs font-semibold transition disabled:opacity-50"
-              >
-                {isUploading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Upload className="w-3.5 h-3.5" />
-                )}
-                {isUploading ? 'Uploading...' : 'Upload Another File'}
-              </button>
 
               <button
                 onClick={() => setMovingFile(activeFile)}
@@ -512,7 +518,7 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
                       }}
                       className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium"
                     >
-                      {proj.icon} {proj.name} (Root)
+                      {proj.name} (Root)
                     </button>
                     {state.subfolders
                       .filter((sf) => !sf.isDeleted && sf.projectId === proj.id)

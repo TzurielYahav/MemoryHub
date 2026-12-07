@@ -10,7 +10,13 @@ import {
   RECENT_MESSAGE_WINDOW,
   buildConversationWindow,
 } from '../agentMemoryService';
-import { AgentMessage } from '../../types/domain';
+import {
+  MAX_PAGE_AUTOSAVES,
+  appendPageSaveSnapshot,
+  getDaysRemainingInEmailTrash,
+  purgeExpiredTrashedEmails,
+} from '../syncEngine';
+import { AgentMessage, PageVersionSnapshot, TrashedGmailMessage } from '../../types/domain';
 
 function createMockToolContext() {
   const state = createInitialWorkspaceState();
@@ -110,6 +116,7 @@ function createMockToolContext() {
       updatedAt: '2026-12-02T10:00:00Z',
     })),
     moveItem: vi.fn(() => true),
+    deleteEmail: vi.fn(() => true),
   };
 
   let recordedPlan: string[] = [];
@@ -660,5 +667,102 @@ describe('Deterministic Guardrails & Tool Interceptor', () => {
     expect(existingEditProp.canvasChangeSummary).toHaveLength(2);
     // Original canvas in state stays untouched until user approves!
     expect(existingCanvas.nodes).toHaveLength(originalNodeCount);
+  });
+
+  it('moves allowlisted emails to 30-day Email Trash via delete_email while blocking non-allowlisted emails', async () => {
+    const { ctx } = createMockToolContext();
+
+    // Blocked promotional email cannot be deleted by the agent
+    const blockedRes = await executeAgentToolWithGuardrails(
+      'delete_email',
+      { emailId: 'gmail-msg-blocked-demo' },
+      ctx
+    );
+    expect(blockedRes.ok).toBe(false);
+    expect(blockedRes.status).toBe('blocked');
+    expect(ctx.executors.deleteEmail).not.toHaveBeenCalled();
+
+    // Allowlisted email succeeds and disappears from same-turn list_emails
+    const listBefore = await executeAgentToolWithGuardrails('list_emails', {}, ctx);
+    const allowedBefore = listBefore.result.emails as Array<{ id: string; subject: string }>;
+    expect(allowedBefore.length).toBeGreaterThanOrEqual(2);
+    const targetEmail = allowedBefore[0];
+
+    const delRes = await executeAgentToolWithGuardrails(
+      'delete_email',
+      { emailId: targetEmail.id, reason: 'Already converted to task' },
+      ctx
+    );
+    expect(delRes.ok).toBe(true);
+    expect(delRes.result.trashedCount).toBe(1);
+    expect(ctx.executors.deleteEmail).toHaveBeenCalledWith(targetEmail.id);
+    expect(ctx.createdItems.some((c) => c.type === 'email' && c.id === targetEmail.id && c.action === 'trashed')).toBe(true);
+
+    const listAfter = await executeAgentToolWithGuardrails('list_emails', { query: '' }, ctx);
+    const allowedAfter = listAfter.result.emails as Array<{ id: string }>;
+    expect(allowedAfter.some((e) => e.id === targetEmail.id)).toBe(false);
+  });
+
+  it('auto-purges trashed emails after 30 days while retaining recent ones with accurate day countdown', () => {
+    const nowMs = new Date('2026-12-06T12:00:00Z').getTime();
+    const baseEmail = createInitialWorkspaceState().gmailMessages[0];
+
+    const trashed: TrashedGmailMessage[] = [
+      {
+        ...baseEmail,
+        id: 'em-recent',
+        trashedAt: new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString(), // 5 days ago
+        trashedBy: 'user',
+      },
+      {
+        ...baseEmail,
+        id: 'em-expired',
+        trashedAt: new Date(nowMs - 31 * 24 * 60 * 60 * 1000).toISOString(), // 31 days ago
+        trashedBy: 'agent',
+      },
+    ];
+
+    const { remaining, purgedCount } = purgeExpiredTrashedEmails(trashed, nowMs);
+    expect(purgedCount).toBe(1);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].id).toBe('em-recent');
+    expect(getDaysRemainingInEmailTrash(remaining[0].trashedAt, nowMs)).toBe(25);
+  });
+
+  it('caps page autosaves at 5 (overwriting oldest) while preserving all manual and agent saves', () => {
+    let history: PageVersionSnapshot[] = [];
+    const makeSnap = (
+      id: string,
+      reason: PageVersionSnapshot['reason'],
+      minute: number
+    ): PageVersionSnapshot => ({
+      id,
+      pageId: 'page-1',
+      timestamp: `2026-12-06T10:${String(minute).padStart(2, '0')}:00.000Z`,
+      reason,
+      summary: id,
+      title: 'Test Page',
+      blocks: [],
+    });
+
+    // Add 1 manual save, 1 agent save, and 7 autosaves
+    history = appendPageSaveSnapshot(history, makeSnap('manual-1', 'manual_snapshot', 1));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-1', 'autosave', 2));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-2', 'autosave', 3));
+    history = appendPageSaveSnapshot(history, makeSnap('agent-1', 'agent_edit', 4));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-3', 'autosave', 5));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-4', 'autosave', 6));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-5', 'autosave', 7));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-6', 'autosave', 8));
+    history = appendPageSaveSnapshot(history, makeSnap('auto-7', 'autosave', 9));
+
+    const autosaves = history.filter((s) => s.reason === 'autosave');
+    expect(autosaves).toHaveLength(MAX_PAGE_AUTOSAVES);
+    expect(autosaves.map((s) => s.id)).toEqual(['auto-7', 'auto-6', 'auto-5', 'auto-4', 'auto-3']);
+
+    // Manual and agent saves are untouched
+    expect(history.some((s) => s.id === 'manual-1')).toBe(true);
+    expect(history.some((s) => s.id === 'agent-1')).toBe(true);
+    expect(history).toHaveLength(7);
   });
 });

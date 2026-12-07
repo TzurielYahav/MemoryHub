@@ -100,6 +100,7 @@ export interface AgentToolExecutors {
     targetProjectId: string;
     targetFolderId: string | null;
   }) => boolean;
+  deleteEmail?: (emailId: string) => boolean;
 }
 
 export interface ToolSchemaDef {
@@ -373,6 +374,31 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
         emailId: { type: 'string', description: 'ID of the allowed email to read.' },
       },
       required: ['emailId'],
+    },
+  },
+  {
+    name: 'delete_email',
+    phase: 'tool_write',
+    parallelSafe: false,
+    description:
+      'Move one or more allowlisted emails from Memory Hub\'s local Emails list into Memory Hub\'s 30-day Email Trash list (automatically purged after 30 days, restorable anytime before then). Never deletes or modifies anything in the user\'s real Gmail account. Call list_emails first to get exact emailIds.',
+    parameters: {
+      type: 'object',
+      properties: {
+        emailId: {
+          type: 'string',
+          description: 'Single emailId to move to Memory Hub Email Trash.',
+        },
+        emailIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of emailIds to move to Memory Hub Email Trash in one call.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional short reason (e.g., "Already triaged into task").',
+        },
+      },
     },
   },
   {
@@ -942,7 +968,6 @@ export async function executeAgentToolWithGuardrails(
           .map((p) => ({
             id: p.id,
             name: p.name,
-            icon: p.icon,
             description: p.description,
             color: p.color,
             counts: {
@@ -1663,6 +1688,103 @@ export async function executeAgentToolWithGuardrails(
             receivedAt: email.receivedAt,
             labels: email.labels,
             bodyText: email.bodyText.slice(0, 6000),
+          },
+        };
+      }
+
+      case 'delete_email': {
+        if (!executors.deleteEmail) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Email trash executor unavailable',
+            result: { ok: false, error: 'Deleting emails from the list is not available in this context.' },
+          };
+        }
+
+        const requestedIds = new Set<string>();
+        if (args.emailId) requestedIds.add(String(args.emailId).trim());
+        if (Array.isArray(args.emailIds)) {
+          for (const rawId of args.emailIds) {
+            const clean = String(rawId || '').trim();
+            if (clean) requestedIds.add(clean);
+          }
+        }
+
+        if (requestedIds.size === 0) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'No emailId provided',
+            result: {
+              ok: false,
+              error: 'Provide emailId or emailIds to move to Email Trash.',
+              recoveryHint: 'Call list_emails first to get exact emailIds.',
+            },
+          };
+        }
+
+        const trashed: Array<{ id: string; subject: string }> = [];
+        const notFoundOrBlocked: string[] = [];
+
+        for (const id of requestedIds) {
+          const email = state.gmailMessages.find(
+            (em) =>
+              em.id === id &&
+              isEmailAllowedByPolicy(
+                em,
+                state.settings.gmailAllowlist.allowedLabels,
+                state.settings.gmailAllowlist.allowedSenders
+              )
+          );
+          if (!email) {
+            notFoundOrBlocked.push(id);
+            continue;
+          }
+          executors.deleteEmail(email.id);
+          // Mutate turn-local workingState so subsequent list_emails calls reflect the removal
+          const idx = state.gmailMessages.findIndex((em) => em.id === email.id);
+          if (idx >= 0) state.gmailMessages.splice(idx, 1);
+
+          trashed.push({ id: email.id, subject: email.subject });
+          createdItems.push({
+            type: 'email',
+            id: email.id,
+            title: email.subject,
+            action: 'trashed',
+          });
+        }
+
+        if (trashed.length === 0) {
+          return {
+            ok: false,
+            phase: 'guardrail',
+            status: 'blocked',
+            logSummary: 'Email not found or blocked by allowlist',
+            result: {
+              ok: false,
+              error: `None of the requested email IDs (${notFoundOrBlocked.join(', ')}) were found in the allowlisted email list.`,
+              recoveryHint: 'Call list_emails to view currently visible allowlisted emails.',
+            },
+          };
+        }
+
+        return {
+          ok: true,
+          phase: 'tool_write',
+          status: 'done',
+          logSummary:
+            trashed.length === 1
+              ? `Moved email "${trashed[0].subject}" to 30-day Trash`
+              : `Moved ${trashed.length} emails to 30-day Trash`,
+          result: {
+            ok: true,
+            trashedCount: trashed.length,
+            trashedEmails: trashed,
+            notFoundOrBlocked: notFoundOrBlocked.length > 0 ? notFoundOrBlocked : undefined,
+            note: 'Moved to Memory Hub Email Trash (auto-deleted after 30 days; restorable anytime before then). Your real Gmail account was NOT modified.',
           },
         };
       }

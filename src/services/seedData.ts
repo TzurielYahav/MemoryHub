@@ -810,36 +810,41 @@ export function createInitialWorkspaceState(): WorkspaceState {
         gmailWebUrl: 'https://mail.google.com/mail/u/0/#inbox/gmail-msg-blocked-demo',
       },
     ],
+    trashedGmailMessages: [],
     routines: [
       {
         id: 'routine-morning-brief',
-        name: 'Morning Email Triage & Daily Task Extraction (08:00)',
+        name: 'Morning Email Triage & Daily Task Extraction',
         instruction:
-          'Every morning at 08:00, check allowed emails with label "Work" or "Projects", extract action items into tasks, and propose summary updates to the Architecture page for review.',
+          'Check allowed emails with label "Work" or "Projects", extract action items into tasks, and propose summary updates to the Architecture page for review.',
         targetProjectId: 'proj-product-2026',
         enabled: true,
-        triggerType: 'both',
-        scheduleTime: '08:00',
         scheduleFrequency: 'daily',
-        emailFilterLabel: 'Work',
-        emailFilterSender: '',
+        scheduleTime: '08:00',
+        missedRunPolicy: 'catch_up_once',
+        notifyOnComplete: true,
+        scheduleUpdatedAt: isoNow,
         lastRunAt: new Date(now.getTime() - 3600 * 1000 * 4).toISOString(),
+        lastRunStatus: 'success',
         lastSlotClaimed: `routine-morning-brief_${todayStr}_08:00`,
         createdAt: isoNow,
         updatedAt: isoNow,
       },
       {
-        id: 'routine-hebrew-eod',
-        name: 'סיכום יומי ובדיקת משימות פתוחות (18:00)',
+        id: 'routine-weekly-review',
+        name: 'Weekly Open Tasks & Roadmap Review',
         instruction:
-          'בכל ערב בשעה 18:00, בדוק אילו משימות בפרויקט פיתוח ומחקר לא הושלמו היום, והצע עדכון לדף תוכנית העבודה בתיבת האישורים.',
-        targetProjectId: 'proj-hebrew-ops',
+          'Review all open and overdue tasks across allowed projects, summarize progress, and propose updates to the project roadmap page in Review Inbox.',
+        targetProjectId: null,
         enabled: true,
-        triggerType: 'schedule',
-        scheduleTime: '18:00',
-        scheduleFrequency: 'daily',
+        scheduleFrequency: 'weekly',
+        scheduleDayOfWeek: 0,
+        scheduleTime: '09:30',
+        missedRunPolicy: 'catch_up_once',
+        notifyOnComplete: true,
+        scheduleUpdatedAt: isoNow,
         lastRunAt: new Date(now.getTime() - 3600 * 1000 * 22).toISOString(),
-        lastSlotClaimed: `routine-hebrew-eod_${yesterday}_18:00`,
+        lastRunStatus: 'success',
         createdAt: isoNow,
         updatedAt: isoNow,
       },
@@ -942,6 +947,97 @@ export function createInitialWorkspaceState(): WorkspaceState {
       },
       androidWidgetSettings: {
         selectedTaskListIds: ['list-main-product', 'list-hebrew-ops'],
+        widgetTheme: 'system',
+      },
+    },
+  };
+}
+
+/**
+ * Clean, empty workspace state for newly installed apps (zero demo/placeholder items).
+ */
+export function createEmptyWorkspaceState(): WorkspaceState {
+  const now = new Date();
+  const isoNow = now.toISOString();
+  const todayStr = isoNow.slice(0, 10);
+  const isAndroid =
+    typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent || '');
+
+  return {
+    projects: [],
+    subfolders: [],
+    taskLists: [],
+    tags: [],
+    tasks: [],
+    pages: [],
+    files: [],
+    canvases: [],
+    meetings: [],
+    calendarEvents: [],
+    gmailMessages: [],
+    trashedGmailMessages: [],
+    conversations: [],
+    editProposals: [],
+    routines: [],
+    routineClaims: [],
+    routineLogs: [],
+    agentMemories: [],
+    usageStats: {
+      dateKey: todayStr,
+      readsToday: 0,
+      writesToday: 0,
+      pendingBatchWrites: 0,
+      estimatedBytesUsed: 0,
+      readLimit: 50000,
+      writeLimit: 20000,
+      storageLimitBytes: 1073741824,
+      lastSyncedAt: '',
+      syncState: 'synced',
+    },
+    settings: {
+      language: 'en',
+      theme: 'light',
+      deviceId: isAndroid ? 'android-device' : 'win-desktop-primary',
+      deviceName: isAndroid ? 'Android Phone' : 'Windows Desktop',
+      platform: isAndroid ? 'android' : 'windows',
+      selectedProvider: 'gemini',
+      selectedModelId: 'gemini-4-hydrogen',
+      transcriptionProvider: 'gemini_audio',
+      semanticSearchEnabled: true,
+      apiKeys: {
+        gemini: '',
+        claude: '',
+        openai: '',
+        elevenlabs: '',
+        groq: '',
+      },
+      googleAccount: {
+        connected: false,
+        email: '',
+        displayName: '',
+        clientId: '',
+        accessToken: '',
+        driveFolderName: 'MemoryHub',
+      },
+      gmailAllowlist: {
+        allowedLabels: [],
+        allowedSenders: [],
+      },
+      audioRetention: 'keep_forever',
+      firebaseConfig: {
+        enabled: false,
+        projectId: '',
+        apiKey: '',
+        appId: '',
+      },
+      windowsSettings: {
+        minimizeToTray: true,
+        launchAtStartup: false,
+        shortcutQuickTask: 'Ctrl+Shift+Space',
+        shortcutOpenAgent: 'Ctrl+Shift+A',
+      },
+      androidWidgetSettings: {
+        selectedTaskListIds: [],
         widgetTheme: 'system',
       },
     },

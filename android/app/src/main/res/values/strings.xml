@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Memory Hub</string>
+    <string name="title_activity_main">Memory Hub</string>
+    <string name="package_name">com.personal.memoryhub</string>
+    <string name="custom_url_scheme">com.personal.memoryhub</string>
+</resources>

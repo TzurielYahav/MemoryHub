@@ -1,10 +1,17 @@
-import { describe, it, expect } from 'vitest';
-import { extractGoogleClientId, GOOGLE_SCOPES } from '../googleAuthService';
+import { describe, it, expect, vi } from 'vitest';
+import {
+  extractGoogleClientId,
+  extractGoogleOAuthCredentials,
+  GOOGLE_SCOPES,
+  isGoogleTokenExpiredOrExpiringSoon,
+  refreshGoogleAccessToken,
+} from '../googleAuthService';
 import { dataUrlToBlob, blobToDataUrl } from '../googleDriveService';
 import { hydrateFromFirestore, sanitizePayloadForFirestore } from '../firestoreSyncService';
 import { buildGmailAllowlistQuery } from '../googleWorkspaceService';
 import { AGENT_TOOL_DEFINITIONS, buildAllowedWorkspaceContext } from '../aiAgentService';
 import { createInitialWorkspaceState } from '../seedData';
+import { stripLegacySeedPlaceholders } from '../syncEngine';
 
 describe('Google Authentication & Scopes', () => {
   it('includes required Drive, Calendar, and Gmail scopes according to PRD', () => {
@@ -177,5 +184,94 @@ describe('Custom AI Agent Context Privacy & Tools', () => {
     expect(toolNames).toContain('create_event');
     expect(toolNames).toContain('edit_event');
     expect(toolNames).toContain('save_memory');
+  });
+});
+
+describe('Persistent Google OAuth Auto-Refresh', () => {
+  it('extracts both clientId and clientSecret from pasted Google OAuth JSON', () => {
+    const oauthJson = JSON.stringify({
+      web: {
+        client_id: '999-demo.apps.googleusercontent.com',
+        client_secret: 'GOCSPX-demoSecret123',
+      },
+    });
+    expect(extractGoogleOAuthCredentials(oauthJson)).toEqual({
+      clientId: '999-demo.apps.googleusercontent.com',
+      clientSecret: 'GOCSPX-demoSecret123',
+    });
+  });
+
+  it('detects tokens within 5 minutes of expiration', () => {
+    expect(isGoogleTokenExpiredOrExpiringSoon(Date.now() + 2 * 60 * 1000)).toBe(true);
+    expect(isGoogleTokenExpiredOrExpiringSoon(Date.now() - 1000)).toBe(true);
+    expect(isGoogleTokenExpiredOrExpiringSoon(Date.now() + 30 * 60 * 1000)).toBe(false);
+  });
+
+  it('exchanges a stored refresh_token for a fresh access_token without user interaction', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        access_token: 'ya29.fresh_access_token',
+        expires_in: 3600,
+        scope: 'openid email',
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const res = await refreshGoogleAccessToken({
+        clientId: '999-demo.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-demoSecret123',
+        refreshToken: '1//0g_saved_refresh_token',
+      });
+      expect(res.success).toBe(true);
+      expect(res.accessToken).toBe('ya29.fresh_access_token');
+      expect(res.refreshToken).toBe('1//0g_saved_refresh_token');
+      expect(res.tokenExpiresAt).toBeGreaterThan(Date.now() + 3000 * 1000);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://oauth2.googleapis.com/token',
+        expect.objectContaining({ method: 'POST' })
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Legacy Seed Placeholder Cleanup', () => {
+  it('removes all legacy demo projects and placeholder items while preserving real user tasks', () => {
+    const legacyState = createInitialWorkspaceState();
+    const userTask = {
+      ...legacyState.tasks[0],
+      id: 'task-1796598000000',
+      projectId: 'proj-product-2026',
+      folderId: 'folder-specs-sync',
+      taskListId: 'list-main-product',
+      title: 'My real user task',
+      tagIds: ['tag-urgent', 'tag-custom-1'],
+    };
+    const userProject = {
+      ...legacyState.projects[0],
+      id: 'proj-1796598000001',
+      name: 'My Real Project',
+    };
+    legacyState.tasks.push(userTask);
+    legacyState.projects.push(userProject);
+
+    const { cleaned, changed } = stripLegacySeedPlaceholders(legacyState);
+    expect(changed).toBe(true);
+    expect(cleaned.projects.map((p) => p.id)).toEqual(['proj-1796598000001']);
+    expect(cleaned.subfolders).toHaveLength(0);
+    expect(cleaned.pages).toHaveLength(0);
+    expect(cleaned.files).toHaveLength(0);
+    expect(cleaned.canvases).toHaveLength(0);
+    expect(cleaned.meetings).toHaveLength(0);
+    expect(cleaned.conversations).toHaveLength(0);
+    expect(cleaned.routines).toHaveLength(0);
+    expect(cleaned.tasks).toHaveLength(1);
+    expect(cleaned.tasks[0].id).toBe('task-1796598000000');
+    expect(cleaned.tasks[0].projectId).toBe('');
+    expect(cleaned.tasks[0].folderId).toBeNull();
+    expect(cleaned.tasks[0].tagIds).toEqual(['tag-custom-1']);
   });
 });

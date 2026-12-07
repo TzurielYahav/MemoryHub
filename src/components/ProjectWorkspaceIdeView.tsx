@@ -24,7 +24,6 @@ import {
   FolderPlus,
   Upload,
   CheckSquare,
-  FolderTree,
   MoreHorizontal,
   GripVertical,
   PanelLeftClose,
@@ -44,6 +43,7 @@ interface ProjectWorkspaceIdeViewProps {
   project: Project;
   isMainSidebarCollapsed?: boolean;
   onShowMainSidebar?: () => void;
+  onOpenNewProjectModal?: () => void;
 }
 
 interface FolderMenuState {
@@ -81,9 +81,11 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
   project,
   isMainSidebarCollapsed = false,
   onShowMainSidebar,
+  onOpenNewProjectModal,
 }) => {
   const {
     state,
+    setSelectedProjectId,
     selectedFolderId,
     setSelectedFolderId,
     activeProjectFile,
@@ -126,7 +128,14 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
   const [showAddTaskDetails, setShowAddTaskDetails] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [isTasksSectionCollapsed, setIsTasksSectionCollapsed] = useState(false);
-  const [isProjectSidebarCollapsed, setIsProjectSidebarCollapsed] = useState(false);
+  const [isProjectSidebarCollapsed, setIsProjectSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
+
+  const activeProjects = useMemo(
+    () => state.projects.filter((p) => !p.isDeleted),
+    [state.projects]
+  );
 
   // ============================================================================
   // LEFT BOTTOM: IDE FOLDER & FILE TREE STATE
@@ -324,7 +333,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     if (!newTaskTitle.trim()) return;
     createTask({
       projectId: project.id,
-      folderId: selectedFolderId,
+      folderId: null,
       title: newTaskTitle.trim(),
       priority: newTaskPriority,
       dueDate: newTaskDueDate || undefined,
@@ -440,6 +449,9 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     if (type === 'meeting') setSelectedMeetingId(id);
     if (type === 'file') setSelectedFileId(id);
     setActiveProjectFile({ type, id, folderId });
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setIsProjectSidebarCollapsed(true);
+    }
   };
 
   // ============================================================================
@@ -1026,7 +1038,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             <button
               type="button"
               onClick={onShowMainSidebar}
-              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+              className="hidden md:inline-flex p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
               title="Show Main Navigation Sidebar"
             >
               <PanelLeftOpen className="w-4 h-4 text-indigo-600" />
@@ -1035,7 +1047,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
           <button
             type="button"
             onClick={() => setIsProjectSidebarCollapsed((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition shrink-0 ${
+            className={`p-1.5 rounded-xl border transition shrink-0 ${
               isProjectSidebarCollapsed
                 ? 'border-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
                 : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1043,22 +1055,15 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             title={
               isProjectSidebarCollapsed
                 ? 'Show Project Sidebar (Tasks & Files)'
-                : 'Collapse Project Sidebar for more space'
+                : 'Hide Project Sidebar'
             }
           >
             {isProjectSidebarCollapsed ? (
-              <>
-                <PanelLeftOpen className="w-3.5 h-3.5" />
-                <span>Show Sidebar</span>
-              </>
+              <PanelLeftOpen className="w-4 h-4" />
             ) : (
-              <>
-                <PanelLeftClose className="w-3.5 h-3.5" />
-                <span>Hide Sidebar</span>
-              </>
+              <PanelLeftClose className="w-4 h-4" />
             )}
           </button>
-          <span className="text-xl shrink-0">{project.icon}</span>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2
@@ -1128,95 +1133,173 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
           - Right Column (lg:col-span-8 xl:col-span-9):
               Big File Display View (independently scrollable)
          ======================================================================= */}
-      <div className="flex-1 min-h-0 p-4">
-      <div
-        className={`grid grid-cols-1 lg:grid-cols-12 gap-4 items-start lg:items-stretch h-full mx-auto ${
-          isProjectSidebarCollapsed ? 'w-full' : 'max-w-[1600px]'
-        }`}
-      >
-        {/* LEFT COLUMN: TASKS LIST (TOP) + FOLDERS & FILES TREE (BOTTOM) — UNSCROLLABLE */}
+      <div className="flex-1 min-h-0 p-3 sm:p-4 relative">
+      {/* Mobile Slide-Over Backdrop for Project Sidebar (matches App sidebar) */}
+      {!isProjectSidebarCollapsed && (
+        <div
+          onClick={() => setIsProjectSidebarCollapsed(true)}
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] lg:hidden"
+        />
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start lg:items-stretch h-full w-full mx-auto">
+        {/* PROJECT SIDEBAR (slide-over app-style drawer on mobile, docked left column on lg+):
+            1) Project Selection, 2) Tasks of current project, 3) Folder & File Tree */}
         {!isProjectSidebarCollapsed && (
-          <div
+          <aside
             style={{ overflowAnchor: 'none' }}
-            className="lg:col-span-4 xl:col-span-3 flex flex-col gap-3 lg:h-full lg:overflow-hidden"
+            className="fixed inset-y-0 start-0 z-50 lg:static lg:z-auto w-72 lg:w-auto max-w-[85vw] lg:col-span-4 xl:col-span-3 bg-white dark:bg-slate-900 lg:bg-transparent lg:dark:bg-transparent border-e border-slate-200 dark:border-slate-800 lg:border-e-0 shadow-2xl lg:shadow-none pt-safe pb-safe p-3.5 lg:p-0 flex flex-col gap-3 overflow-y-auto lg:h-full lg:overflow-hidden"
           >
           {/* -------------------------------------------------------------------
-              1. TOP PANEL: PROJECT TASK LIST
+              0. TOP PANEL: PROJECT SELECTION (styled like App sidebar)
+             ------------------------------------------------------------------- */}
+          <div className="bg-white dark:bg-slate-900 lg:rounded-2xl lg:border border-slate-200 dark:border-slate-800 lg:shadow-2xs pb-2.5 lg:p-3 border-b lg:border-b space-y-2 shrink-0">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                {t.nav.projects}
+              </span>
+              <div className="flex items-center gap-1">
+                {onOpenNewProjectModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                        setIsProjectSidebarCollapsed(true);
+                      }
+                      onOpenNewProjectModal();
+                    }}
+                    className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition"
+                    title={t.nav.newProject}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsProjectSidebarCollapsed(true)}
+                  className="lg:hidden p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 transition"
+                  title="Close sidebar"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="space-y-0.5 max-h-36 overflow-y-auto">
+              {activeProjects.map((proj) => {
+                const isSelected = proj.id === project.id;
+                return (
+                  <button
+                    key={proj.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedProjectId(proj.id);
+                      setSelectedFolderId(null);
+                      setActiveProjectFile(null);
+                    }}
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs transition ${
+                      isSelected
+                        ? 'bg-indigo-600 text-white font-semibold shadow-2xs'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span
+                      dir={detectTextDirection(proj.name)}
+                      className="truncate"
+                    >
+                      {proj.name}
+                    </span>
+                    {proj.excludeFromAgent && (
+                      <Lock
+                        className={`w-3 h-3 shrink-0 ${
+                          isSelected ? 'text-indigo-200' : 'text-amber-500'
+                        }`}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* -------------------------------------------------------------------
+              1. MIDDLE PANEL: PROJECT TASK LIST
              ------------------------------------------------------------------- */}
           <div
             className={`bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs flex flex-col overflow-hidden shrink-0 ${
-              isTasksSectionCollapsed ? '' : 'lg:max-h-[42%]'
+              isTasksSectionCollapsed ? '' : 'lg:max-h-[34%]'
             }`}
           >
             {/* Tasks Panel Header */}
-            <div className="px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div className="px-3 py-2 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex flex-col gap-1.5">
               <button
                 type="button"
                 onClick={() => setIsTasksSectionCollapsed((v) => !v)}
-                className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200"
+                className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 min-w-0"
               >
                 {isTasksSectionCollapsed ? (
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 )}
-                <CheckSquare className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Project Tasks</span>
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold">
+                <CheckSquare className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span className="truncate">Project Tasks</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold shrink-0">
                   {openTasksCount}
                 </span>
               </button>
 
               {/* Filter Pills */}
-              <div className="flex items-center gap-1 text-[10px] font-semibold">
-                {(
-                  [
-                    { id: 'open', label: 'Open' },
-                    { id: 'today', label: 'Today' },
-                    { id: 'completed', label: 'Done' },
-                    { id: 'all', label: 'All' },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setTaskFilter(f.id)}
-                    className={`px-1.5 py-0.5 rounded transition ${
-                      taskFilter === f.id
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-700'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
+              {!isTasksSectionCollapsed && (
+                <div className="flex items-center gap-1 text-[10px] font-semibold flex-wrap">
+                  {(
+                    [
+                      { id: 'open', label: 'Open' },
+                      { id: 'today', label: 'Today' },
+                      { id: 'completed', label: 'Done' },
+                      { id: 'all', label: 'All' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setTaskFilter(f.id)}
+                      className={`px-2 py-0.5 rounded transition ${
+                        taskFilter === f.id
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {!isTasksSectionCollapsed && (
-              <div className="p-3 flex flex-col gap-2.5 min-h-0 flex-1 overflow-hidden">
+              <div className="p-2.5 flex flex-col gap-2 min-h-0 flex-1 overflow-hidden">
                 {/* Quick Add Task Form */}
-                <form onSubmit={handleQuickAddTask} className="space-y-1.5 shrink-0">
-                  <div className="flex items-center gap-1.5">
+                <form onSubmit={handleQuickAddTask} className="space-y-1.5 shrink-0 min-w-0">
+                  <div className="flex items-center gap-1 min-w-0">
                     <input
                       type="text"
                       dir={detectTextDirection(newTaskTitle)}
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
-                      placeholder="+ Add task to project..."
-                      className="flex-1 text-xs px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/90 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      placeholder="+ Add task..."
+                      className="flex-1 min-w-0 w-0 text-xs px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/90 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <button
                       type="button"
                       onClick={() => setShowAddTaskDetails((v) => !v)}
-                      className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
                       title="Set due date & priority"
                     >
                       <MoreHorizontal className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="submit"
-                      className="p-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition"
+                      className="p-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition shrink-0"
                       title="Add Task"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -1224,17 +1307,17 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                   </div>
 
                   {showAddTaskDetails && (
-                    <div className="flex items-center gap-1.5 pt-1 text-[11px]">
+                    <div className="flex items-center gap-1.5 pt-1 text-[11px] min-w-0">
                       <input
                         type="date"
                         value={newTaskDueDate}
                         onChange={(e) => setNewTaskDueDate(e.target.value)}
-                        className="flex-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                        className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                       />
                       <select
                         value={newTaskPriority}
                         onChange={(e) => setNewTaskPriority(e.target.value as PriorityLevel)}
-                        className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                        className="shrink-0 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                       >
                         <option value="high">High</option>
                         <option value="medium">Medium</option>
@@ -1396,40 +1479,6 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               2. BOTTOM PANEL (UNDER TASK LIST): IDE FOLDERS & FILES TREE
              ------------------------------------------------------------------- */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs flex flex-col overflow-hidden lg:flex-1 lg:min-h-0">
-            {/* Folder Explorer Header */}
-            <div
-              onContextMenu={(e) => openFolderActionMenu(e, null, `${project.name} (Root)`)}
-              className="px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between select-none shrink-0"
-            >
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                <FolderTree className="w-3.5 h-3.5 text-amber-500" />
-                <span>Files & Folders</span>
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold">
-                  {totalFilesCount}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={(e) => openFolderActionMenu(e, null, `${project.name} (Root)`)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold shadow-2xs transition"
-                  title="Add a new file (Page, Canvas, Meeting, Upload) or Subfolder"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>New</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsProjectSidebarCollapsed(true)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700 transition"
-                  title="Collapse Sidebar for more workspace room"
-                >
-                  <PanelLeftClose className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
             {/* IDE Tree Body */}
             <div className="p-2.5 space-y-1 flex-1 min-h-0 overflow-y-auto">
               {/* Root Project Folder Node */}
@@ -1471,7 +1520,6 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                   ) : (
                     <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   )}
-                  <span className="text-sm shrink-0">{project.icon}</span>
                   <span
                     dir={detectTextDirection(project.name)}
                     className="truncate font-semibold"
@@ -1503,7 +1551,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
               </p>
             </div>
           </div>
-          </div>
+          </aside>
         )}
 
         {/* =====================================================================

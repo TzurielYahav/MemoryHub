@@ -35,6 +35,7 @@ import {
   TaskList,
   TaskSourceType,
   TaskTag,
+  TrashedGmailMessage,
   WorkspaceFile,
   WorkspaceState,
 } from '../types/domain';
@@ -45,8 +46,11 @@ import {
   SyncMutation,
   resolvePageConflict,
   resolveTaskConflict,
+  purgeExpiredTrashedEmails,
+  appendPageSaveSnapshot,
+  serializePageContentForCompare,
 } from '../services/syncEngine';
-import { createInitialWorkspaceState } from '../services/seedData';
+import { createEmptyWorkspaceState } from '../services/seedData';
 import { AgentToolExecutors, LiveAgentProgress, runAgentTurn } from '../services/aiAgentService';
 import { maybeSummarizeConversationHistory } from '../services/agentMemoryService';
 import { transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
@@ -56,7 +60,12 @@ import {
   signInWithGoogleOAuth,
   validateGoogleAccessToken,
   revokeGoogleAccessToken,
+  refreshGoogleAccessToken,
+  isGoogleTokenExpiredOrExpiringSoon,
 } from '../services/googleAuthService';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Preferences } from '@capacitor/preferences';
 import {
   getOrCreateDriveFolder,
   uploadFileToDrive,
@@ -67,6 +76,7 @@ import {
   untrashFileInDrive,
   deleteFilePermanentlyFromDrive,
   testGoogleDriveConnection,
+  isPlaceholderDriveFileId,
 } from '../services/googleDriveService';
 import {
   DEFAULT_EVENT_COLOR_ID,
@@ -83,7 +93,15 @@ import {
   pushFullWorkspaceToFirestore,
   pullAllWorkspaceFromFirestore,
   subscribeToFirestoreSync,
+  tryClaimRoutineSlotInFirestore,
 } from '../services/firestoreSyncService';
+import {
+  buildRoutineExecutionPrompt,
+  evaluateAllDueRoutines,
+  formatLateDuration,
+  formatScheduledForLabel,
+  sendRoutineDesktopNotification,
+} from '../services/routineSchedulerService';
 
 export type ActiveNavSection =
   | 'home'
@@ -137,6 +155,12 @@ interface WorkspaceContextValue {
   setActiveProjectFile: (file: ActiveProjectFile | null) => void;
   quickCaptureMode: 'none' | 'task' | 'voice-agent' | 'text-agent';
   setQuickCaptureMode: (mode: 'none' | 'task' | 'voice-agent' | 'text-agent') => void;
+  quickCaptureLaunchedFromWidget: boolean;
+  setQuickCaptureLaunchedFromWidget: (val: boolean) => void;
+  focusedTaskId: string | null;
+  setFocusedTaskId: (id: string | null) => void;
+  agentAutoStartVoice: boolean;
+  setAgentAutoStartVoice: (val: boolean) => void;
   agentPromptDraft: string;
   setAgentPromptDraft: React.Dispatch<React.SetStateAction<string>>;
   agentPromptRefs: AgentPromptRef[];
@@ -191,10 +215,15 @@ interface WorkspaceContextValue {
   createTaskList: (projectId: string, name: string, showInAndroidWidget?: boolean) => TaskList;
   toggleTaskListWidgetVisibility: (taskListId: string) => void;
   createTag: (name: string, color: string) => TaskTag;
+  deleteTag: (id: string) => void;
 
   // Page & Block actions
   createPage: (projectId: string, folderId: string | null, title: string, icon?: string, initialBlocks?: PageBlock[], createdByAgent?: boolean) => PageDocument;
-  updatePage: (id: string, patch: Partial<PageDocument>, snapshotReason?: { reason: 'manual_snapshot' | 'agent_edit'; summary: string }) => void;
+  updatePage: (
+    id: string,
+    patch: Partial<PageDocument>,
+    snapshotReason?: { reason: 'autosave' | 'manual_snapshot' | 'agent_edit'; summary: string }
+  ) => void;
   restorePageVersion: (pageId: string, versionId: string) => void;
   deletePageToTrash: (id: string) => void;
 
@@ -290,15 +319,36 @@ interface WorkspaceContextValue {
     decision: 'accept_all' | 'accept_selected' | 'reject',
     selectedBlockIds?: string[]
   ) => void;
-  createAgentProposalForPage: (pageId: string, instruction: string) => void;
+  createAgentProposalForPage: (
+    pageId: string,
+    instruction: string,
+    options?: {
+      latestPageOverride?: PageDocument;
+      onProgress?: (progress: LiveAgentProgress) => void;
+      signal?: AbortSignal;
+    }
+  ) => Promise<{ ok: boolean; proposalCount: number; message: string }>;
 
   // Routines & Google Integrations
+  runningRoutineIds: string[];
   createRoutine: (routine: Omit<Routine, 'id' | 'createdAt' | 'updatedAt'>) => Routine;
   updateRoutine: (id: string, patch: Partial<Routine>) => void;
   deleteRoutine: (id: string) => void;
-  executeRoutineNow: (routineId: string, simulateLateMinutes?: number, simulateDeviceName?: string) => Promise<void>;
+  executeRoutineNow: (
+    routineId: string,
+    options?: {
+      triggerSource?: 'scheduled' | 'manual' | 'catch_up';
+      slotKey?: string;
+      scheduledFor?: string;
+      lateByMinutes?: number;
+    }
+  ) => Promise<RoutineRunLog | null>;
+  clearRoutineLogs: () => void;
   extractTaskFromGmailMessage: (emailId: string, targetProjectId: string) => Task | null;
-  deleteGmailMessage: (emailId: string) => void;
+  deleteGmailMessage: (emailId: string, trashedBy?: 'user' | 'agent') => boolean;
+  restoreTrashedGmailMessage: (emailId: string) => void;
+  permanentlyDeleteTrashedGmailMessage: (emailId: string) => void;
+  emptyGmailTrash: () => void;
   restoreDismissedGmailMessages: () => void;
   syncGmailMessages: (override?: {
     accessToken?: string;
@@ -329,6 +379,7 @@ interface WorkspaceContextValue {
   deleteCalendarEvent: (eventId: string) => Promise<{ success: boolean; error?: string }>;
 
   // Google & Cloud Sync Actions (Google Sign-In, Google Drive, Firestore)
+  ensureFreshGoogleAccessToken: (forceRefresh?: boolean) => Promise<string | null>;
   signInWithGoogle: (clientId?: string) => Promise<{
     success: boolean;
     email?: string;
@@ -437,6 +488,23 @@ function mergeWorkspaceWithRemote(
       audioDataUrl: winner.audioDataUrl || loc.audioDataUrl,
     })),
     routines: mergeItemsById(prev.routines, remote.routines),
+    routineClaims: remote.routineClaims
+      ? Array.from(
+          new Map(
+            [...prev.routineClaims, ...remote.routineClaims].map((c) => [c.slotKey, c])
+          ).values()
+        )
+      : prev.routineClaims,
+    routineLogs: remote.routineLogs
+      ? mergeItemsById(prev.routineLogs, remote.routineLogs).sort((a, b) =>
+          (b.executedAt || '').localeCompare(a.executedAt || '')
+        )
+      : prev.routineLogs,
+    editProposals: remote.editProposals
+      ? mergeItemsById(prev.editProposals, remote.editProposals).sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        )
+      : prev.editProposals,
     agentMemories: mergeItemsById(prev.agentMemories || [], remote.agentMemories),
   };
 }
@@ -459,22 +527,22 @@ function computeNextRecurrenceDate(currentDateStr: string | undefined, rule: Rec
 }
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<WorkspaceState>(() => createInitialWorkspaceState());
+  const [state, setState] = useState<WorkspaceState>(() => createEmptyWorkspaceState());
   const [isLoaded, setIsLoaded] = useState(false);
 
   const [activeNav, setActiveNav] = useState<ActiveNavSection>('home');
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>('proj-product-2026');
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>('overview');
-  const [selectedPageId, setSelectedPageId] = useState<string | null>('page-arch-overview');
-  const [selectedCanvasId, setSelectedCanvasId] = useState<string | null>('canvas-system-flow');
-  const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>('meeting-bilingual-sync');
-  const [selectedFileId, setSelectedFileId] = useState<string | null>('file-prd-architecture');
-  const [activeProjectFile, setActiveProjectFile] = useState<ActiveProjectFile | null>({
-    type: 'page',
-    id: 'page-arch-overview',
-  });
+  const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [selectedCanvasId, setSelectedCanvasId] = useState<string | null>(null);
+  const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [activeProjectFile, setActiveProjectFile] = useState<ActiveProjectFile | null>(null);
   const [quickCaptureMode, setQuickCaptureMode] = useState<'none' | 'task' | 'voice-agent' | 'text-agent'>('none');
+  const [quickCaptureLaunchedFromWidget, setQuickCaptureLaunchedFromWidget] = useState(false);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [agentAutoStartVoice, setAgentAutoStartVoice] = useState(false);
   const [agentPromptDraft, setAgentPromptDraft] = useState<string>(() => {
     try {
       return localStorage.getItem('memory_hub_agent_draft') || '';
@@ -511,7 +579,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const pendingMutationsRef = useRef<SyncMutation[]>([]);
   const debounceTimerRef = useRef<number | null>(null);
+  const localSaveTimerRef = useRef<number | null>(null);
   const didInitialCloudPullRef = useRef(false);
+  const stateRef = useRef<WorkspaceState>(state);
+  stateRef.current = state;
+
+  const [runningRoutineIds, setRunningRoutineIds] = useState<string[]>([]);
+  const runningRoutineIdsRef = useRef<Set<string>>(new Set());
+  const inFlightRoutineSlotsRef = useRef<Set<string>>(new Set());
+  const deleteGmailMessageRef = useRef<(emailId: string, trashedBy?: 'user' | 'agent') => boolean>(
+    () => false
+  );
 
   // Load initial state from IndexedDB & handle URL query params for Android Widget quick-entry overlays (FR-12.3 - FR-12.6)
   useEffect(() => {
@@ -523,10 +601,62 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const params = new URLSearchParams(window.location.search);
       const mode = params.get('mode');
-      if (mode === 'quick-task') setQuickCaptureMode('task');
-      if (mode === 'quick-voice') setQuickCaptureMode('voice-agent');
-      if (mode === 'quick-agent') setQuickCaptureMode('text-agent');
+      if (mode === 'quick-task') {
+        setQuickCaptureLaunchedFromWidget(true);
+        setQuickCaptureMode('task');
+      } else if (mode === 'quick-voice') {
+        setAgentSelectedConvId(null);
+        setAgentAutoStartVoice(true);
+        setActiveNav('agent');
+      } else if (mode === 'quick-agent') {
+        setAgentSelectedConvId(null);
+        setActiveNav('agent');
+      }
     });
+
+    // Reconcile any tasks checked off directly in the native Android home-screen widget
+    const syncWidgetCompletedTasks = async () => {
+      if (!Capacitor.isNativePlatform()) return;
+      try {
+        const { value } = await Preferences.get({ key: 'memoryhub_widget_completed_ids' });
+        if (!value) return;
+        const ids = JSON.parse(value) as string[];
+        if (!Array.isArray(ids) || ids.length === 0) return;
+        const idSet = new Set(ids);
+        const nowIso = new Date().toISOString();
+        setState((prev) => {
+          let changed = false;
+          const nextTasks = prev.tasks.map((task) => {
+            if (!idSet.has(task.id) || task.completed) return task;
+            changed = true;
+            const updated = {
+              ...task,
+              completed: true,
+              completedAt: nowIso,
+              updatedAt: nowIso,
+            };
+            queueSyncMutation('tasks', task.id, 'upsert', updated);
+            return updated;
+          });
+          return changed ? { ...prev, tasks: nextTasks } : prev;
+        });
+        await Preferences.remove({ key: 'memoryhub_widget_completed_ids' });
+      } catch {
+        // Ignore malformed preference
+      }
+    };
+
+    void syncWidgetCompletedTasks();
+    let widgetSyncHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) void syncWidgetCompletedTasks();
+      })
+        .then((h) => {
+          widgetSyncHandle = h;
+        })
+        .catch(() => {});
+    }
 
     // Listen for Electron global shortcut IPC events (FR-13.2)
     const win = window as unknown as {
@@ -544,6 +674,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     return () => {
       mounted = false;
+      widgetSyncHandle?.remove().catch(() => {});
     };
   }, []);
 
@@ -580,19 +711,26 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     if (!isLoaded) return;
 
-    // Immediately save to local IndexedDB for zero data loss (Section 9 Reliability)
-    saveWorkspaceToLocalDb(state).then((byteSize) => {
-      setState((prev) => {
-        if (Math.abs(prev.usageStats.estimatedBytesUsed - byteSize) < 512) return prev;
-        return {
-          ...prev,
-          usageStats: {
-            ...prev.usageStats,
-            estimatedBytesUsed: byteSize,
-          },
-        };
+    // Debounce local IndexedDB persistence (600ms) so fast typing never blocks the UI thread;
+    // flushed immediately on pagehide / visibilitychange below for zero data loss.
+    if (localSaveTimerRef.current) {
+      window.clearTimeout(localSaveTimerRef.current);
+    }
+    localSaveTimerRef.current = window.setTimeout(() => {
+      localSaveTimerRef.current = null;
+      saveWorkspaceToLocalDb(stateRef.current).then((byteSize) => {
+        setState((prev) => {
+          if (Math.abs(prev.usageStats.estimatedBytesUsed - byteSize) < 4096) return prev;
+          return {
+            ...prev,
+            usageStats: {
+              ...prev.usageStats,
+              estimatedBytesUsed: byteSize,
+            },
+          };
+        });
       });
-    });
+    }, 600);
 
     // Debounce cloud sync writes by 5 seconds (Section 6.4: no write per keystroke)
     if (debounceTimerRef.current) {
@@ -605,7 +743,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pendingMutationsRef.current = [];
 
         const dedupedCount = new Set(batch.map((b) => `${b.collection}:${b.docId}`)).size;
-        const fbConfig = state.settings.firebaseConfig;
+        const fbConfig = stateRef.current.settings.firebaseConfig;
         let pushSucceeded = false;
 
         if (fbConfig.enabled && fbConfig.projectId && fbConfig.apiKey) {
@@ -645,6 +783,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }, 5000);
     }
   }, [state, isLoaded]);
+
+  // Flush pending local IndexedDB save immediately on tab close or backgrounding
+  useEffect(() => {
+    if (!isLoaded) return;
+    const flushLocalSave = () => {
+      if (localSaveTimerRef.current) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+        void saveWorkspaceToLocalDb(stateRef.current);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushLocalSave();
+    };
+    window.addEventListener('beforeunload', flushLocalSave);
+    window.addEventListener('pagehide', flushLocalSave);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flushLocalSave);
+      window.removeEventListener('pagehide', flushLocalSave);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isLoaded]);
 
   // Initial cloud pull on startup when Firestore sync is already enabled & connected
   useEffect(() => {
@@ -771,7 +932,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         id: `proj-${Date.now()}`,
         name: name.trim() || 'Untitled Project',
         description,
-        icon: icon || '📁',
+        icon: icon || '',
         color: color || '#4F46E5',
         order: state.projects.length,
         isArchived: false,
@@ -821,13 +982,63 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteProjectToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('projects', id, 'delete', { isDeleted: true, deletedAt: now });
-      setState((prev) => ({
-        ...prev,
-        projects: prev.projects.map((p) =>
-          p.id === id ? { ...p, isDeleted: true, deletedAt: now, updatedAt: now } : p
-        ),
-      }));
+      const curr = stateRef.current;
+
+      // Trash any Drive-backed files belonging to this project
+      if (curr.settings.googleAccount.connected && curr.settings.googleAccount.accessToken) {
+        const token = curr.settings.googleAccount.accessToken;
+        curr.files
+          .filter((f) => !f.isDeleted && f.projectId === id && f.driveFileId)
+          .forEach((f) => {
+            trashFileInDrive(token, f.driveFileId!).catch((err) =>
+              console.warn('Failed to move project file to Drive trash:', err)
+            );
+          });
+      }
+
+      setState((prev) => {
+        const markProjectItems = <
+          T extends {
+            id: string;
+            projectId: string;
+            isDeleted: boolean;
+            deletedAt?: string;
+            updatedAt?: string;
+          }
+        >(
+          arr: T[],
+          collectionName: string
+        ): T[] =>
+          arr.map((item) => {
+            if (item.projectId !== id || item.isDeleted) return item;
+            const deletedItem = {
+              ...item,
+              isDeleted: true,
+              deletedAt: now,
+              ...(item.updatedAt !== undefined ? { updatedAt: now } : {}),
+            };
+            queueSyncMutation(collectionName, item.id, 'upsert', deletedItem);
+            return deletedItem;
+          });
+
+        const nextProjects = prev.projects.map((p) => {
+          if (p.id !== id) return p;
+          const deletedProj = { ...p, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('projects', id, 'upsert', deletedProj);
+          return deletedProj;
+        });
+
+        return {
+          ...prev,
+          projects: nextProjects,
+          subfolders: markProjectItems(prev.subfolders, 'subfolders'),
+          tasks: markProjectItems(prev.tasks, 'tasks'),
+          pages: markProjectItems(prev.pages, 'pages'),
+          files: markProjectItems(prev.files, 'files'),
+          canvases: markProjectItems(prev.canvases, 'canvases'),
+          meetings: markProjectItems(prev.meetings, 'meetings'),
+        };
+      });
       if (selectedProjectId === id) {
         setActiveNav('home');
       }
@@ -890,7 +1101,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...prev,
             tasks: prev.tasks.map((t) =>
               t.id === itemId
-                ? { ...t, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now }
+                ? { ...t, projectId: targetProjectId, folderId: null, updatedAt: now }
                 : t
             ),
           };
@@ -1263,6 +1474,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return tag;
   }, []);
 
+  const deleteTag = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      tags: prev.tags.filter((tg) => tg.id !== id),
+      tasks: prev.tasks.map((task) =>
+        task.tagIds.includes(id)
+          ? { ...task, tagIds: task.tagIds.filter((tid) => tid !== id) }
+          : task
+      ),
+    }));
+  }, []);
+
   const createPage = useCallback(
     (
       projectId: string,
@@ -1319,34 +1542,41 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     (
       id: string,
       patch: Partial<PageDocument>,
-      snapshotReason?: { reason: 'manual_snapshot' | 'agent_edit'; summary: string }
+      snapshotReason?: { reason: 'autosave' | 'manual_snapshot' | 'agent_edit'; summary: string }
     ) => {
       const now = new Date().toISOString();
-      queueSyncMutation('pages', id, 'upsert', patch);
+      let updatedPageForSync: PageDocument | null = null;
       setState((prev) => ({
         ...prev,
         pages: prev.pages.map((p) => {
           if (p.id !== id) return p;
-          const nextHistory = [...(p.versionHistory || [])];
+          const nextTitle = patch.title !== undefined ? patch.title : p.title;
+          const nextBlocks = patch.blocks !== undefined ? patch.blocks : p.blocks;
+          let nextHistory = [...(p.versionHistory || [])];
           if (snapshotReason) {
-            nextHistory.unshift({
-              id: `ver-${Date.now()}`,
+            nextHistory = appendPageSaveSnapshot(nextHistory, {
+              id: `ver-${snapshotReason.reason}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               pageId: p.id,
               timestamp: now,
               reason: snapshotReason.reason,
               summary: snapshotReason.summary,
-              title: p.title,
-              blocks: p.blocks,
+              title: nextTitle,
+              blocks: nextBlocks.map((b) => ({ ...b })),
             });
           }
-          return {
+          const updated: PageDocument = {
             ...p,
             ...patch,
             versionHistory: nextHistory,
             updatedAt: now,
           };
+          updatedPageForSync = updated;
+          return updated;
         }),
       }));
+      if (updatedPageForSync) {
+        queueSyncMutation('pages', id, 'upsert', updatedPageForSync);
+      }
     },
     [queueSyncMutation]
   );
@@ -1354,36 +1584,50 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const restorePageVersion = useCallback(
     (pageId: string, versionId: string) => {
       const now = new Date().toISOString();
+      let updatedPageForSync: PageDocument | null = null;
       setState((prev) => ({
         ...prev,
         pages: prev.pages.map((p) => {
           if (p.id !== pageId) return p;
           const snap = p.versionHistory.find((v) => v.id === versionId);
           if (!snap) return p;
-          return {
+
+          const currentSig = serializePageContentForCompare(p.title, p.blocks);
+          const snapSig = serializePageContentForCompare(snap.title, snap.blocks);
+          const latestSaved = p.versionHistory[0];
+          const latestSavedSig = latestSaved
+            ? serializePageContentForCompare(latestSaved.title, latestSaved.blocks)
+            : null;
+
+          const nextHistory =
+            currentSig !== snapSig && currentSig !== latestSavedSig
+              ? appendPageSaveSnapshot(p.versionHistory, {
+                  id: `ver-autosave-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  pageId: p.id,
+                  timestamp: now,
+                  reason: 'autosave',
+                  summary: 'Autosave before restore',
+                  title: p.title,
+                  blocks: p.blocks.map((b) => ({ ...b })),
+                })
+              : p.versionHistory;
+
+          const updated: PageDocument = {
             ...p,
             title: snap.title,
-            blocks: snap.blocks,
-            versionHistory: [
-              {
-                id: `ver-${Date.now()}`,
-                pageId: p.id,
-                timestamp: now,
-                reason: 'manual_snapshot',
-                summary: `Backed up state before restoring snapshot from ${new Date(
-                  snap.timestamp
-                ).toLocaleTimeString()}`,
-                title: p.title,
-                blocks: p.blocks,
-              },
-              ...p.versionHistory,
-            ],
+            blocks: snap.blocks.map((b) => ({ ...b })),
+            versionHistory: nextHistory,
             updatedAt: now,
           };
+          updatedPageForSync = updated;
+          return updated;
         }),
       }));
+      if (updatedPageForSync) {
+        queueSyncMutation('pages', pageId, 'upsert', updatedPageForSync);
+      }
     },
-    []
+    [queueSyncMutation]
   );
 
   const deletePageToTrash = useCallback(
@@ -1583,14 +1827,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (targetFile.dataUrl) {
         return { success: true };
       }
-      const token = state.settings.googleAccount.accessToken;
-      if (!state.settings.googleAccount.connected || !token) {
+      const token = await ensureFreshGoogleAccessTokenRef.current();
+      if (!stateRef.current.settings.googleAccount.connected || !token) {
         return {
           success: false,
           error: 'Sign in with Google in Settings to download this file from Google Drive.',
         };
       }
-      if (!targetFile.driveFileId || targetFile.driveFileId.startsWith('gdrive-')) {
+      if (!targetFile.driveFileId || isPlaceholderDriveFileId(targetFile.driveFileId)) {
         return { success: false, error: 'This file does not have a linked Google Drive ID.' };
       }
 
@@ -1636,11 +1880,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       // Also move the file to Google Drive Trash so it disappears from /MemoryHub immediately
       if (
-        targetFile?.driveFileId &&
+        !isPlaceholderDriveFileId(targetFile?.driveFileId) &&
         state.settings.googleAccount.connected &&
         state.settings.googleAccount.accessToken
       ) {
-        trashFileInDrive(state.settings.googleAccount.accessToken, targetFile.driveFileId).catch(
+        trashFileInDrive(state.settings.googleAccount.accessToken, targetFile!.driveFileId!).catch(
           (err) => console.warn('Failed to trash file in Google Drive:', err)
         );
       }
@@ -1816,7 +2060,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         taskSuggestions = result.taskSuggestions;
       } else {
         summary =
-          'Recorded while offline. Audio is safely saved on device and will be transcribed automatically when internet connection returns (FR-6.5).';
+          'Recorded while offline. Audio is saved on this device and will be transcribed automatically when internet returns.';
       }
 
       const meeting: MeetingNote = {
@@ -2322,7 +2566,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!trimmed) return;
       const now = new Date().toISOString();
 
-      const existingConv = state.conversations.find((c) => c.id === conversationId);
+      const existingConv = stateRef.current.conversations.find((c) => c.id === conversationId);
 
       const userMessage = {
         id: `msg-user-${Date.now()}`,
@@ -2331,20 +2575,38 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         timestamp: now,
       };
 
-      setState((prev) => ({
-        ...prev,
-        conversations: prev.conversations.map((c) =>
-          c.id === conversationId
-            ? {
-                ...c,
-                title: maybeAutoTitle(c.title, trimmed),
-                scopeProjectId,
-                messages: [...c.messages, userMessage],
-                updatedAt: now,
-              }
-            : c
-        ),
-      }));
+      setAgentSelectedConvId(conversationId);
+      setState((prev) => {
+        const hasConv = prev.conversations.some((c) => c.id === conversationId);
+        if (!hasConv) {
+          const createdConv: AgentConversation = {
+            id: conversationId,
+            title: maybeAutoTitle('New Chat', trimmed),
+            scopeProjectId,
+            messages: [userMessage],
+            createdAt: now,
+            updatedAt: now,
+          };
+          return {
+            ...prev,
+            conversations: [createdConv, ...prev.conversations],
+          };
+        }
+        return {
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.id === conversationId
+              ? {
+                  ...c,
+                  title: maybeAutoTitle(c.title, trimmed),
+                  scopeProjectId,
+                  messages: [...c.messages, userMessage],
+                  updatedAt: now,
+                }
+              : c
+          ),
+        };
+      });
 
       const abortController = new AbortController();
       agentAbortControllerRef.current = abortController;
@@ -2435,6 +2697,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
               return true;
             },
+            deleteEmail: (emailId) => deleteGmailMessageRef.current(emailId, 'agent'),
           },
           existingConv,
           (progress: LiveAgentProgress) => {
@@ -2561,22 +2824,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const deleteConversation = useCallback((conversationId: string) => {
-    const now = new Date().toISOString();
-    setState((prev) => {
-      const remaining = prev.conversations.filter((c) => c.id !== conversationId);
-      if (remaining.length === 0) {
-        const fresh: AgentConversation = {
-          id: `conv-${Date.now()}`,
-          title: 'New Conversation',
-          scopeProjectId: null,
-          messages: [],
-          createdAt: now,
-          updatedAt: now,
-        };
-        return { ...prev, conversations: [fresh] };
-      }
-      return { ...prev, conversations: remaining };
-    });
+    setState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.filter((c) => c.id !== conversationId),
+    }));
   }, []);
 
   const getAgentToolExecutors = useCallback((): AgentToolExecutors => {
@@ -2649,6 +2900,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
         return true;
       },
+      deleteEmail: (emailId) => deleteGmailMessageRef.current(emailId, 'agent'),
     };
   }, [
     state.tasks,
@@ -2718,28 +2970,46 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       if (newMessages.length === 0) return;
 
-      setState((prev) => ({
-        ...prev,
-        aiTokenUsage: accumulateTokenUsageState(
-          prev.aiTokenUsage,
-          turn.tokenUsage,
-          turn.modelUsed
-        ),
-        editProposals:
-          turn.editProposals && turn.editProposals.length > 0
-            ? [...turn.editProposals, ...prev.editProposals]
-            : prev.editProposals,
-        conversations: prev.conversations.map((c) =>
-          c.id === conversationId
-            ? {
-                ...c,
-                title: turn.userText ? maybeAutoTitle(c.title, turn.userText) : c.title,
-                messages: [...c.messages, ...newMessages],
+      setAgentSelectedConvId(conversationId);
+      setState((prev) => {
+        const hasConv = prev.conversations.some((c) => c.id === conversationId);
+        const nextConversations = hasConv
+          ? prev.conversations.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    title: turn.userText ? maybeAutoTitle(c.title, turn.userText) : c.title,
+                    messages: [...c.messages, ...newMessages],
+                    updatedAt: now,
+                  }
+                : c
+            )
+          : [
+              {
+                id: conversationId,
+                title: turn.userText ? maybeAutoTitle('New Chat', turn.userText) : 'Voice Chat',
+                scopeProjectId: null,
+                messages: newMessages,
+                createdAt: now,
                 updatedAt: now,
-              }
-            : c
-        ),
-      }));
+              },
+              ...prev.conversations,
+            ];
+
+        return {
+          ...prev,
+          aiTokenUsage: accumulateTokenUsageState(
+            prev.aiTokenUsage,
+            turn.tokenUsage,
+            turn.modelUsed
+          ),
+          editProposals:
+            turn.editProposals && turn.editProposals.length > 0
+              ? [...turn.editProposals, ...prev.editProposals]
+              : prev.editProposals,
+          conversations: nextConversations,
+        };
+      });
     },
     []
   );
@@ -2789,12 +3059,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const proposal = prev.editProposals.find((p) => p.id === proposalId);
         if (!proposal || proposal.status !== 'pending') return prev;
 
+        const markProposalStatus = (
+          status: AgentEditProposal['status']
+        ): AgentEditProposal[] =>
+          prev.editProposals.map((p) => {
+            if (p.id !== proposalId) return p;
+            const nextProp: AgentEditProposal = { ...p, status };
+            queueSyncMutation('edit_proposals', p.id, 'upsert', nextProp);
+            return nextProp;
+          });
+
         if (decision === 'reject') {
           return {
             ...prev,
-            editProposals: prev.editProposals.map((p) =>
-              p.id === proposalId ? { ...p, status: 'rejected' } : p
-            ),
+            editProposals: markProposalStatus('rejected'),
           };
         }
 
@@ -2818,9 +3096,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return {
               ...prev,
               canvases: [newCanvas, ...prev.canvases.filter((c) => c.id !== newCanvas.id)],
-              editProposals: prev.editProposals.map((p) =>
-                p.id === proposalId ? { ...p, status: 'accepted_all' } : p
-              ),
+              editProposals: markProposalStatus('accepted_all'),
             };
           }
 
@@ -2861,9 +3137,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return {
             ...prev,
             canvases: nextCanvases,
-            editProposals: prev.editProposals.map((p) =>
-              p.id === proposalId ? { ...p, status: 'accepted_all' } : p
-            ),
+            editProposals: markProposalStatus('accepted_all'),
           };
         }
 
@@ -2889,25 +3163,37 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   updatedAt: now,
                 }
             );
+          const finalNewBlocks: PageBlock[] =
+            acceptedBlocks.length > 0
+              ? acceptedBlocks
+              : [
+                  {
+                    id: `blk-${Date.now()}-1`,
+                    type: 'paragraph',
+                    content: '',
+                    dir: 'auto',
+                    updatedAt: now,
+                  },
+                ];
+          const finalNewTitle = proposal.proposedTitle || proposal.targetTitle || 'Untitled Page';
           const newPage: PageDocument = {
             id: proposal.targetId,
             projectId: proposal.projectId,
             folderId: proposal.folderId ?? null,
-            title: proposal.proposedTitle || proposal.targetTitle || 'Untitled Page',
+            title: finalNewTitle,
             icon: '✨',
-            blocks:
-              acceptedBlocks.length > 0
-                ? acceptedBlocks
-                : [
-                    {
-                      id: `blk-${Date.now()}-1`,
-                      type: 'paragraph',
-                      content: '',
-                      dir: 'auto',
-                      updatedAt: now,
-                    },
-                  ],
-            versionHistory: [],
+            blocks: finalNewBlocks,
+            versionHistory: [
+              {
+                id: `ver-agent-${Date.now()}`,
+                pageId: proposal.targetId,
+                timestamp: now,
+                reason: 'agent_edit',
+                summary: `Agent Save: ${proposal.summaryOfChanges}`,
+                title: finalNewTitle,
+                blocks: finalNewBlocks.map((b) => ({ ...b })),
+              },
+            ],
             createdByAgent: true,
             isDeleted: false,
             createdAt: now,
@@ -2917,13 +3203,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return {
             ...prev,
             pages: [newPage, ...prev.pages.filter((pg) => pg.id !== newPage.id)],
-            editProposals: prev.editProposals.map((p) =>
-              p.id === proposalId
-                ? {
-                    ...p,
-                    status: decision === 'accept_all' ? 'accepted_all' : 'accepted_partial',
-                  }
-                : p
+            editProposals: markProposalStatus(
+              decision === 'accept_all' ? 'accepted_all' : 'accepted_partial'
             ),
           };
         }
@@ -2933,16 +3214,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nextPages = prev.pages.map((page) => {
           if (page.id !== proposal.targetId) return page;
 
-          // Save full pre-edit snapshot in Version History (FR-7.12)
-          const snapshot = {
-            id: `ver-agent-${Date.now()}`,
-            pageId: page.id,
-            timestamp: now,
-            reason: 'agent_edit' as const,
-            summary: `Before applying AI Agent proposal: "${proposal.summaryOfChanges}"`,
-            title: page.title,
-            blocks: page.blocks.map((b) => ({ ...b })),
-          };
+          // Ensure pre-edit state is preserved as an autosave if it differs from the latest save
+          const preEditSig = serializePageContentForCompare(page.title, page.blocks);
+          const latestSaved = page.versionHistory?.[0];
+          const latestSavedSig = latestSaved
+            ? serializePageContentForCompare(latestSaved.title, latestSaved.blocks)
+            : null;
+
+          let nextHistory = [...(page.versionHistory || [])];
+          if (preEditSig !== latestSavedSig) {
+            nextHistory = appendPageSaveSnapshot(nextHistory, {
+              id: `ver-autosave-pre-agent-${Date.now()}`,
+              pageId: page.id,
+              timestamp: new Date(Date.now() - 1).toISOString(),
+              reason: 'autosave',
+              summary: 'Autosave before AI Agent edit',
+              title: page.title,
+              blocks: page.blocks.map((b) => ({ ...b })),
+            });
+          }
 
           const deletedIds = new Set(
             proposal.blockChanges
@@ -3012,11 +3302,23 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           }
 
+          const nextTitle = proposal.proposedTitle || page.title;
+          const agentAppliedSave = {
+            id: `ver-agent-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            pageId: page.id,
+            timestamp: now,
+            reason: 'agent_edit' as const,
+            summary: `Agent Save: ${proposal.summaryOfChanges}`,
+            title: nextTitle,
+            blocks: updatedBlocks.map((b) => ({ ...b })),
+          };
+          nextHistory = appendPageSaveSnapshot(nextHistory, agentAppliedSave);
+
           const updatedPage: PageDocument = {
             ...page,
-            title: proposal.proposedTitle || page.title,
+            title: nextTitle,
             blocks: updatedBlocks,
-            versionHistory: [snapshot, ...(page.versionHistory || [])],
+            versionHistory: nextHistory,
             updatedAt: now,
           };
           syncedPageForCloud = updatedPage;
@@ -3030,13 +3332,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return {
           ...prev,
           pages: nextPages,
-          editProposals: prev.editProposals.map((p) =>
-            p.id === proposalId
-              ? {
-                  ...p,
-                  status: decision === 'accept_all' ? 'accepted_all' : 'accepted_partial',
-                }
-              : p
+          editProposals: markProposalStatus(
+            decision === 'accept_all' ? 'accepted_all' : 'accepted_partial'
           ),
         };
       });
@@ -3045,55 +3342,93 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const createAgentProposalForPage = useCallback(
-    (pageId: string, instruction: string) => {
-      const page = state.pages.find((p) => p.id === pageId);
-      if (!page) return;
-      const isHebrew = /[\u0590-\u05FF]/.test(instruction + page.title);
-      const targetBlock = page.blocks[0];
-      const newBlkId = `blk-prop-${Date.now()}`;
+    async (
+      pageId: string,
+      instruction: string,
+      options?: {
+        latestPageOverride?: PageDocument;
+        onProgress?: (progress: LiveAgentProgress) => void;
+        signal?: AbortSignal;
+      }
+    ): Promise<{ ok: boolean; proposalCount: number; message: string }> => {
+      const latestState = stateRef.current;
+      const effectivePages = options?.latestPageOverride
+        ? latestState.pages.map((p) => (p.id === pageId ? options.latestPageOverride! : p))
+        : latestState.pages;
+      const page = effectivePages.find((p) => p.id === pageId && !p.isDeleted);
+      if (!page) {
+        return { ok: false, proposalCount: 0, message: 'Page not found.' };
+      }
 
-      const proposal: AgentEditProposal = {
-        id: `prop-${Date.now()}`,
-        targetType: 'page',
-        targetId: page.id,
-        targetTitle: page.title,
-        projectId: page.projectId,
-        summaryOfChanges: instruction.trim() || 'AI Agent structural refinement & summary addition',
-        createdAt: new Date().toISOString(),
-        origin: 'chat',
-        status: 'pending',
-        blockChanges: [
-          ...(targetBlock
-            ? [
-                {
-                  blockId: targetBlock.id,
-                  changeType: 'modified' as const,
-                  beforeText: targetBlock.content,
-                  afterText: `${targetBlock.content} — ${
-                    isHebrew ? '[שופר ע״י סוכן AI]' : '[Polished by AI Agent]'
-                  }`,
-                  accepted: true,
-                },
-              ]
-            : []),
-          {
-            blockId: newBlkId,
-            changeType: 'added' as const,
-            beforeText: '',
-            afterText: isHebrew
-              ? `✨ סיכום ותובנות סוכן AI (${instruction || 'שיפור אוטומטי'}): הוגדרו נקודות המשך וקונסולידציה של תוכן הדף.`
-              : `✨ AI Agent Synthesis (${instruction || 'Page Enhancement'}): Added key takeaways and action summary block.`,
-            accepted: true,
-          },
-        ],
+      const project = latestState.projects.find((p) => p.id === page.projectId && !p.isDeleted);
+      if (project?.excludeFromAgent) {
+        return {
+          ok: false,
+          proposalCount: 0,
+          message:
+            'This project is excluded from AI Agent access. Enable AI Agent access in the project header to use this feature.',
+        };
+      }
+
+      const cleanInstruction =
+        instruction.trim() || 'Refine the page structure, improve clarity, and polish formatting.';
+      const effectiveState: WorkspaceState = {
+        ...latestState,
+        pages: effectivePages,
       };
 
-      setState((prev) => ({
-        ...prev,
-        editProposals: [proposal, ...prev.editProposals],
-      }));
+      const agentPrompt = [
+        `The user is currently viewing page "${page.title}" (pageId: "${page.id}", projectId: "${page.projectId}") and asked you to edit/improve it.`,
+        `User instruction: ${cleanInstruction}`,
+        `Instructions:`,
+        `1. Call read_page with pageId "${page.id}" first to inspect the exact current blocks and block IDs.`,
+        `2. If helpful for fulfilling the request, you may also inspect other allowed workspace items.`,
+        `3. Call propose_page_edit targeting pageId "${page.id}" with concrete block edits (modifications, additions, or deletions) so the user can review a Side-by-Side Diff Proposal.`,
+        `4. Reply concisely in the same language as the user's instruction/page summarizing the proposed changes.`,
+      ].join('\n');
+
+      try {
+        const turnResult = await runAgentTurn(
+          effectiveState,
+          agentPrompt,
+          page.projectId,
+          getAgentToolExecutors(),
+          undefined,
+          options?.onProgress,
+          options?.signal
+        );
+
+        const turnTokens = turnResult.assistantMessage.tokenUsage;
+        const generatedProposals = turnResult.editProposals || [];
+
+        setState((prev) => ({
+          ...prev,
+          aiTokenUsage: accumulateTokenUsageState(
+            prev.aiTokenUsage,
+            turnTokens,
+            turnResult.assistantMessage.modelUsed
+          ),
+          editProposals: [...generatedProposals, ...prev.editProposals],
+        }));
+
+        for (const prop of generatedProposals) {
+          queueSyncMutation('edit_proposals', prop.id, 'upsert', prop);
+        }
+
+        return {
+          ok: generatedProposals.length > 0,
+          proposalCount: generatedProposals.length,
+          message: turnResult.assistantMessage.content,
+        };
+      } catch (err: any) {
+        const msg =
+          err?.name === 'AbortError'
+            ? 'Cancelled AI Agent request.'
+            : err?.message || 'Failed to run AI Agent.';
+        return { ok: false, proposalCount: 0, message: msg };
+      }
     },
-    [state.pages]
+    [getAgentToolExecutors, queueSyncMutation]
   );
 
   // --- Routines & Multi-Device Claim Engine (FR-10.1 - FR-10.7) ---
@@ -3103,7 +3438,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const now = new Date().toISOString();
       const routine: Routine = {
         ...input,
-        id: `routine-${Date.now()}`,
+        id: `routine-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        missedRunPolicy: input.missedRunPolicy || 'catch_up_once',
+        notifyOnComplete: input.notifyOnComplete !== false,
+        scheduleUpdatedAt: input.scheduleUpdatedAt || now,
         createdAt: now,
         updatedAt: now,
       };
@@ -3111,162 +3449,575 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...prev,
         routines: [routine, ...prev.routines],
       }));
+      queueSyncMutation('routines', routine.id, 'upsert', routine);
       return routine;
     },
-    []
+    [queueSyncMutation]
   );
 
-  const updateRoutine = useCallback((id: string, patch: Partial<Routine>) => {
-    setState((prev) => ({
-      ...prev,
-      routines: prev.routines.map((r) =>
-        r.id === id ? { ...r, ...patch, updatedAt: new Date().toISOString() } : r
-      ),
-    }));
-  }, []);
-
-  const deleteRoutine = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      routines: prev.routines.filter((r) => r.id !== id),
-    }));
-  }, []);
-
-  // FR-10.4, FR-10.5, FR-10.6, FR-10.7: Run routine with multi-device slot claiming, late-run logging, and Review Inbox diff queueing
-  const executeRoutineNow = useCallback(
-    async (routineId: string, simulateLateMinutes = 0, simulateDeviceName?: string) => {
-      const routine = state.routines.find((r) => r.id === routineId);
-      if (!routine) return;
-      const now = new Date();
-      const todayKey = now.toISOString().slice(0, 10);
-      const slotKey = `${routine.id}_${todayKey}_${routine.scheduleTime}`;
-      const deviceId = simulateDeviceName ? `dev-${simulateDeviceName}` : state.settings.deviceId;
-      const deviceName = simulateDeviceName || state.settings.deviceName;
-
-      // FR-10.4: Check if another device already claimed this scheduled run slot
-      const existingClaim = state.routineClaims.find((c) => c.slotKey === slotKey);
-      if (existingClaim && existingClaim.claimedByDeviceId !== deviceId && simulateLateMinutes === 0) {
-        const skipLog: RoutineRunLog = {
-          id: `rlog-${Date.now()}`,
-          routineId: routine.id,
-          routineName: routine.name,
-          scheduledFor: `${todayKey} ${routine.scheduleTime}`,
-          executedAt: now.toISOString(),
-          wasLate: false,
-          lateByMinutes: 0,
-          deviceId,
-          deviceName,
-          status: 'skipped_already_claimed',
-          actionsSummary: `Skipped duplicate run: Slot "${slotKey}" was already claimed by ${existingClaim.claimedByDeviceName}.`,
-          createdTaskIds: [],
-          proposedEditIds: [],
-        };
-        setState((prev) => ({
-          ...prev,
-          routineLogs: [skipLog, ...prev.routineLogs],
-        }));
-        return;
-      }
-
-      const newClaim: RoutineClaim = {
-        slotKey,
-        routineId: routine.id,
-        claimedByDeviceId: deviceId,
-        claimedByDeviceName: deviceName,
-        claimedAt: now.toISOString(),
-      };
-
-      // Filter allowed emails if the routine uses Gmail (FR-9.2, FR-10.6)
-      const allowedEmails = state.gmailMessages.filter((em) =>
-        isEmailAllowedByPolicy(
-          em,
-          state.settings.gmailAllowlist.allowedLabels,
-          state.settings.gmailAllowlist.allowedSenders
-        )
-      );
-
-      const createdTask = createTask({
-        projectId: routine.targetProjectId,
-        title: `[Routine: ${routine.name}] Follow up on ${
-          allowedEmails[0]?.subject || 'scheduled project review'
-        }`,
-        description: `Automated routine instruction: "${routine.instruction}"`,
-        priority: 'medium',
-        dueDate: todayKey,
-        sourceType: 'routine',
-        sourceId: routine.id,
-        sourceTitle: routine.name,
-      });
-
-      // Also propose an edit to a page in the target project that waits in Review Inbox (FR-10.6)
-      const targetPage = state.pages.find(
-        (p) => !p.isDeleted && p.projectId === routine.targetProjectId
-      );
-      const proposedEditIds: string[] = [];
-      const newProposals: AgentEditProposal[] = [];
-
-      if (targetPage) {
-        const propId = `prop-routine-${Date.now()}`;
-        proposedEditIds.push(propId);
-        newProposals.push({
-          id: propId,
-          targetType: 'page',
-          targetId: targetPage.id,
-          targetTitle: targetPage.title,
-          projectId: targetPage.projectId,
-          summaryOfChanges: `Routine "${routine.name}" proposed appending today's status update`,
-          createdAt: now.toISOString(),
-          origin: 'routine',
-          routineId: routine.id,
-          status: 'pending',
-          blockChanges: [
-            {
-              blockId: `blk-routine-${Date.now()}`,
-              changeType: 'added',
-              beforeText: '',
-              afterText: `🤖 Routine Update (${todayKey} ${routine.scheduleTime}): Processed ${allowedEmails.length} allowed emails and created task "${createdTask.title}".`,
-              accepted: true,
-            },
-          ],
-        });
-      }
-
-      const runLog: RoutineRunLog = {
-        id: `rlog-${Date.now()}`,
-        routineId: routine.id,
-        routineName: routine.name,
-        scheduledFor: `${todayKey} ${routine.scheduleTime}`,
-        executedAt: now.toISOString(),
-        wasLate: simulateLateMinutes > 0,
-        lateByMinutes: simulateLateMinutes,
-        deviceId,
-        deviceName,
-        status: 'success',
-        actionsSummary:
-          simulateLateMinutes > 0
-            ? `Executed late (+${simulateLateMinutes}m catch-up after device came online). Claimed slot "${slotKey}", scanned ${allowedEmails.length} allowed emails, created 1 task, and queued ${newProposals.length} edit proposal in Review Inbox.`
-            : `Claimed slot "${slotKey}" on ${deviceName}. Scanned ${allowedEmails.length} allowed emails, created 1 task, and queued ${newProposals.length} edit proposal in Review Inbox.`,
-        createdTaskIds: [createdTask.id],
-        proposedEditIds,
-      };
+  const updateRoutine = useCallback(
+    (id: string, patch: Partial<Routine>) => {
+      const now = new Date().toISOString();
+      let updatedForSync: Routine | null = null;
+      const scheduleChanged =
+        patch.scheduleFrequency !== undefined ||
+        patch.scheduleTime !== undefined ||
+        patch.scheduleDayOfWeek !== undefined ||
+        patch.scheduleDayOfMonth !== undefined ||
+        patch.enabled === true;
 
       setState((prev) => ({
         ...prev,
-        routines: prev.routines.map((r) =>
-          r.id === routine.id
-            ? { ...r, lastRunAt: now.toISOString(), lastSlotClaimed: slotKey }
-            : r
-        ),
-        routineClaims: [
-          newClaim,
-          ...prev.routineClaims.filter((c) => c.slotKey !== slotKey),
-        ],
-        routineLogs: [runLog, ...prev.routineLogs],
-        editProposals: [...newProposals, ...prev.editProposals],
+        routines: prev.routines.map((r) => {
+          if (r.id !== id) return r;
+          const next: Routine = {
+            ...r,
+            ...patch,
+            scheduleUpdatedAt: scheduleChanged ? now : r.scheduleUpdatedAt,
+            updatedAt: now,
+          };
+          updatedForSync = next;
+          return next;
+        }),
       }));
+      if (updatedForSync) {
+        queueSyncMutation('routines', id, 'upsert', updatedForSync);
+      }
     },
-    [state, createTask]
+    [queueSyncMutation]
   );
+
+  const deleteRoutine = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        routines: prev.routines.filter((r) => r.id !== id),
+      }));
+      queueSyncMutation('routines', id, 'delete', { id });
+    },
+    [queueSyncMutation]
+  );
+
+  const clearRoutineLogs = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      routineLogs: [],
+    }));
+  }, []);
+
+  // FR-10.4, FR-10.5, FR-10.6, FR-10.7: Real AI Agent routine execution with atomic Firestore claim lock,
+  // late-run catch-up logging, Review Inbox diff queueing, and desktop notifications.
+  const executeRoutineNow = useCallback(
+    async (
+      routineId: string,
+      options?: {
+        triggerSource?: 'scheduled' | 'manual' | 'catch_up';
+        slotKey?: string;
+        scheduledFor?: string;
+        lateByMinutes?: number;
+      }
+    ): Promise<RoutineRunLog | null> => {
+      const currentState = stateRef.current;
+      const routine = currentState.routines.find((r) => r.id === routineId);
+      if (!routine) return null;
+
+      if (runningRoutineIdsRef.current.has(routineId)) {
+        return null;
+      }
+
+      const now = new Date();
+      const triggerSource = options?.triggerSource || 'manual';
+      const lateByMinutes = options?.lateByMinutes ?? 0;
+      const wasLate = triggerSource === 'catch_up' && lateByMinutes > 0;
+      const slotKey = options?.slotKey;
+      const scheduledFor = options?.scheduledFor || formatScheduledForLabel(now);
+      const deviceId = currentState.settings.deviceId;
+      const deviceName = currentState.settings.deviceName;
+      const fbConfig = currentState.settings.firebaseConfig;
+      const isFirestoreActive = Boolean(
+        fbConfig.enabled && fbConfig.connected && fbConfig.projectId && fbConfig.apiKey
+      );
+
+      // Atomic Multi-Device Claim Lock for scheduled / catch-up slots
+      let createdClaim: RoutineClaim | null = null;
+      if (triggerSource !== 'manual' && slotKey) {
+        const localClaim = currentState.routineClaims.find((c) => c.slotKey === slotKey);
+        if (localClaim) {
+          if (localClaim.claimedByDeviceId !== deviceId) {
+            const skipLog: RoutineRunLog = {
+              id: `rlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              routineId: routine.id,
+              routineName: routine.name,
+              slotKey,
+              triggerSource,
+              scheduledFor,
+              executedAt: now.toISOString(),
+              wasLate: false,
+              lateByMinutes: 0,
+              deviceId,
+              deviceName,
+              status: 'skipped_already_claimed',
+              actionsSummary: `Skipped duplicate run — slot already claimed by ${localClaim.claimedByDeviceName}.`,
+              createdTaskIds: [],
+              proposedEditIds: [],
+            };
+            setState((prev) => ({
+              ...prev,
+              routineLogs: [skipLog, ...prev.routineLogs].slice(0, 150),
+            }));
+            return skipLog;
+          }
+          return null;
+        }
+
+        const candidateClaim: RoutineClaim = {
+          slotKey,
+          routineId: routine.id,
+          claimedByDeviceId: deviceId,
+          claimedByDeviceName: deviceName,
+          claimedAt: now.toISOString(),
+          outcome: 'executed',
+        };
+
+        if (isFirestoreActive) {
+          const txRes = await tryClaimRoutineSlotInFirestore(fbConfig, candidateClaim);
+          if (!txRes.claimed) {
+            const winner = txRes.existingClaim;
+            const skipLog: RoutineRunLog = {
+              id: `rlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              routineId: routine.id,
+              routineName: routine.name,
+              slotKey,
+              triggerSource,
+              scheduledFor,
+              executedAt: now.toISOString(),
+              wasLate: false,
+              lateByMinutes: 0,
+              deviceId,
+              deviceName,
+              status: 'skipped_already_claimed',
+              actionsSummary: `Skipped duplicate run — Firestore slot already claimed by ${
+                winner?.claimedByDeviceName || 'another device'
+              }.`,
+              createdTaskIds: [],
+              proposedEditIds: [],
+            };
+            setState((prev) => ({
+              ...prev,
+              routineClaims: winner
+                ? [winner, ...prev.routineClaims.filter((c) => c.slotKey !== slotKey)].slice(0, 200)
+                : prev.routineClaims,
+              routineLogs: [skipLog, ...prev.routineLogs].slice(0, 150),
+            }));
+            return skipLog;
+          }
+        } else {
+          queueSyncMutation('routine_claims', slotKey, 'upsert', candidateClaim);
+        }
+
+        createdClaim = candidateClaim;
+        setState((prev) => ({
+          ...prev,
+          routineClaims: [
+            candidateClaim,
+            ...prev.routineClaims.filter((c) => c.slotKey !== slotKey),
+          ].slice(0, 200),
+          routines: prev.routines.map((r) =>
+            r.id === routine.id ? { ...r, lastSlotClaimed: slotKey } : r
+          ),
+        }));
+      }
+
+      runningRoutineIdsRef.current.add(routineId);
+      setRunningRoutineIds(Array.from(runningRoutineIdsRef.current));
+      const startedMs = Date.now();
+
+      try {
+        const latestState = stateRef.current;
+        const effectiveState: WorkspaceState =
+          routine.modelId && routine.modelId.trim()
+            ? {
+                ...latestState,
+                settings: {
+                  ...latestState.settings,
+                  selectedModelId: routine.modelId.trim(),
+                },
+              }
+            : latestState;
+
+        const routinePrompt = buildRoutineExecutionPrompt(routine, {
+          scheduledFor,
+          triggerSource,
+          lateByMinutes,
+        });
+
+        const routineExecutors: AgentToolExecutors = {
+          createTask: (input) =>
+            createTask({
+              projectId: input.projectId,
+              title: input.title,
+              description: input.description,
+              priority: input.priority,
+              dueDate: input.dueDate,
+              dueTime: input.dueTime,
+              sourceType: 'routine',
+              sourceId: routine.id,
+              sourceTitle: routine.name,
+            }),
+          editTask: (taskId, patch) => {
+            const found = stateRef.current.tasks.find((t) => !t.isDeleted && t.id === taskId);
+            if (!found) return null;
+            updateTask(taskId, patch);
+            return { ...found, ...patch };
+          },
+          createPage: (input) => {
+            const blocks: PageBlock[] = input.blocks.map((b, idx) => ({
+              id: `blk-routine-${Date.now()}-${idx}`,
+              type: b.type,
+              content: b.content,
+              checked: b.checked,
+              dir: 'auto',
+              updatedAt: new Date().toISOString(),
+            }));
+            return createPage(
+              input.projectId,
+              input.folderId ?? null,
+              input.title,
+              '⚡',
+              blocks,
+              true
+            );
+          },
+          renameFile: (fileId, newName) => {
+            const found = stateRef.current.files.find((f) => !f.isDeleted && f.id === fileId);
+            if (!found) return null;
+            renameWorkspaceFile(fileId, newName);
+            return { ...found, name: newName };
+          },
+          createEvent: (input) =>
+            createCalendarEvent({
+              title: input.title,
+              date: input.date,
+              startTime: input.startTime,
+              endTime: input.endTime || '',
+              colorId: input.colorId,
+              description: input.description,
+            }),
+          editEvent: (input) => updateCalendarEvent(input),
+          saveMemory: ({ content, category }) => addAgentMemory(content, category, 'agent'),
+          removeMemory: (memoryId) => {
+            const exists = (stateRef.current.agentMemories || []).some(
+              (m) => !m.isDeleted && m.id === memoryId
+            );
+            if (!exists) return false;
+            deleteAgentMemory(memoryId);
+            return true;
+          },
+          createFolder: ({ projectId, parentId, name, icon }) =>
+            createSubfolder(projectId, parentId ?? null, name, icon),
+          createCanvas: ({ projectId, folderId, title, nodes, connectors }) =>
+            createCanvas(projectId, folderId ?? null, title, nodes, connectors),
+          moveItem: ({ itemType, itemId, targetProjectId, targetFolderId }) => {
+            moveItemToLocation(itemType, itemId, targetProjectId, targetFolderId);
+            return true;
+          },
+          deleteEmail: (emailId) => deleteGmailMessageRef.current(emailId, 'agent'),
+        };
+
+        const turnResult = await runAgentTurn(
+          effectiveState,
+          routinePrompt,
+          routine.targetProjectId || null,
+          routineExecutors
+        );
+
+        const finishedAt = new Date().toISOString();
+        const durationMs = Date.now() - startedMs;
+
+        // Tag every file edit/creation proposal as coming from this Routine so it appears in Review Inbox
+        const taggedProposals: AgentEditProposal[] = turnResult.editProposals.map((p) => ({
+          ...p,
+          origin: 'routine',
+          routineId: routine.id,
+          routineName: routine.name,
+        }));
+
+        for (const prop of taggedProposals) {
+          queueSyncMutation('edit_proposals', prop.id, 'upsert', prop);
+        }
+
+        const createdItems = turnResult.assistantMessage.createdItems || [];
+        const createdTaskIds = createdItems
+          .filter((item) => item.type === 'task' && item.action !== 'edited')
+          .map((item) => item.id);
+        const proposedEditIds = taggedProposals.map((p) => p.id);
+
+        const content = turnResult.assistantMessage.content || '';
+        const isProviderError = content.startsWith('❌ AI provider error') || content.includes('API key is missing');
+
+        const summaryParts: string[] = [];
+        if (wasLate) {
+          summaryParts.push(`Ran late (+${formatLateDuration(lateByMinutes)} catch-up)`);
+        }
+        if (createdTaskIds.length > 0) {
+          summaryParts.push(
+            `created ${createdTaskIds.length} task${createdTaskIds.length === 1 ? '' : 's'}`
+          );
+        }
+        const otherCreated = createdItems.filter((i) => i.type !== 'task').length;
+        if (otherCreated > 0) {
+          summaryParts.push(`${otherCreated} workspace action${otherCreated === 1 ? '' : 's'}`);
+        }
+        if (proposedEditIds.length > 0) {
+          summaryParts.push(
+            `queued ${proposedEditIds.length} file change${
+              proposedEditIds.length === 1 ? '' : 's'
+            } in Review Inbox`
+          );
+        }
+        const firstLineSummary = content
+          .split('\n')
+          .map((l) => l.replace(/^[#*\-\s]+/, '').trim())
+          .find(Boolean);
+        const actionsSummary = isProviderError
+          ? firstLineSummary || 'AI provider error while executing routine.'
+          : summaryParts.length > 0
+          ? `${summaryParts.join(', ')}.${firstLineSummary ? ` ${firstLineSummary.slice(0, 140)}` : ''}`
+          : firstLineSummary?.slice(0, 180) || 'Completed routine run with no pending changes.';
+
+        const runLog: RoutineRunLog = {
+          id: `rlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          routineId: routine.id,
+          routineName: routine.name,
+          slotKey,
+          triggerSource,
+          scheduledFor,
+          executedAt: finishedAt,
+          wasLate,
+          lateByMinutes,
+          deviceId,
+          deviceName,
+          status: isProviderError ? 'error' : 'success',
+          actionsSummary,
+          aiResponseText: content,
+          toolCalls: turnResult.assistantMessage.toolCalls,
+          createdItems,
+          createdTaskIds,
+          proposedEditIds,
+          modelUsed: turnResult.assistantMessage.modelUsed,
+          durationMs,
+          tokenUsage: turnResult.assistantMessage.tokenUsage,
+          errorMessage: isProviderError ? content : undefined,
+        };
+
+        let updatedRoutineForSync: Routine | null = null;
+        setState((prev) => ({
+          ...prev,
+          aiTokenUsage: accumulateTokenUsageState(
+            prev.aiTokenUsage,
+            turnResult.assistantMessage.tokenUsage,
+            turnResult.assistantMessage.modelUsed
+          ),
+          routines: prev.routines.map((r) => {
+            if (r.id !== routine.id) return r;
+            const next: Routine = {
+              ...r,
+              lastRunAt: finishedAt,
+              lastRunStatus: runLog.status,
+              lastSlotClaimed: createdClaim ? createdClaim.slotKey : r.lastSlotClaimed,
+              updatedAt: finishedAt,
+            };
+            updatedRoutineForSync = next;
+            return next;
+          }),
+          routineLogs: [runLog, ...prev.routineLogs].slice(0, 150),
+          editProposals: [...taggedProposals, ...prev.editProposals],
+        }));
+
+        if (updatedRoutineForSync) {
+          queueSyncMutation('routines', routine.id, 'upsert', updatedRoutineForSync);
+        }
+        queueSyncMutation('routine_logs', runLog.id, 'upsert', runLog);
+
+        if (routine.notifyOnComplete !== false) {
+          const notifTitle = isProviderError
+            ? `Routine failed: ${routine.name}`
+            : proposedEditIds.length > 0
+            ? `⚡ ${routine.name} — ${proposedEditIds.length} change${
+                proposedEditIds.length === 1 ? '' : 's'
+              } in Review Inbox`
+            : `⚡ Routine finished: ${routine.name}`;
+          sendRoutineDesktopNotification(notifTitle, actionsSummary);
+        }
+
+        return runLog;
+      } catch (err: any) {
+        const finishedAt = new Date().toISOString();
+        const errMsg = err?.message || 'Unexpected error executing routine.';
+        const errorLog: RoutineRunLog = {
+          id: `rlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          routineId: routine.id,
+          routineName: routine.name,
+          slotKey,
+          triggerSource,
+          scheduledFor,
+          executedAt: finishedAt,
+          wasLate,
+          lateByMinutes,
+          deviceId,
+          deviceName,
+          status: 'error',
+          actionsSummary: `Execution failed: ${errMsg}`,
+          errorMessage: errMsg,
+          createdTaskIds: [],
+          proposedEditIds: [],
+          durationMs: Date.now() - startedMs,
+        };
+        setState((prev) => ({
+          ...prev,
+          routines: prev.routines.map((r) =>
+            r.id === routine.id
+              ? { ...r, lastRunAt: finishedAt, lastRunStatus: 'error', updatedAt: finishedAt }
+              : r
+          ),
+          routineLogs: [errorLog, ...prev.routineLogs].slice(0, 150),
+        }));
+        queueSyncMutation('routine_logs', errorLog.id, 'upsert', errorLog);
+        if (routine.notifyOnComplete !== false) {
+          sendRoutineDesktopNotification(`Routine failed: ${routine.name}`, errMsg);
+        }
+        return errorLog;
+      } finally {
+        runningRoutineIdsRef.current.delete(routineId);
+        setRunningRoutineIds(Array.from(runningRoutineIdsRef.current));
+      }
+    },
+    [
+      createTask,
+      updateTask,
+      createPage,
+      renameWorkspaceFile,
+      createCalendarEvent,
+      updateCalendarEvent,
+      addAgentMemory,
+      deleteAgentMemory,
+      createSubfolder,
+      createCanvas,
+      moveItemToLocation,
+      queueSyncMutation,
+    ]
+  );
+
+  // Background On-Device Routine Scheduler: checks on startup, every 30s (including Windows Tray),
+  // and when returning online or regaining window visibility.
+  useEffect(() => {
+    if (!isLoaded) return;
+
+    let cancelled = false;
+    const runSchedulerCheck = async () => {
+      if (cancelled) return;
+      const curr = stateRef.current;
+      const dueList = evaluateAllDueRoutines(curr.routines, curr.routineClaims, new Date());
+      if (dueList.length === 0) return;
+
+      for (const item of dueList) {
+        if (cancelled) break;
+        if (inFlightRoutineSlotsRef.current.has(item.slotKey)) continue;
+        inFlightRoutineSlotsRef.current.add(item.slotKey);
+
+        try {
+          if (item.action === 'skip_missed') {
+            const nowIso = new Date().toISOString();
+            const skipClaim: RoutineClaim = {
+              slotKey: item.slotKey,
+              routineId: item.routine.id,
+              claimedByDeviceId: curr.settings.deviceId,
+              claimedByDeviceName: curr.settings.deviceName,
+              claimedAt: nowIso,
+              outcome: 'skipped_missed_offline',
+            };
+            const fbConfig = curr.settings.firebaseConfig;
+            if (fbConfig.enabled && fbConfig.connected && fbConfig.projectId && fbConfig.apiKey) {
+              await tryClaimRoutineSlotInFirestore(fbConfig, skipClaim);
+            } else {
+              queueSyncMutation('routine_claims', skipClaim.slotKey, 'upsert', skipClaim);
+            }
+            const skipLog: RoutineRunLog = {
+              id: `rlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              routineId: item.routine.id,
+              routineName: item.routine.name,
+              slotKey: item.slotKey,
+              triggerSource: 'scheduled',
+              scheduledFor: item.scheduledFor,
+              executedAt: nowIso,
+              wasLate: true,
+              lateByMinutes: item.lateByMinutes,
+              deviceId: curr.settings.deviceId,
+              deviceName: curr.settings.deviceName,
+              status: 'skipped_missed_offline',
+              actionsSummary: `Skipped missed slot (${item.scheduledFor}, +${formatLateDuration(
+                item.lateByMinutes
+              )} past due) per routine's "Skip if missed" offline policy.`,
+              createdTaskIds: [],
+              proposedEditIds: [],
+            };
+            setState((prev) => ({
+              ...prev,
+              routines: prev.routines.map((r) =>
+                r.id === item.routine.id
+                  ? {
+                      ...r,
+                      lastSlotClaimed: item.slotKey,
+                      lastRunStatus: 'skipped_missed_offline',
+                    }
+                  : r
+              ),
+              routineClaims: [
+                skipClaim,
+                ...prev.routineClaims.filter((c) => c.slotKey !== item.slotKey),
+              ].slice(0, 200),
+              routineLogs: [skipLog, ...prev.routineLogs].slice(0, 150),
+            }));
+            queueSyncMutation('routine_logs', skipLog.id, 'upsert', skipLog);
+          } else {
+            await executeRoutineNow(item.routine.id, {
+              triggerSource: item.action === 'run_catch_up' ? 'catch_up' : 'scheduled',
+              slotKey: item.slotKey,
+              scheduledFor: item.scheduledFor,
+              lateByMinutes: item.lateByMinutes,
+            });
+          }
+        } finally {
+          inFlightRoutineSlotsRef.current.delete(item.slotKey);
+        }
+      }
+    };
+
+    // Wait 4s after hydration so initial Firestore pull can sync remote routine claims first
+    const startupTimer = window.setTimeout(() => {
+      runSchedulerCheck();
+    }, 4000);
+
+    const intervalId = window.setInterval(() => {
+      runSchedulerCheck();
+    }, 30_000);
+
+    const onOnlineOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        runSchedulerCheck();
+      }
+    };
+    window.addEventListener('online', onOnlineOrFocus);
+    document.addEventListener('visibilitychange', onOnlineOrFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', onOnlineOrFocus);
+      document.removeEventListener('visibilitychange', onOnlineOrFocus);
+    };
+  }, [isLoaded, executeRoutineNow, queueSyncMutation]);
 
   // FR-9.4: Extract task from an allowed Gmail message with source backlink
   const extractTaskFromGmailMessage = useCallback(
@@ -3331,7 +4082,70 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           arr: T[]
         ) => arr.map((x) => (x.id === id ? { ...x, isDeleted: false, deletedAt: undefined } : x));
 
-        if (itemType === 'project') return { ...prev, projects: restore(prev.projects) };
+        if (itemType === 'project') {
+          const targetProj = prev.projects.find((p) => p.id === id);
+          const projDeletedAt = targetProj?.deletedAt;
+          const restoreCascade = <
+            T extends {
+              id: string;
+              projectId: string;
+              isDeleted: boolean;
+              deletedAt?: string;
+              updatedAt?: string;
+            }
+          >(
+            arr: T[],
+            collectionName: string
+          ): T[] =>
+            arr.map((item) => {
+              if (
+                item.projectId !== id ||
+                !item.isDeleted ||
+                (projDeletedAt && item.deletedAt !== projDeletedAt)
+              ) {
+                return item;
+              }
+              const restored = {
+                ...item,
+                isDeleted: false,
+                deletedAt: undefined,
+                ...(item.updatedAt !== undefined ? { updatedAt: new Date().toISOString() } : {}),
+              };
+              queueSyncMutation(collectionName, item.id, 'upsert', restored);
+              return restored;
+            });
+
+          if (
+            prev.settings.googleAccount.connected &&
+            prev.settings.googleAccount.accessToken
+          ) {
+            const token = prev.settings.googleAccount.accessToken;
+            prev.files
+              .filter(
+                (f) =>
+                  f.projectId === id &&
+                  f.isDeleted &&
+                  (!projDeletedAt || f.deletedAt === projDeletedAt) &&
+                  f.driveFileId
+              )
+              .forEach((f) => {
+                untrashFileInDrive(token, f.driveFileId!).catch((err) =>
+                  console.warn('Failed to restore project file in Google Drive:', err)
+                );
+              });
+          }
+
+          return {
+            ...prev,
+            projects: restore(prev.projects),
+            subfolders: restoreCascade(prev.subfolders, 'subfolders'),
+            tasks: restoreCascade(prev.tasks, 'tasks'),
+            pages: restoreCascade(prev.pages, 'pages'),
+            files: restoreCascade(prev.files, 'files'),
+            canvases: restoreCascade(prev.canvases, 'canvases'),
+            meetings: restoreCascade(prev.meetings, 'meetings'),
+          };
+        }
         if (itemType === 'subfolder') return { ...prev, subfolders: restore(prev.subfolders) };
         if (itemType === 'task') return { ...prev, tasks: restore(prev.tasks) };
         if (itemType === 'page') return { ...prev, pages: restore(prev.pages) };
@@ -3375,9 +4189,61 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
+      if (
+        itemType === 'project' &&
+        state.settings.googleAccount.connected &&
+        state.settings.googleAccount.accessToken
+      ) {
+        const token = state.settings.googleAccount.accessToken;
+        state.files
+          .filter((f) => f.projectId === id && f.driveFileId)
+          .forEach((f) => {
+            deleteFilePermanentlyFromDrive(token, f.driveFileId!).catch((err) =>
+              console.warn('Failed to permanently delete project file from Drive:', err)
+            );
+          });
+        state.meetings
+          .filter((m) => m.projectId === id && m.driveAudioFileId)
+          .forEach((m) => {
+            deleteFilePermanentlyFromDrive(token, m.driveAudioFileId!).catch((err) =>
+              console.warn('Failed to permanently delete project meeting audio from Drive:', err)
+            );
+          });
+      }
+
       setState((prev) => {
-        if (itemType === 'project')
-          return { ...prev, projects: prev.projects.filter((x) => x.id !== id) };
+        if (itemType === 'project') {
+          queueSyncMutation('projects', id, 'delete', { id });
+          prev.subfolders
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('subfolders', x.id, 'delete', { id: x.id }));
+          prev.tasks
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('tasks', x.id, 'delete', { id: x.id }));
+          prev.pages
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('pages', x.id, 'delete', { id: x.id }));
+          prev.files
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('files', x.id, 'delete', { id: x.id }));
+          prev.canvases
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('canvases', x.id, 'delete', { id: x.id }));
+          prev.meetings
+            .filter((x) => x.projectId === id)
+            .forEach((x) => queueSyncMutation('meetings', x.id, 'delete', { id: x.id }));
+
+          return {
+            ...prev,
+            projects: prev.projects.filter((x) => x.id !== id),
+            subfolders: prev.subfolders.filter((x) => x.projectId !== id),
+            tasks: prev.tasks.filter((x) => x.projectId !== id),
+            pages: prev.pages.filter((x) => x.projectId !== id),
+            files: prev.files.filter((x) => x.projectId !== id),
+            canvases: prev.canvases.filter((x) => x.projectId !== id),
+            meetings: prev.meetings.filter((x) => x.projectId !== id),
+          };
+        }
         if (itemType === 'subfolder')
           return { ...prev, subfolders: prev.subfolders.filter((x) => x.id !== id) };
         if (itemType === 'task') return { ...prev, tasks: prev.tasks.filter((x) => x.id !== id) };
@@ -3416,7 +4282,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       downloaded: number;
       errors: string[];
     }> => {
-      const token = override?.accessToken || state.settings.googleAccount.accessToken;
+      const token = override?.accessToken || (await ensureFreshGoogleAccessTokenRef.current());
       if (!token) {
         return {
           uploaded: 0,
@@ -3522,7 +4388,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 2. Fetch Drive files in the folder and download any missing into local cache
         // Also hydrate local files whose metadata exists (e.g. from Firestore) but binary dataUrl is not cached locally yet
         const uncachedLocalFiles = state.files.filter(
-          (f) => !f.isDeleted && f.driveFileId && !f.driveFileId.startsWith('gdrive-') && !f.dataUrl
+          (f) => !f.isDeleted && !isPlaceholderDriveFileId(f.driveFileId) && !f.dataUrl
         );
         for (const locFile of uncachedLocalFiles) {
           try {
@@ -3556,7 +4422,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               downloaded++;
               const newFile: WorkspaceFile = {
                 id: `file-drive-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                projectId: state.projects.find((p) => !p.isDeleted)?.id || 'proj-product-2026',
+                projectId: state.projects.find((p) => !p.isDeleted)?.id || '',
                 folderId: null,
                 name: dFile.name,
                 mimeType: dFile.mimeType,
@@ -3591,24 +4457,147 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [state.files, state.meetings, state.projects, state.settings.googleAccount, queueSyncMutation]
   );
 
+  const googleRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
+
+  const ensureFreshGoogleAccessToken = useCallback(
+    async (forceRefresh = false): Promise<string | null> => {
+      const acct = stateRef.current.settings.googleAccount;
+      if (!acct.connected) return null;
+
+      if (
+        acct.accessToken &&
+        !forceRefresh &&
+        !isGoogleTokenExpiredOrExpiringSoon(acct.tokenExpiresAt)
+      ) {
+        return acct.accessToken;
+      }
+
+      if (googleRefreshPromiseRef.current) {
+        return googleRefreshPromiseRef.current;
+      }
+
+      const promise = (async () => {
+        const res = await refreshGoogleAccessToken({
+          clientId: acct.clientId,
+          clientSecret: acct.clientSecret,
+          androidClientId: acct.androidClientId,
+          refreshToken: acct.refreshToken,
+          loginHint: acct.email,
+          scopes: acct.scopes,
+        });
+
+        if (res.success && res.accessToken) {
+          const latestAcct = stateRef.current.settings.googleAccount;
+          updateSettings({
+            googleAccount: {
+              ...latestAcct,
+              connected: true,
+              accessToken: res.accessToken,
+              refreshToken: res.refreshToken || latestAcct.refreshToken,
+              tokenExpiresAt: res.tokenExpiresAt,
+              scopes: res.scopes || latestAcct.scopes,
+            },
+          });
+          return res.accessToken;
+        }
+
+        if (
+          acct.accessToken &&
+          (!acct.tokenExpiresAt || Date.now() < acct.tokenExpiresAt)
+        ) {
+          return acct.accessToken;
+        }
+        return null;
+      })().finally(() => {
+        googleRefreshPromiseRef.current = null;
+      });
+
+      googleRefreshPromiseRef.current = promise;
+      return promise;
+    },
+    [updateSettings]
+  );
+
+  const ensureFreshGoogleAccessTokenRef = useRef(ensureFreshGoogleAccessToken);
+  ensureFreshGoogleAccessTokenRef.current = ensureFreshGoogleAccessToken;
+
+  // Proactive background Google token refresh (startup, 5 min before expiry, focus/wake/online, Android resume)
+  useEffect(() => {
+    if (!isLoaded || !state.settings.googleAccount.connected) return;
+
+    const maybeRefresh = () => {
+      const acct = stateRef.current.settings.googleAccount;
+      if (!acct.connected) return;
+      if (!acct.accessToken || isGoogleTokenExpiredOrExpiringSoon(acct.tokenExpiresAt)) {
+        void ensureFreshGoogleAccessTokenRef.current();
+      }
+    };
+
+    maybeRefresh();
+
+    const expiresAt = state.settings.googleAccount.tokenExpiresAt;
+    const delayMs =
+      typeof expiresAt === 'number' && expiresAt > 0
+        ? Math.max(5_000, expiresAt - Date.now() - 5 * 60 * 1000)
+        : 50 * 60 * 1000;
+    const timer = window.setTimeout(maybeRefresh, Math.min(delayMs, 55 * 60 * 1000));
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') maybeRefresh();
+    };
+    window.addEventListener('focus', maybeRefresh);
+    window.addEventListener('online', maybeRefresh);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let capHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) maybeRefresh();
+      })
+        .then((h) => {
+          capHandle = h;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', maybeRefresh);
+      window.removeEventListener('online', maybeRefresh);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      capHandle?.remove().catch(() => {});
+    };
+  }, [
+    isLoaded,
+    state.settings.googleAccount.connected,
+    state.settings.googleAccount.tokenExpiresAt,
+    state.settings.googleAccount.refreshToken,
+  ]);
+
   const signInWithGoogle = useCallback(
     async (customClientId?: string) => {
-      const rawClientId = customClientId || state.settings.googleAccount.clientId;
+      const currentAcct = stateRef.current.settings.googleAccount;
+      const rawClientId = customClientId || currentAcct.clientId;
       const clientId = extractGoogleClientId(rawClientId) || rawClientId?.trim();
-      if (!clientId) {
+      const hasAndroidId = Boolean(currentAcct.androidClientId?.trim());
+      if (!clientId && !(Capacitor.isNativePlatform() && hasAndroidId)) {
         return {
           success: false,
-          error: 'Please enter your Google OAuth 2.0 Web Client ID in Settings first.',
+          error: 'Please enter your Google OAuth Client ID in Settings first.',
         };
       }
 
-      const res = await signInWithGoogleOAuth(clientId);
+      const res = await signInWithGoogleOAuth(clientId || '', undefined, {
+        clientSecret: currentAcct.clientSecret,
+        androidClientId: currentAcct.androidClientId,
+        loginHint: currentAcct.email || undefined,
+      });
       if (!res.success || !res.accessToken) {
         return { success: false, error: res.error || 'Google Sign-In failed.' };
       }
 
-      const folderName = state.settings.googleAccount.driveFolderName || 'MemoryHub';
-      let folderId = state.settings.googleAccount.driveFolderId;
+      const folderName = currentAcct.driveFolderName || 'MemoryHub';
+      let folderId = currentAcct.driveFolderId;
       let driveInitError: string | undefined;
       try {
         folderId = await getOrCreateDriveFolder(res.accessToken, folderName);
@@ -3618,12 +4607,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const updatedGoogleAccount = {
+        ...currentAcct,
         connected: true,
-        email: res.user?.email || 'google-user@memoryhub.app',
-        displayName: res.user?.name || 'Google Account Owner',
-        avatarUrl: res.user?.picture,
-        clientId,
+        email: res.user?.email || currentAcct.email || 'google-user@memoryhub.app',
+        displayName: res.user?.name || currentAcct.displayName || 'Google Account Owner',
+        avatarUrl: res.user?.picture || currentAcct.avatarUrl,
+        clientId: clientId || currentAcct.clientId,
         accessToken: res.accessToken,
+        refreshToken: res.refreshToken || currentAcct.refreshToken,
         tokenExpiresAt: res.tokenExpiresAt,
         driveFolderId: folderId,
         driveFolderName: folderName,
@@ -3632,7 +4623,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       updateSettings({ googleAccount: updatedGoogleAccount });
 
-      // Automatically start syncing local & cloud Drive files upon connection
       let uploaded = 0;
       let downloaded = 0;
       let driveErrors: string[] = driveInitError ? [driveInitError] : [];
@@ -3657,18 +4647,77 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         driveErrors,
       };
     },
-    [state.settings.googleAccount, updateSettings, syncDriveFiles]
+    [updateSettings, syncDriveFiles]
   );
 
-  const deleteGmailMessage = useCallback((emailId: string) => {
+  const deleteGmailMessage = useCallback(
+    (emailId: string, trashedBy: 'user' | 'agent' = 'user'): boolean => {
+      const targetEmail = stateRef.current.gmailMessages.find((em) => em.id === emailId);
+      const nowIso = new Date().toISOString();
+      setState((prev) => {
+        const found = prev.gmailMessages.find((em) => em.id === emailId);
+        const existingDismissed = prev.settings.gmailAllowlist.dismissedGmailIds || [];
+        const nextDismissed = existingDismissed.includes(emailId)
+          ? existingDismissed
+          : [...existingDismissed, emailId];
+
+        const existingTrash = prev.trashedGmailMessages || [];
+        const nextTrashed: TrashedGmailMessage[] = found
+          ? [
+              { ...found, trashedAt: nowIso, trashedBy },
+              ...existingTrash.filter((em) => em.id !== emailId),
+            ]
+          : existingTrash;
+
+        return {
+          ...prev,
+          gmailMessages: prev.gmailMessages.filter((em) => em.id !== emailId),
+          trashedGmailMessages: nextTrashed,
+          settings: {
+            ...prev.settings,
+            gmailAllowlist: {
+              ...prev.settings.gmailAllowlist,
+              dismissedGmailIds: nextDismissed,
+            },
+          },
+        };
+      });
+      return Boolean(targetEmail);
+    },
+    []
+  );
+  deleteGmailMessageRef.current = deleteGmailMessage;
+
+  const restoreTrashedGmailMessage = useCallback((emailId: string) => {
     setState((prev) => {
+      const existingTrash = prev.trashedGmailMessages || [];
+      const found = existingTrash.find((em) => em.id === emailId);
       const existingDismissed = prev.settings.gmailAllowlist.dismissedGmailIds || [];
-      const nextDismissed = existingDismissed.includes(emailId)
-        ? existingDismissed
-        : [...existingDismissed, emailId];
+      const nextDismissed = existingDismissed.filter((id) => id !== emailId);
+
+      if (!found) {
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            gmailAllowlist: {
+              ...prev.settings.gmailAllowlist,
+              dismissedGmailIds: nextDismissed,
+            },
+          },
+        };
+      }
+
+      const { trashedAt: _trashedAt, trashedBy: _trashedBy, ...restoredEmail } = found;
+      const nextMessages = [
+        restoredEmail,
+        ...prev.gmailMessages.filter((em) => em.id !== emailId),
+      ].sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime());
+
       return {
         ...prev,
-        gmailMessages: prev.gmailMessages.filter((em) => em.id !== emailId),
+        gmailMessages: nextMessages,
+        trashedGmailMessages: existingTrash.filter((em) => em.id !== emailId),
         settings: {
           ...prev.settings,
           gmailAllowlist: {
@@ -3680,18 +4729,92 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
-  const restoreDismissedGmailMessages = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      settings: {
-        ...prev.settings,
-        gmailAllowlist: {
-          ...prev.settings.gmailAllowlist,
-          dismissedGmailIds: [],
+  const permanentlyDeleteTrashedGmailMessage = useCallback((emailId: string) => {
+    setState((prev) => {
+      const existingDismissed = prev.settings.gmailAllowlist.dismissedGmailIds || [];
+      const nextDismissed = existingDismissed.includes(emailId)
+        ? existingDismissed
+        : [...existingDismissed, emailId];
+      return {
+        ...prev,
+        trashedGmailMessages: (prev.trashedGmailMessages || []).filter((em) => em.id !== emailId),
+        settings: {
+          ...prev.settings,
+          gmailAllowlist: {
+            ...prev.settings.gmailAllowlist,
+            dismissedGmailIds: nextDismissed,
+          },
         },
-      },
-    }));
+      };
+    });
   }, []);
+
+  const emptyGmailTrash = useCallback(() => {
+    setState((prev) => {
+      const existingTrash = prev.trashedGmailMessages || [];
+      const existingDismissed = new Set(prev.settings.gmailAllowlist.dismissedGmailIds || []);
+      for (const em of existingTrash) {
+        existingDismissed.add(em.id);
+      }
+      return {
+        ...prev,
+        trashedGmailMessages: [],
+        settings: {
+          ...prev.settings,
+          gmailAllowlist: {
+            ...prev.settings.gmailAllowlist,
+            dismissedGmailIds: Array.from(existingDismissed),
+          },
+        },
+      };
+    });
+  }, []);
+
+  const restoreDismissedGmailMessages = useCallback(() => {
+    setState((prev) => {
+      const existingTrash = prev.trashedGmailMessages || [];
+      const restoredFromTrash = existingTrash.map(
+        ({ trashedAt: _trashedAt, trashedBy: _trashedBy, ...rest }) => rest
+      );
+      const mergedMap = new Map(prev.gmailMessages.map((em) => [em.id, em]));
+      for (const em of restoredFromTrash) {
+        mergedMap.set(em.id, em);
+      }
+      const nextMessages = Array.from(mergedMap.values()).sort(
+        (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+      );
+      return {
+        ...prev,
+        gmailMessages: nextMessages,
+        trashedGmailMessages: [],
+        settings: {
+          ...prev.settings,
+          gmailAllowlist: {
+            ...prev.settings.gmailAllowlist,
+            dismissedGmailIds: [],
+          },
+        },
+      };
+    });
+  }, []);
+
+  // Automatically purge trashed emails older than 30 days on startup & hourly while open
+  useEffect(() => {
+    if (!isLoaded) return;
+    const runPurge = () => {
+      setState((prev) => {
+        const { remaining, purgedCount } = purgeExpiredTrashedEmails(prev.trashedGmailMessages);
+        if (purgedCount === 0) return prev;
+        return {
+          ...prev,
+          trashedGmailMessages: remaining,
+        };
+      });
+    };
+    runPurge();
+    const timer = window.setInterval(runPurge, 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [isLoaded]);
 
   const syncGmailMessages = useCallback(
     async (override?: {
@@ -3699,7 +4822,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       allowedLabels?: string[];
       allowedSenders?: string[];
     }): Promise<{ success: boolean; count: number; availableLabels: string[]; error?: string }> => {
-      const token = override?.accessToken || state.settings.googleAccount.accessToken;
+      const token = override?.accessToken || (await ensureFreshGoogleAccessToken());
       if (!token) {
         return {
           success: false,
@@ -3713,12 +4836,23 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const allowedSenders = override?.allowedSenders ?? state.settings.gmailAllowlist.allowedSenders;
       const dismissedIds = state.settings.gmailAllowlist.dismissedGmailIds || [];
 
-      const res = await fetchAllowedGmailMessages({
+      let res = await fetchAllowedGmailMessages({
         accessToken: token,
         allowedLabels,
         allowedSenders,
         dismissedIds,
       });
+      if (!res.success && !override?.accessToken && /401|unauth|expired|invalid/i.test(res.error || '')) {
+        const fresh = await ensureFreshGoogleAccessToken(true);
+        if (fresh) {
+          res = await fetchAllowedGmailMessages({
+            accessToken: fresh,
+            allowedLabels,
+            allowedSenders,
+            dismissedIds,
+          });
+        }
+      }
 
       if (res.success) {
         setState((prev) => ({
@@ -3742,7 +4876,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       accessToken?: string;
       centerDate?: Date;
     }): Promise<{ success: boolean; count: number; calendarsCount: number; error?: string }> => {
-      const token = options?.accessToken || state.settings.googleAccount.accessToken;
+      const token = options?.accessToken || (await ensureFreshGoogleAccessToken());
       if (!token) {
         return {
           success: false,
@@ -3756,11 +4890,21 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const timeMin = new Date(center.getFullYear(), center.getMonth() - 2, 1);
       const timeMax = new Date(center.getFullYear(), center.getMonth() + 4, 0, 23, 59, 59);
 
-      const res = await fetchGoogleCalendarEvents({
+      let res = await fetchGoogleCalendarEvents({
         accessToken: token,
         timeMinIso: timeMin.toISOString(),
         timeMaxIso: timeMax.toISOString(),
       });
+      if (!res.success && !options?.accessToken && /401|unauth|expired|invalid/i.test(res.error || '')) {
+        const fresh = await ensureFreshGoogleAccessToken(true);
+        if (fresh) {
+          res = await fetchGoogleCalendarEvents({
+            accessToken: fresh,
+            timeMinIso: timeMin.toISOString(),
+            timeMaxIso: timeMax.toISOString(),
+          });
+        }
+      }
 
       if (res.success) {
         setState((prev) => {
@@ -3837,39 +4981,50 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const signOutGoogle = useCallback(async () => {
-    if (state.settings.googleAccount.accessToken) {
-      await revokeGoogleAccessToken(state.settings.googleAccount.accessToken);
+    const acct = stateRef.current.settings.googleAccount;
+    if (acct.refreshToken || acct.accessToken) {
+      await revokeGoogleAccessToken(acct.refreshToken || acct.accessToken);
     }
     updateSettings({
       googleAccount: {
-        ...state.settings.googleAccount,
+        ...acct,
         connected: false,
         accessToken: '',
+        refreshToken: undefined,
         avatarUrl: undefined,
         tokenExpiresAt: undefined,
       },
     });
-  }, [state.settings.googleAccount, updateSettings]);
+  }, [updateSettings]);
 
   const testGoogleDrive = useCallback(async () => {
-    const token = state.settings.googleAccount.accessToken;
+    const token = await ensureFreshGoogleAccessToken();
     if (!token) {
       return { success: false, error: 'Google Account is not connected or token is missing.' };
     }
-    const res = await testGoogleDriveConnection(
+    let res = await testGoogleDriveConnection(
       token,
-      state.settings.googleAccount.driveFolderName || 'MemoryHub'
+      stateRef.current.settings.googleAccount.driveFolderName || 'MemoryHub'
     );
+    if (!res.success && /401|unauth|expired|invalid/i.test(res.error || '')) {
+      const fresh = await ensureFreshGoogleAccessToken(true);
+      if (fresh) {
+        res = await testGoogleDriveConnection(
+          fresh,
+          stateRef.current.settings.googleAccount.driveFolderName || 'MemoryHub'
+        );
+      }
+    }
     if (res.success && res.folderId) {
       updateSettings({
         googleAccount: {
-          ...state.settings.googleAccount,
+          ...stateRef.current.settings.googleAccount,
           driveFolderId: res.folderId,
         },
       });
     }
     return res;
-  }, [state.settings.googleAccount, updateSettings]);
+  }, [ensureFreshGoogleAccessToken, updateSettings]);
 
   const testFirestore = useCallback(async () => {
     if (!state.settings.firebaseConfig.projectId || !state.settings.firebaseConfig.apiKey) {
@@ -4099,6 +5254,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveProjectFile,
       quickCaptureMode,
       setQuickCaptureMode,
+      quickCaptureLaunchedFromWidget,
+      setQuickCaptureLaunchedFromWidget,
+      focusedTaskId,
+      setFocusedTaskId,
+      agentAutoStartVoice,
+      setAgentAutoStartVoice,
       agentPromptDraft,
       setAgentPromptDraft,
       agentPromptRefs,
@@ -4119,6 +5280,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       createTaskList,
       toggleTaskListWidgetVisibility,
       createTag,
+      deleteTag,
       createPage,
       updatePage,
       restorePageVersion,
@@ -4151,12 +5313,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteAgentMemory,
       applyEditProposalDecision,
       createAgentProposalForPage,
+      runningRoutineIds,
       createRoutine,
       updateRoutine,
       deleteRoutine,
       executeRoutineNow,
+      clearRoutineLogs,
       extractTaskFromGmailMessage,
       deleteGmailMessage,
+      restoreTrashedGmailMessage,
+      permanentlyDeleteTrashedGmailMessage,
+      emptyGmailTrash,
       restoreDismissedGmailMessages,
       syncGmailMessages,
       syncGoogleCalendarEvents,
@@ -4167,6 +5334,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       permanentlyPurgeTrashItem,
       updateSettings,
       navigateToItem,
+      ensureFreshGoogleAccessToken,
       signInWithGoogle,
       signOutGoogle,
       testGoogleDrive,
@@ -4189,6 +5357,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedFileId,
       activeProjectFile,
       quickCaptureMode,
+      quickCaptureLaunchedFromWidget,
+      focusedTaskId,
+      agentAutoStartVoice,
       agentPromptDraft,
       agentPromptRefs,
       agentSelectedConvId,
@@ -4206,6 +5377,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       createTaskList,
       toggleTaskListWidgetVisibility,
       createTag,
+      deleteTag,
       createPage,
       updatePage,
       restorePageVersion,
@@ -4238,12 +5410,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deleteAgentMemory,
       applyEditProposalDecision,
       createAgentProposalForPage,
+      runningRoutineIds,
       createRoutine,
       updateRoutine,
       deleteRoutine,
       executeRoutineNow,
+      clearRoutineLogs,
       extractTaskFromGmailMessage,
       deleteGmailMessage,
+      restoreTrashedGmailMessage,
+      permanentlyDeleteTrashedGmailMessage,
+      emptyGmailTrash,
       restoreDismissedGmailMessages,
       syncGmailMessages,
       syncGoogleCalendarEvents,
@@ -4254,6 +5431,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       permanentlyPurgeTrashItem,
       updateSettings,
       navigateToItem,
+      ensureFreshGoogleAccessToken,
       signInWithGoogle,
       signOutGoogle,
       testGoogleDrive,

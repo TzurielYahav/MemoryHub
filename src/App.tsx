@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Home,
   CheckSquare,
@@ -8,20 +8,23 @@ import {
   GitCompare,
   RefreshCw,
   Mail,
-  Smartphone,
   Trash2,
   Settings,
   Plus,
   Lock,
-  Mic,
   Sun,
   Moon,
-  Database,
   ChevronRight,
   ExternalLink,
   PanelLeftClose,
   PanelLeftOpen,
+  Menu,
+  X,
+  FolderKanban,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from './i18n/translations';
 import { searchWorkspace } from './services/searchEngine';
@@ -29,10 +32,8 @@ import { TaskManagerView } from './components/TaskManagerView';
 import { ProjectWorkspaceIdeView } from './components/ProjectWorkspaceIdeView';
 import { AgentWorkspaceView } from './components/AgentWorkspaceView';
 import { CalendarAndIntegrationsView } from './components/CalendarAndIntegrationsView';
-import {
-  AndroidWidgetPreviewView,
-  QuickCaptureModal,
-} from './components/AndroidWidgetAndQuickCapture';
+import { RoutinesView } from './components/RoutinesView';
+import { QuickCaptureModal } from './components/AndroidWidgetAndQuickCapture';
 import { SettingsAndTrashView } from './components/SettingsAndTrashView';
 import { DiffReviewCard } from './components/DiffReviewCard';
 
@@ -48,6 +49,10 @@ const WorkspaceShell: React.FC = () => {
     setSelectedPageId,
     setActiveProjectFile,
     setQuickCaptureMode,
+    setQuickCaptureLaunchedFromWidget,
+    setFocusedTaskId,
+    setAgentSelectedConvId,
+    setAgentAutoStartVoice,
     createProject,
     createPage,
     updateSettings,
@@ -66,8 +71,121 @@ const WorkspaceShell: React.FC = () => {
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjDesc, setNewProjDesc] = useState('');
-  const [newProjIcon, setNewProjIcon] = useState('🚀');
   const [isMainSidebarCollapsed, setIsMainSidebarCollapsed] = useState(false);
+  const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+
+  // Sync Android native StatusBar with light/dark theme and handle Android widget deep links
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const isDark =
+      state.settings.theme === 'dark' ||
+      (state.settings.theme === 'system' &&
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    void StatusBar.setStyle({ style: isDark ? Style.Dark : Style.Light }).catch(() => {});
+    void StatusBar.setBackgroundColor({ color: isDark ? '#0F172A' : '#FFFFFF' }).catch(() => {});
+  }, [state.settings.theme]);
+
+  const handledLaunchUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let urlHandle: { remove: () => Promise<void> } | null = null;
+    let backHandle: { remove: () => Promise<void> } | null = null;
+
+    const handleDeepLinkUrl = (url?: string | null) => {
+      if (!url) return;
+      try {
+        if (url.startsWith('memoryhub://open-task')) {
+          const parsed = new URL(url);
+          const taskId = parsed.searchParams.get('taskId');
+          setQuickCaptureMode('none');
+          setQuickCaptureLaunchedFromWidget(false);
+          setIsMobileDrawerOpen(false);
+          if (taskId) setFocusedTaskId(taskId);
+          setActiveNav('all-tasks');
+          return;
+        }
+        if (url.startsWith('memoryhub://quick-capture')) {
+          const parsed = new URL(url);
+          const mode = parsed.searchParams.get('mode');
+          setIsMobileDrawerOpen(false);
+          if (mode === 'quick-task') {
+            setQuickCaptureLaunchedFromWidget(true);
+            setQuickCaptureMode('task');
+          } else if (mode === 'quick-agent') {
+            setQuickCaptureMode('none');
+            setQuickCaptureLaunchedFromWidget(false);
+            setAgentSelectedConvId(null);
+            setActiveNav('agent');
+          } else if (mode === 'quick-voice') {
+            setQuickCaptureMode('none');
+            setQuickCaptureLaunchedFromWidget(false);
+            setAgentSelectedConvId(null);
+            setAgentAutoStartVoice(true);
+            setActiveNav('agent');
+          }
+        }
+      } catch {
+        // Ignore malformed deep link
+      }
+    };
+
+    // Handle cold-start deep link when app was launched directly from the widget
+    CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (launch?.url && handledLaunchUrlRef.current !== launch.url) {
+          handledLaunchUrlRef.current = launch.url;
+          handleDeepLinkUrl(launch.url);
+        }
+      })
+      .catch(() => {});
+
+    CapacitorApp.addListener('appUrlOpen', ({ url }) => {
+      handleDeepLinkUrl(url);
+    })
+      .then((h) => {
+        urlHandle = h;
+      })
+      .catch(() => {});
+
+    CapacitorApp.addListener('backButton', ({ canGoBack }) => {
+      if (isMobileDrawerOpen) {
+        setIsMobileDrawerOpen(false);
+        return;
+      }
+      if (activeNav !== 'home') {
+        setActiveNav('home');
+        return;
+      }
+      if (!canGoBack) {
+        void CapacitorApp.minimizeApp().catch(() => {});
+      }
+    })
+      .then((h) => {
+        backHandle = h;
+      })
+      .catch(() => {});
+
+    return () => {
+      urlHandle?.remove().catch(() => {});
+      backHandle?.remove().catch(() => {});
+    };
+  }, [
+    isMobileDrawerOpen,
+    activeNav,
+    setActiveNav,
+    setQuickCaptureMode,
+    setQuickCaptureLaunchedFromWidget,
+    setFocusedTaskId,
+    setAgentSelectedConvId,
+    setAgentAutoStartVoice,
+  ]);
+
+  const navigateAndCloseMobile = (nav: typeof activeNav) => {
+    setActiveNav(nav);
+    setIsMobileDrawerOpen(false);
+  };
 
   const activeProjects = useMemo(
     () => state.projects.filter((p) => !p.isDeleted),
@@ -114,45 +232,83 @@ const WorkspaceShell: React.FC = () => {
     return raw.filter((r) => r.itemType === searchFilterType);
   }, [state, searchQuery, searchFilterType]);
 
+  const mobileHeaderTitle =
+    activeNav === 'home'
+      ? t.nav.home
+      : activeNav === 'all-tasks'
+      ? t.nav.allTasks
+      : activeNav === 'calendar'
+      ? t.nav.calendar
+      : activeNav === 'search'
+      ? t.nav.search
+      : activeNav === 'agent'
+      ? t.nav.agent
+      : activeNav === 'review-inbox'
+      ? t.nav.reviewInbox
+      : activeNav === 'routines'
+      ? t.nav.routines
+      : activeNav === 'gmail'
+      ? t.nav.gmail
+      : activeNav === 'project'
+      ? currentProject?.name || 'Project'
+      : activeNav === 'trash'
+      ? t.nav.trash
+      : activeNav === 'settings'
+      ? t.nav.settings
+      : t.appName;
+
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
-      className="h-screen overflow-hidden flex bg-slate-100/80 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans"
+      className="h-[100dvh] overflow-hidden flex bg-slate-100/80 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans"
     >
-      {/* Left / Right Sidebar Navigation */}
-      {!isMainSidebarCollapsed && (
-        <aside className="w-64 shrink-0 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 flex flex-col justify-between p-3.5 select-none">
+      {/* Mobile Slide-Over Backdrop (Home page only) */}
+      {isMobileDrawerOpen && activeNav === 'home' && (
+        <div
+          onClick={() => setIsMobileDrawerOpen(false)}
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+
+      {/* Left / Right Sidebar Navigation (Static on md+, slide-over drawer on mobile Home only) */}
+      {(!isMainSidebarCollapsed || (isMobileDrawerOpen && activeNav === 'home')) && (
+        <aside
+          className={`${
+            isMobileDrawerOpen && activeNav === 'home'
+              ? 'fixed inset-y-0 start-0 z-50 flex shadow-2xl pt-safe pb-safe'
+              : 'hidden md:flex'
+          } ${
+            isMainSidebarCollapsed ? 'md:hidden' : ''
+          } w-64 shrink-0 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 flex-col justify-between p-3.5 select-none`}
+        >
           <div className="space-y-5 overflow-y-auto">
-            {/* App Brand & Quick Capture Button */}
+            {/* App Brand & Sidebar Collapse Button */}
             <div className="flex items-center justify-between px-1">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center font-black text-base shadow-sm">
-                  M
-                </div>
-                <div>
-                  <h1 className="font-extrabold text-sm tracking-tight text-slate-900 dark:text-white">
-                    {t.appName}
-                  </h1>
-                  <p className="text-[10px] text-slate-400">Windows & Android Sync</p>
-                </div>
+                <img
+                  src="./app-icon-512.png"
+                  alt={t.appName}
+                  className="w-9 h-9 rounded-2xl object-cover shadow-sm"
+                />
+                <h1 className="font-extrabold text-sm tracking-tight text-slate-900 dark:text-white">
+                  {t.appName}
+                </h1>
               </div>
 
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setQuickCaptureMode('task')}
-                  className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-100 transition"
-                  title="Quick Capture (Ctrl+Shift+Space)"
-                >
-                  <Plus className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => setIsMainSidebarCollapsed(true)}
-                  className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                  title="Collapse Main Sidebar"
-                >
+              <button
+                onClick={() => {
+                  if (isMobileDrawerOpen) setIsMobileDrawerOpen(false);
+                  else setIsMainSidebarCollapsed(true);
+                }}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                title={isMobileDrawerOpen ? 'Close Menu' : 'Collapse Main Sidebar'}
+              >
+                {isMobileDrawerOpen ? (
+                  <X className="w-4 h-4 md:hidden" />
+                ) : (
                   <PanelLeftClose className="w-4 h-4" />
-                </button>
-              </div>
+                )}
+              </button>
             </div>
 
           {/* Primary Navigation Links */}
@@ -171,14 +327,13 @@ const WorkspaceShell: React.FC = () => {
               },
               { id: 'routines', label: t.nav.routines, icon: RefreshCw },
               { id: 'gmail', label: t.nav.gmail, icon: Mail },
-              { id: 'android-widget', label: t.nav.androidWidget, icon: Smartphone },
             ].map((item) => {
               const Icon = item.icon;
               const active = activeNav === item.id;
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveNav(item.id as any)}
+                  onClick={() => navigateAndCloseMobile(item.id as any)}
                   className={`w-full flex items-center justify-between px-3 py-2 rounded-xl transition ${
                     active
                       ? 'bg-indigo-600 text-white font-semibold shadow-2xs'
@@ -229,7 +384,7 @@ const WorkspaceShell: React.FC = () => {
                     onClick={() => {
                       setSelectedProjectId(proj.id);
                       setSelectedFolderId(null);
-                      setActiveNav('project');
+                      navigateAndCloseMobile('project');
                     }}
                     className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs transition ${
                       isSelected
@@ -239,10 +394,9 @@ const WorkspaceShell: React.FC = () => {
                   >
                     <span
                       dir={detectTextDirection(proj.name)}
-                      className="flex items-center gap-2 truncate"
+                      className="truncate"
                     >
-                      <span>{proj.icon}</span>
-                      <span className="truncate">{proj.name}</span>
+                      {proj.name}
                     </span>
                     {proj.excludeFromAgent && (
                       <span title={t.project.excludeFromAgentDesc}>
@@ -256,19 +410,78 @@ const WorkspaceShell: React.FC = () => {
           </div>
         </div>
 
-        {/* Bottom Utility Links: Trash, Settings & Offline-First Status */}
+        {/* Bottom Utility Links: Trash, Settings, Language/Theme & Google Account */}
         <div className="space-y-1.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
-          {/* Quick Voice Agent Button */}
           <button
-            onClick={() => setQuickCaptureMode('voice-agent')}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-semibold hover:bg-rose-100 dark:hover:bg-rose-950 transition"
-            title="Instant Voice to Agent (FR-12.6)"
+            onClick={() => navigateAndCloseMobile('trash')}
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl transition ${
+              activeNav === 'trash'
+                ? 'bg-rose-600 text-white font-semibold'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
           >
-            <Mic className="w-3.5 h-3.5" />
-            <span>Voice Agent</span>
+            <span className="flex items-center gap-2">
+              <Trash2 className="w-4 h-4" />
+              <span>{t.nav.trash}</span>
+            </span>
+            {trashCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                {trashCount}
+              </span>
+            )}
           </button>
 
-          {/* Google Account Status / Sign-In Button */}
+          <button
+            onClick={() => navigateAndCloseMobile('settings')}
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl transition ${
+              activeNav === 'settings'
+                ? 'bg-indigo-600 text-white font-semibold'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Settings className="w-4 h-4" />
+              <span>{t.nav.settings}</span>
+            </span>
+          </button>
+
+          {/* Language & Theme Controls */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              onClick={() =>
+                updateSettings({
+                  language: state.settings.language === 'he' ? 'en' : 'he',
+                })
+              }
+              className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition text-center"
+              title="Switch UI Language & RTL/LTR Layout"
+            >
+              {state.settings.language === 'he' ? '🇺🇸 EN' : '🇮🇱 עברית'}
+            </button>
+            <button
+              onClick={() =>
+                updateSettings({
+                  theme: state.settings.theme === 'dark' ? 'light' : 'dark',
+                })
+              }
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-xs font-medium"
+              title="Toggle Light / Dark Theme"
+            >
+              {state.settings.theme === 'dark' ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Light</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Dark</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Google Account Status / Sign-In Button (Bottom) */}
           {state.settings.googleAccount.connected ? (
             <button
               onClick={() => setActiveNav('settings')}
@@ -310,101 +523,53 @@ const WorkspaceShell: React.FC = () => {
               <span>Google Sign In</span>
             </button>
           )}
-
-          {/* Language & Theme Controls */}
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              onClick={() =>
-                updateSettings({
-                  language: state.settings.language === 'he' ? 'en' : 'he',
-                })
-              }
-              className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition text-center"
-              title="Switch UI Language & RTL/LTR Layout"
-            >
-              {state.settings.language === 'he' ? '🇺🇸 EN' : '🇮🇱 עברית'}
-            </button>
-            <button
-              onClick={() =>
-                updateSettings({
-                  theme: state.settings.theme === 'dark' ? 'light' : 'dark',
-                })
-              }
-              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-xs font-medium"
-              title="Toggle Light / Dark Theme"
-            >
-              {state.settings.theme === 'dark' ? (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Light</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-slate-600" />
-                  <span>Dark</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          <button
-            onClick={() => setActiveNav('trash')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl transition ${
-              activeNav === 'trash'
-                ? 'bg-rose-600 text-white font-semibold'
-                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <Trash2 className="w-4 h-4" />
-              <span>{t.nav.trash}</span>
-            </span>
-            {trashCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                {trashCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => setActiveNav('settings')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl transition ${
-              activeNav === 'settings'
-                ? 'bg-indigo-600 text-white font-semibold'
-                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <Settings className="w-4 h-4" />
-              <span>{t.nav.settings}</span>
-            </span>
-          </button>
-
-          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70 text-[11px] text-slate-500 flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
-              <Database className="w-3.5 h-3.5" />
-              {t.sync.offlineReady}
-            </span>
-            <span className="font-mono text-[10px]">
-              {state.usageStats.writesToday}w
-            </span>
-          </div>
         </div>
       </aside>
       )}
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Mobile Top App Bar — Home page only */}
+        {activeNav === 'home' && (
+          <header className="md:hidden pt-safe bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setIsMobileDrawerOpen(true)}
+                className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Open menu"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <span className="font-bold text-sm text-slate-900 dark:text-white truncate">
+                {mobileHeaderTitle}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuickCaptureMode('task')}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Task</span>
+            </button>
+          </header>
+        )}
+
         {/* Main Workspace Body */}
         <main
-          className={`flex-1 ${
+          className={`flex-1 min-h-0 ${
+            activeNav !== 'home' ? 'pt-safe md:pt-0' : ''
+          } ${
             activeNav === 'project'
               ? 'p-0 overflow-y-auto lg:overflow-hidden'
-              : 'p-6 overflow-y-auto'
+              : activeNav === 'agent'
+              ? 'p-0 overflow-hidden flex flex-col'
+              : 'p-3.5 sm:p-6 overflow-y-auto'
           }`}
         >
           {isMainSidebarCollapsed && activeNav !== 'project' && (
-            <div className="mb-4">
+            <div className="hidden md:block mb-4">
               <button
                 type="button"
                 onClick={() => setIsMainSidebarCollapsed(false)}
@@ -518,15 +683,12 @@ const WorkspaceShell: React.FC = () => {
                         className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-400 cursor-pointer transition shadow-2xs space-y-3"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
-                            <span className="text-2xl">{proj.icon}</span>
-                            <h4
-                              dir={detectTextDirection(proj.name)}
-                              className="font-bold text-base text-slate-900 dark:text-white"
-                            >
-                              {proj.name}
-                            </h4>
-                          </div>
+                          <h4
+                            dir={detectTextDirection(proj.name)}
+                            className="font-bold text-base text-slate-900 dark:text-white"
+                          >
+                            {proj.name}
+                          </h4>
                           {proj.excludeFromAgent && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
                               <Lock className="w-3 h-3" /> {t.home.excludeFromAgentBadge}
@@ -557,7 +719,7 @@ const WorkspaceShell: React.FC = () => {
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                   {t.home.todayTasks}
                 </h3>
-                <TaskManagerView projectId={null} folderId={null} />
+                <TaskManagerView projectId={null} folderId={null} isGlobalView />
               </div>
             </div>
           )}
@@ -565,20 +727,42 @@ const WorkspaceShell: React.FC = () => {
           {/* =================================================================
               2. IDE-STYLE PROJECT WORKSPACE VIEW (Tasks + Folder Tree | Editor)
              ================================================================= */}
-          {activeNav === 'project' && currentProject && (
-            <ProjectWorkspaceIdeView
-              project={currentProject}
-              isMainSidebarCollapsed={isMainSidebarCollapsed}
-              onShowMainSidebar={() => setIsMainSidebarCollapsed(false)}
-            />
-          )}
+          {activeNav === 'project' &&
+            (currentProject ? (
+              <ProjectWorkspaceIdeView
+                project={currentProject}
+                isMainSidebarCollapsed={isMainSidebarCollapsed}
+                onShowMainSidebar={() => setIsMainSidebarCollapsed(false)}
+                onOpenNewProjectModal={() => setShowNewProjectModal(true)}
+              />
+            ) : (
+              <div className="h-full flex items-center justify-center p-6">
+                <div className="max-w-sm w-full p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-3 shadow-2xs">
+                  <FolderKanban className="w-8 h-8 text-indigo-600 mx-auto" />
+                  <h3 className="font-bold text-base text-slate-900 dark:text-white">
+                    No projects yet
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Create your first project to organize tasks, pages, canvases, and files.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewProjectModal(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>{t.nav.newProject}</span>
+                  </button>
+                </div>
+              </div>
+            ))}
 
           {/* =================================================================
               3. GLOBAL ALL TASKS VIEW
              ================================================================= */}
           {activeNav === 'all-tasks' && (
             <div className="max-w-6xl mx-auto">
-              <TaskManagerView projectId={null} folderId={null} />
+              <TaskManagerView projectId={null} folderId={null} isGlobalView />
             </div>
           )}
 
@@ -629,7 +813,7 @@ const WorkspaceShell: React.FC = () => {
                       }
                       className="rounded text-indigo-600"
                     />
-                    <span>Bilingual Semantic Expansion (FR-11.3)</span>
+                    <span>Bilingual Semantic Expansion</span>
                   </label>
                 </div>
               </div>
@@ -682,14 +866,7 @@ const WorkspaceShell: React.FC = () => {
             <CalendarAndIntegrationsView section="calendar" />
           )}
           {activeNav === 'gmail' && <CalendarAndIntegrationsView section="gmail" />}
-          {activeNav === 'routines' && (
-            <CalendarAndIntegrationsView section="routines" />
-          )}
-
-          {/* =================================================================
-              7. ANDROID WIDGET CONFIGURATOR & LIVE SIMULATOR (FR-12)
-             ================================================================= */}
-          {activeNav === 'android-widget' && <AndroidWidgetPreviewView />}
+          {activeNav === 'routines' && <RoutinesView />}
 
           {/* =================================================================
               8. SETTINGS & TRASH VIEWS (FR-1.7, FR-13, FR-14)
@@ -697,6 +874,35 @@ const WorkspaceShell: React.FC = () => {
           {activeNav === 'trash' && <SettingsAndTrashView mode="trash" />}
           {activeNav === 'settings' && <SettingsAndTrashView mode="settings" />}
         </main>
+
+        {/* Mobile Bottom Navigation Bar (Android phones): Home, Tasks, Agent, Projects, Settings */}
+        <nav className="md:hidden pb-safe bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 px-1 py-1 shrink-0">
+          {[
+            { id: 'home', label: t.nav.home, icon: Home },
+            { id: 'all-tasks', label: t.nav.allTasks, icon: CheckSquare },
+            { id: 'agent', label: t.nav.agent, icon: Sparkles },
+            { id: 'project', label: 'Projects', icon: FolderKanban },
+            { id: 'settings', label: t.nav.settings, icon: Settings },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeNav === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => navigateAndCloseMobile(tab.id as any)}
+                className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10px] font-semibold transition ${
+                  active
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span className="truncate max-w-full px-0.5">{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
       {/* Floating Quick Capture & Instant Voice Modal (FR-12.3, FR-12.5, FR-12.6, FR-13.2) */}
@@ -707,23 +913,15 @@ const WorkspaceShell: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-xl space-y-4">
             <h3 className="font-bold text-base">{t.nav.newProject}</h3>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={newProjIcon}
-                onChange={(e) => setNewProjIcon(e.target.value)}
-                className="w-14 text-center text-lg rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-              />
-              <input
-                type="text"
-                autoFocus
-                dir={detectTextDirection(newProjName)}
-                value={newProjName}
-                onChange={(e) => setNewProjName(e.target.value)}
-                placeholder="Project Name / שם הפרויקט..."
-                className="flex-1 px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-              />
-            </div>
+            <input
+              type="text"
+              autoFocus
+              dir={detectTextDirection(newProjName)}
+              value={newProjName}
+              onChange={(e) => setNewProjName(e.target.value)}
+              placeholder="Project Name / שם הפרויקט..."
+              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+            />
             <textarea
               dir={detectTextDirection(newProjDesc)}
               value={newProjDesc}
@@ -742,7 +940,7 @@ const WorkspaceShell: React.FC = () => {
               <button
                 onClick={() => {
                   if (!newProjName.trim()) return;
-                  createProject(newProjName.trim(), newProjDesc.trim(), newProjIcon, '#4F46E5');
+                  createProject(newProjName.trim(), newProjDesc.trim(), '', '#4F46E5');
                   setNewProjName('');
                   setNewProjDesc('');
                   setShowNewProjectModal(false);

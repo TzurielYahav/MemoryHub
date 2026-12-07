@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_task_row"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:paddingStart="2dp"
+    android:paddingEnd="4dp"
+    android:paddingTop="3dp"
+    android:paddingBottom="3dp">
+
+    <!-- Dedicated Checkbox Target: ONLY clicking this completes the task -->
+    <ImageView
+        android:id="@+id/btn_task_check"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:padding="6dp"
+        android:src="@drawable/ic_widget_checkbox"
+        android:scaleType="centerInside"
+        android:contentDescription="Complete task" />
+
+    <!-- Dedicated Task Body Target: clicking opens the task in the app -->
+    <LinearLayout
+        android:id="@+id/widget_task_body"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:paddingStart="8dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/txt_task_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:textColor="#F4F4F5"
+            android:textSize="15.5sp"
+            android:textStyle="normal" />
+    </LinearLayout>
+</LinearLayout>

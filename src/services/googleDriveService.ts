@@ -33,6 +33,15 @@ export interface DriveSyncSummary {
 }
 
 /**
+ * Returns true if the Drive file ID is empty or a local/demo placeholder
+ * (never a real Google Drive file ID).
+ */
+export function isPlaceholderDriveFileId(id?: string | null): boolean {
+  if (!id) return true;
+  return id.startsWith('gdrive-') || id.startsWith('drive-file-');
+}
+
+/**
  * Searches for or creates a dedicated top-level folder on the user's Google Drive (e.g. "MemoryHub")
  */
 export async function getOrCreateDriveFolder(
