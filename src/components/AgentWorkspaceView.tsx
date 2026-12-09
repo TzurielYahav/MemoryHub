@@ -36,9 +36,11 @@ import { AgentPromptRef, useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
 import { getActiveAgentMemories } from '../services/agentMemoryService';
 import {
+  GeminiLiveErrorKind,
   GeminiLiveStatus,
   GeminiLiveVoiceSession,
 } from '../services/geminiLiveService';
+import { StandardVoiceChatSession } from '../services/voiceFallbackService';
 import { DiffReviewCard } from './DiffReviewCard';
 import { MarkdownMessage } from './MarkdownMessage';
 
@@ -129,6 +131,7 @@ function renderStepStatusIcon(status: AgentRunStep['status']) {
 export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = 'chat' }) => {
   const {
     state,
+    isLoaded,
     setActiveNav,
     agentPromptDraft,
     setAgentPromptDraft,
@@ -185,8 +188,9 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   }, []);
   const [selectedTokenDate, setSelectedTokenDate] = useState<string>(todayDateKey);
 
-  // Gemini Live Real-Time Voice Chat state
+  // Gemini Live / Standard Fallback Voice Chat state
   const [liveVoiceStatus, setLiveVoiceStatus] = useState<GeminiLiveStatus>('idle');
+  const [liveVoiceMode, setLiveVoiceMode] = useState<'live' | 'standard'>('live');
   const [liveVoiceDetail, setLiveVoiceDetail] = useState('');
   const [liveVoiceMuted, setLiveVoiceMuted] = useState(false);
   const [liveVoiceError, setLiveVoiceError] = useState<string | null>(null);
@@ -228,22 +232,23 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   }, [isModelPickerOpen]);
 
   const liveSessionRef = useRef<GeminiLiveVoiceSession | null>(null);
+  const fallbackVoiceSessionRef = useRef<StandardVoiceChatSession | null>(null);
   const stateRef = useRef(state);
   const executorsRef = useRef(getAgentToolExecutors);
+  const sendAgentPromptRef = useRef(sendAgentPrompt);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
-
-  useEffect(() => {
-    executorsRef.current = getAgentToolExecutors;
-  }, [getAgentToolExecutors]);
+  // Keep refs synchronously up-to-date so widget cold-start effects never read stale pre-hydration state
+  stateRef.current = state;
+  executorsRef.current = getAgentToolExecutors;
+  sendAgentPromptRef.current = sendAgentPrompt;
 
   useEffect(() => {
     return () => {
       liveSessionRef.current?.stop();
       liveSessionRef.current = null;
+      fallbackVoiceSessionRef.current?.stop();
+      fallbackVoiceSessionRef.current = null;
     };
   }, []);
 
@@ -578,15 +583,58 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     setEditingMemoryText('');
   };
 
-  // Real-Time Gemini Live Voice Chat (native multilingual — no manual language toggle needed)
+  // Real-Time Gemini Live Voice Chat with automatic Standard Voice fallback
   const stopGeminiLiveVoice = () => {
     liveSessionRef.current?.stop();
     liveSessionRef.current = null;
+    fallbackVoiceSessionRef.current?.stop();
+    fallbackVoiceSessionRef.current = null;
     setLiveVoiceStatus('idle');
+    setLiveVoiceMode('live');
     setLiveVoiceDetail('');
     setLiveVoiceMuted(false);
     setLiveVoiceToolLabel(null);
     setLiveTranscript({ userText: '', assistantText: '' });
+  };
+
+  const startStandardVoiceFallback = async (convId: string, notice?: string) => {
+    liveSessionRef.current?.stop();
+    liveSessionRef.current = null;
+    fallbackVoiceSessionRef.current?.stop();
+
+    setLiveVoiceMode('standard');
+    setLiveVoiceMuted(false);
+    setLiveVoiceToolLabel(null);
+    if (notice) {
+      setLiveVoiceError(notice);
+    }
+
+    const fallbackSession = new StandardVoiceChatSession({
+      getSettings: () => stateRef.current.settings,
+      sendPrompt: async (spokenText) => {
+        return await sendAgentPromptRef.current(spokenText, convId, null);
+      },
+      callbacks: {
+        onStatusChange: (status, detail) => {
+          setLiveVoiceStatus(status);
+          setLiveVoiceDetail(detail || '');
+          if (status !== 'tool_running') {
+            setLiveVoiceToolLabel(null);
+          }
+        },
+        onLiveTranscript: (info) => {
+          setLiveTranscript(info);
+        },
+        onError: (msg) => {
+          setLiveVoiceError(msg);
+          setLiveVoiceStatus('idle');
+          fallbackVoiceSessionRef.current = null;
+        },
+      },
+    });
+
+    fallbackVoiceSessionRef.current = fallbackSession;
+    await fallbackSession.start();
   };
 
   const toggleGeminiLiveVoice = async () => {
@@ -609,6 +657,21 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     };
     const convId = convForSession.id;
 
+    const currentSettings = stateRef.current.settings;
+    const hasGeminiKey = Boolean((currentSettings.apiKeys.gemini || '').trim());
+    const hasSelectedProviderKey = Boolean(
+      (currentSettings.apiKeys[currentSettings.selectedProvider] || '').trim()
+    );
+
+    // If user doesn't have a Gemini key (e.g. using Claude or OpenAI), go directly to Standard Voice Mode
+    if (!hasGeminiKey && hasSelectedProviderKey) {
+      await startStandardVoiceFallback(convId);
+      return;
+    }
+
+    setLiveVoiceMode('live');
+    let liveModelConnected = false;
+
     const session = new GeminiLiveVoiceSession({
       getState: () => stateRef.current,
       getExecutors: () => executorsRef.current(),
@@ -621,6 +684,9 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
             setLiveVoiceToolLabel(null);
           }
         },
+        onModelResolved: () => {
+          liveModelConnected = true;
+        },
         onLiveTranscript: (info) => {
           setLiveTranscript(info);
         },
@@ -630,10 +696,28 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
         onTurnComplete: (turn) => {
           appendLiveVoiceTurn(convId, turn);
         },
-        onError: (msg) => {
+        onError: (msg, kind?: GeminiLiveErrorKind) => {
+          liveSessionRef.current = null;
+          const canFallbackToStandard =
+            !liveModelConnected &&
+            kind !== 'mic_denied' &&
+            kind !== 'auth_error' &&
+            Boolean(
+              (
+                stateRef.current.settings.apiKeys[stateRef.current.settings.selectedProvider] || ''
+              ).trim()
+            );
+
+          if (canFallbackToStandard) {
+            void startStandardVoiceFallback(
+              convId,
+              `${msg} — switched to Standard Voice mode automatically.`
+            );
+            return;
+          }
+
           setLiveVoiceError(msg);
           setLiveVoiceStatus('idle');
-          liveSessionRef.current = null;
         },
       },
     });
@@ -642,19 +726,21 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     await session.start();
   };
 
-  // Auto-start real voice conversation when launched from Android widget voice button
+  // Auto-start real voice conversation when launched from Android widget voice button,
+  // waiting until IndexedDB workspace state (including API keys) has finished loading.
   useEffect(() => {
-    if (mode !== 'chat' || !agentAutoStartVoice) return;
+    if (mode !== 'chat' || !agentAutoStartVoice || !isLoaded) return;
     setAgentAutoStartVoice(false);
     if (liveVoiceStatus === 'idle') {
       void toggleGeminiLiveVoice();
     }
-  }, [mode, agentAutoStartVoice]);
+  }, [mode, agentAutoStartVoice, isLoaded]);
 
   const toggleLiveVoiceMute = () => {
     const next = !liveVoiceMuted;
     setLiveVoiceMuted(next);
     liveSessionRef.current?.setMuted(next);
+    fallbackVoiceSessionRef.current?.setMuted(next);
   };
 
   // Dedicated Review Inbox Mode (FR-10.6 & FR-7.9)
@@ -1599,12 +1685,32 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                       : 'text-emerald-600 animate-pulse'
                   }`}
                 />
-                <span>Gemini Live Voice</span>
+                <span>{liveVoiceMode === 'live' ? 'Gemini Live Voice' : 'Standard Voice Chat'}</span>
                 <span className="font-normal text-slate-600 dark:text-slate-300">
                   — {liveVoiceDetail || liveVoiceStatus}
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
+                {liveVoiceMode === 'standard' && liveVoiceStatus === 'listening' && (
+                  <button
+                    type="button"
+                    onClick={() => fallbackVoiceSessionRef.current?.sendNow()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition"
+                  >
+                    <Send className="w-3 h-3" />
+                    Send Now
+                  </button>
+                )}
+                {liveVoiceMode === 'standard' && liveVoiceStatus === 'speaking' && (
+                  <button
+                    type="button"
+                    onClick={() => fallbackVoiceSessionRef.current?.interruptSpeaking()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold transition"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    Interrupt
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={toggleLiveVoiceMute}
@@ -1623,7 +1729,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition"
                 >
                   <PhoneOff className="w-3.5 h-3.5" />
-                  End Live
+                  {liveVoiceMode === 'live' ? 'End Live' : 'End Voice'}
                 </button>
               </div>
             </div>
@@ -1654,14 +1760,20 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           </div>
         )}
 
-        {/* Gemini Live Error Banner */}
+        {/* Gemini Live Error / Fallback Info Banner */}
         {liveVoiceError && (
-          <div className="px-4 py-2 border-t border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+          <div
+            className={`px-4 py-2 border-t text-xs flex items-center justify-between gap-2 ${
+              liveVoiceStatus !== 'idle'
+                ? 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                : 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+            }`}
+          >
             <span>{liveVoiceError}</span>
             <button
               type="button"
               onClick={() => setLiveVoiceError(null)}
-              className="opacity-70 hover:opacity-100"
+              className="opacity-70 hover:opacity-100 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>

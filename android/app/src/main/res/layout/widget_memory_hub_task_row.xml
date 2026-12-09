@@ -7,14 +7,14 @@
     android:gravity="center_vertical"
     android:paddingStart="2dp"
     android:paddingEnd="4dp"
-    android:paddingTop="3dp"
-    android:paddingBottom="3dp">
+    android:paddingTop="5dp"
+    android:paddingBottom="5dp">
 
     <!-- Dedicated Checkbox Target: ONLY clicking this completes the task -->
     <ImageView
         android:id="@+id/btn_task_check"
-        android:layout_width="34dp"
-        android:layout_height="34dp"
+        android:layout_width="38dp"
+        android:layout_height="38dp"
         android:padding="6dp"
         android:src="@drawable/ic_widget_checkbox"
         android:scaleType="centerInside"
@@ -26,9 +26,9 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:paddingStart="8dp"
-        android:paddingTop="4dp"
-        android:paddingBottom="4dp"
+        android:paddingStart="10dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp"
         android:orientation="vertical">
 
         <TextView
@@ -38,7 +38,7 @@
             android:maxLines="1"
             android:ellipsize="end"
             android:textColor="#F4F4F5"
-            android:textSize="15.5sp"
+            android:textSize="18sp"
             android:textStyle="normal" />
     </LinearLayout>
 </LinearLayout>

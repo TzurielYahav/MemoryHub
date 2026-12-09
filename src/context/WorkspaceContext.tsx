@@ -286,7 +286,7 @@ interface WorkspaceContextValue {
     streamingText?: string;
     tokenUsage?: AgentTokenUsage;
   } | null;
-  sendAgentPrompt: (prompt: string, conversationId: string, scopeProjectId: string | null) => Promise<void>;
+  sendAgentPrompt: (prompt: string, conversationId: string, scopeProjectId: string | null) => Promise<string | null>;
   cancelAgentRun: () => void;
   resetAiTokenUsage: () => void;
   createNewConversation: (scopeProjectId: string | null) => AgentConversation;
@@ -2561,9 +2561,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const sendAgentPrompt = useCallback(
-    async (prompt: string, conversationId: string, scopeProjectId: string | null) => {
+    async (
+      prompt: string,
+      conversationId: string,
+      scopeProjectId: string | null
+    ): Promise<string | null> => {
       const trimmed = prompt.trim();
-      if (!trimmed) return;
+      if (!trimmed) return null;
       const now = new Date().toISOString();
 
       const existingConv = stateRef.current.conversations.find((c) => c.id === conversationId);
@@ -2773,6 +2777,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               // Ignore non-critical background summarization failures
             });
         }
+        return turnResult.assistantMessage.content || null;
       } finally {
         agentAbortControllerRef.current = null;
         setLiveAgentRunState(null);

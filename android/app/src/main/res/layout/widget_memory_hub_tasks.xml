@@ -67,6 +67,6 @@
         android:gravity="center"
         android:text="No pending tasks"
         android:textColor="#A1A1AA"
-        android:textSize="14sp"
+        android:textSize="16sp"
         android:visibility="gone" />
 </LinearLayout>

@@ -1,11 +1,15 @@
 /**
  * Gemini Live API (BidiGenerateContent) Real-Time Voice Chat Service
  *
- * - Auto-discovers the best available `bidiGenerateContent` Live model for the user's API key.
- * - Streams 16kHz 16-bit PCM microphone audio over WebSocket (`wss://`).
+ * - Auto-discovers the best available `bidiGenerateContent` Live model for the user's API key
+ *   (paginating ListModels across v1beta and v1alpha, excluding translation-only models).
+ * - Sanitizes `functionDeclarations` for strict Live API schema validation (omitting empty
+ *   `parameters` objects that otherwise trigger immediate WebSocket 1007 Invalid Argument).
+ * - Streams 16kHz 16-bit PCM microphone audio via the current `realtimeInput.audio` format
+ *   (not deprecated `mediaChunks`).
  * - Plays back 24kHz 16-bit PCM native audio responses with instant barge-in interruption.
  * - Executes Memory Hub workspace tools with deterministic guardrails mid-conversation.
- * - Streams live input/output transcripts & token usage back to the chat UI.
+ * - Captures and surfaces real WebSocket close codes / API reasons instead of swallowing them.
  */
 
 import {
@@ -19,6 +23,7 @@ import {
 import {
   AGENT_TOOL_DEFINITIONS,
   AgentToolExecutors,
+  ToolSchemaDef,
   executeAgentToolWithGuardrails,
 } from './agentTools';
 import { buildMinimalSystemContext } from './aiAgentService';
@@ -30,6 +35,13 @@ export type GeminiLiveStatus =
   | 'speaking'
   | 'tool_running'
   | 'error';
+
+export type GeminiLiveErrorKind =
+  | 'missing_key'
+  | 'mic_denied'
+  | 'auth_error'
+  | 'api_error'
+  | 'network_error';
 
 export interface GeminiLiveTurnPayload {
   userText: string;
@@ -49,65 +61,252 @@ export interface GeminiLiveCallbacks {
   onLiveTranscript?: (info: { userText: string; assistantText: string }) => void;
   onToolActivity?: (label: string) => void;
   onTurnComplete: (turn: GeminiLiveTurnPayload) => void;
-  onError: (message: string) => void;
+  onError: (message: string, kind?: GeminiLiveErrorKind) => void;
 }
 
-const FALLBACK_LIVE_MODELS = [
-  'gemini-3.8-live',
-  'gemini-2.5-flash-native-audio-preview-12-2025',
-  'gemini-2.5-flash-native-audio-preview-09-2025',
-  'gemini-2.0-flash-live-001',
+export interface DiscoveredLiveModelCandidate {
+  modelId: string;
+  apiVersion: 'v1beta' | 'v1alpha';
+}
+
+export interface LiveModelDiscoveryResult {
+  candidates: DiscoveredLiveModelCandidate[];
+  authError?: string;
+}
+
+export const FALLBACK_LIVE_MODELS: DiscoveredLiveModelCandidate[] = [
+  { modelId: 'gemini-4-live', apiVersion: 'v1beta' },
+  { modelId: 'gemini-3.1-flash-live-preview', apiVersion: 'v1beta' },
+  { modelId: 'gemini-3.8-live', apiVersion: 'v1beta' },
+  { modelId: 'gemini-2.5-flash-native-audio-latest', apiVersion: 'v1beta' },
+  { modelId: 'gemini-2.5-flash-native-audio-preview-12-2025', apiVersion: 'v1beta' },
+  { modelId: 'gemini-2.5-flash-native-audio-preview-09-2025', apiVersion: 'v1beta' },
 ];
+
+const SCHEMA_TYPE_MAP: Record<string, string> = {
+  object: 'OBJECT',
+  string: 'STRING',
+  number: 'NUMBER',
+  integer: 'INTEGER',
+  boolean: 'BOOLEAN',
+  array: 'ARRAY',
+};
+
+/**
+ * Recursively converts a JSON-Schema-like tool parameter definition into Gemini Live's
+ * strict protobuf Schema format:
+ * - Uppercases type tokens (`OBJECT`, `STRING`, `NUMBER`, `BOOLEAN`, `ARRAY`)
+ * - Removes empty `properties: {}` objects (which trigger WebSocket 1007 Invalid Argument)
+ * - Removes empty `required: []` arrays and filters `required` to existing property keys
+ */
+export function sanitizeLiveSchema(schema: any): Record<string, any> | undefined {
+  if (!schema || typeof schema !== 'object') return undefined;
+
+  const rawType = typeof schema.type === 'string' ? schema.type.toLowerCase() : '';
+  const mappedType = SCHEMA_TYPE_MAP[rawType] || (schema.type ? String(schema.type).toUpperCase() : undefined);
+
+  const out: Record<string, any> = {};
+  if (mappedType) out.type = mappedType;
+  if (typeof schema.description === 'string' && schema.description.trim()) {
+    out.description = schema.description.trim();
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    out.enum = schema.enum.map((v: any) => String(v));
+  }
+
+  if (mappedType === 'OBJECT') {
+    const rawProps = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    const sanitizedProps: Record<string, any> = {};
+    for (const [key, propVal] of Object.entries(rawProps)) {
+      const cleaned = sanitizeLiveSchema(propVal);
+      if (cleaned) {
+        sanitizedProps[key] = cleaned;
+      }
+    }
+    const propKeys = Object.keys(sanitizedProps);
+    if (propKeys.length === 0) {
+      // Gemini Live rejects OBJECT schemas with empty properties
+      return undefined;
+    }
+    out.properties = sanitizedProps;
+    if (Array.isArray(schema.required) && schema.required.length > 0) {
+      const validRequired = schema.required.filter((k: any) => typeof k === 'string' && k in sanitizedProps);
+      if (validRequired.length > 0) {
+        out.required = validRequired;
+      }
+    }
+  } else if (mappedType === 'ARRAY') {
+    const cleanedItems = sanitizeLiveSchema(schema.items) || { type: 'STRING' };
+    out.items = cleanedItems;
+  }
+
+  return out;
+}
+
+/**
+ * Builds strict Gemini Live `functionDeclarations` from `AGENT_TOOL_DEFINITIONS`.
+ * Zero-argument tools omit `parameters` entirely so Live setup never fails with 1007.
+ */
+export function buildLiveFunctionDeclarations(
+  definitions: ToolSchemaDef[] = AGENT_TOOL_DEFINITIONS
+): Array<Record<string, any>> {
+  return definitions.map((def) => {
+    const decl: Record<string, any> = {
+      name: def.name,
+      description: def.description,
+    };
+    const sanitizedParams = sanitizeLiveSchema(def.parameters);
+    if (sanitizedParams) {
+      decl.parameters = sanitizedParams;
+    }
+    return decl;
+  });
+}
+
+function scoreLiveModel(name: string): number {
+  const l = name.toLowerCase();
+  let s = 0;
+  if (l.startsWith('gemini-4')) s += 320;
+  else if (l.startsWith('gemini-3.8')) s += 280;
+  else if (l.startsWith('gemini-3.1')) s += 270;
+  else if (l.startsWith('gemini-3')) s += 250;
+  else if (l.startsWith('gemini-2.5')) s += 210;
+  else if (l.startsWith('gemini-2.0')) s += 120;
+
+  if (l.includes('native-audio')) s += 55;
+  if (l.includes('live')) s += 45;
+  if (l.includes('latest')) s += 20;
+  if (l.includes('flash')) s += 15;
+  if (l.includes('12-2025')) s += 10;
+  if (l.includes('preview')) s -= 5;
+  if (l.includes('exp')) s -= 40;
+  if (l.includes('deprecated')) s -= 150;
+  return -s;
+}
+
+function isDisallowedLiveModel(name: string): boolean {
+  const l = name.toLowerCase();
+  // Exclude translation-only or deprecated/non-conversational models
+  return l.includes('translate') || l.includes('embedding') || l.includes('imagen');
+}
+
+async function listLiveModelsForVersion(
+  apiKey: string,
+  apiVersion: 'v1beta' | 'v1alpha'
+): Promise<{ models: string[]; authError?: string }> {
+  const discovered: string[] = [];
+  let pageToken = '';
+
+  for (let page = 0; page < 5; page++) {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 7000);
+    const params = new URLSearchParams({
+      key: apiKey,
+      pageSize: '1000',
+    });
+    if (pageToken) {
+      params.set('pageToken', pageToken);
+    }
+
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/${apiVersion}/models?${params.toString()}`,
+        { signal: controller.signal }
+      );
+      globalThis.clearTimeout(timer);
+
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errBody = await res.json();
+          detail = errBody?.error?.message || '';
+        } catch {
+          // ignore
+        }
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          (res.status === 400 && /api key|invalid/i.test(detail))
+        ) {
+          return {
+            models: [],
+            authError: `Gemini API key rejected (${res.status})${detail ? `: ${detail}` : ''}`,
+          };
+        }
+        break;
+      }
+
+      const data = await res.json();
+      const rawModels: any[] = Array.isArray(data?.models) ? data.models : [];
+      for (const m of rawModels) {
+        const methods: string[] = Array.isArray(m?.supportedGenerationMethods)
+          ? m.supportedGenerationMethods
+          : [];
+        if (!methods.includes('bidiGenerateContent')) continue;
+        const cleanName = String(m.name || '').replace(/^models\//, '').trim();
+        if (cleanName && !isDisallowedLiveModel(cleanName) && !discovered.includes(cleanName)) {
+          discovered.push(cleanName);
+        }
+      }
+
+      pageToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+      if (!pageToken) break;
+    } catch {
+      globalThis.clearTimeout(timer);
+      break;
+    }
+  }
+
+  discovered.sort((a, b) => scoreLiveModel(a) - scoreLiveModel(b));
+  return { models: discovered };
+}
 
 /**
  * Discovers Live models supporting `bidiGenerateContent` for the given Gemini API key.
+ * Paginates ListModels across `v1beta` and `v1alpha`, then appends deduplicated curated fallbacks.
+ */
+export async function discoverGeminiLiveModelsWithDetails(
+  apiKey: string
+): Promise<LiveModelDiscoveryResult> {
+  const candidates: DiscoveredLiveModelCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (modelId: string, apiVersion: 'v1beta' | 'v1alpha') => {
+    const key = `${apiVersion}:${modelId}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push({ modelId, apiVersion });
+    }
+  };
+
+  for (const apiVersion of ['v1beta', 'v1alpha'] as const) {
+    const res = await listLiveModelsForVersion(apiKey, apiVersion);
+    if (res.authError) {
+      return { candidates: [], authError: res.authError };
+    }
+    for (const modelId of res.models) {
+      pushCandidate(modelId, apiVersion);
+    }
+    if (candidates.length > 0) {
+      // We found live models on v1beta; no need to hammer v1alpha unless needed later
+      break;
+    }
+  }
+
+  // Append curated fallbacks not already discovered (capped so we don't try too many)
+  for (const fb of FALLBACK_LIVE_MODELS) {
+    pushCandidate(fb.modelId, fb.apiVersion);
+  }
+
+  return { candidates };
+}
+
+/**
+ * Backwards-compatible helper returning prioritized Live model IDs.
  */
 export async function discoverGeminiLiveModels(apiKey: string): Promise<string[]> {
-  try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { signal: controller.signal }
-    );
-    window.clearTimeout(timer);
-
-    if (res.ok) {
-      const data = await res.json();
-      const rawModels: any[] = Array.isArray(data?.models) ? data.models : [];
-      const liveModels = rawModels
-        .filter((m) => {
-          const methods: string[] = Array.isArray(m?.supportedGenerationMethods)
-            ? m.supportedGenerationMethods
-            : [];
-          return methods.includes('bidiGenerateContent');
-        })
-        .map((m) => String(m.name || '').replace(/^models\//, '').trim())
-        .filter(Boolean);
-
-      if (liveModels.length > 0) {
-        liveModels.sort((a, b) => {
-          const score = (name: string) => {
-            const l = name.toLowerCase();
-            let s = 0;
-            if (l.startsWith('gemini-4')) s += 300;
-            else if (l.startsWith('gemini-3')) s += 250;
-            else if (l.startsWith('gemini-2.5')) s += 200;
-            else if (l.startsWith('gemini-2.0')) s += 150;
-            if (l.includes('native-audio')) s += 50;
-            if (l.includes('live')) s += 40;
-            if (l.includes('exp')) s -= 20;
-            return -s;
-          };
-          return score(a) - score(b);
-        });
-        return liveModels;
-      }
-    }
-  } catch {
-    // Fall back to curated Live model candidates
-  }
-  return [...FALLBACK_LIVE_MODELS];
+  const res = await discoverGeminiLiveModelsWithDetails(apiKey);
+  return Array.from(new Set(res.candidates.map((c) => c.modelId)));
 }
 
 function downsampleTo16kPcmBase64(input: Float32Array, inputSampleRate: number): string {
@@ -163,12 +362,21 @@ function decodeBase64Pcm24kToFloat32(base64: string): Float32Array {
   return float32;
 }
 
+interface ConnectAttemptResult {
+  connected: boolean;
+  closeCode?: number;
+  reason?: string;
+}
+
+type SetupMode = 'full' | 'no_speech_config' | 'minimal';
+
 export class GeminiLiveVoiceSession {
   private ws: WebSocket | null = null;
   private micStream: MediaStream | null = null;
   private inputAudioCtx: AudioContext | null = null;
   private inputProcessor: ScriptProcessorNode | null = null;
   private inputSource: MediaStreamAudioSourceNode | null = null;
+  private inputMuteGain: GainNode | null = null;
   private playbackAudioCtx: AudioContext | null = null;
   private nextPlaybackTime = 0;
   private activePlaybackSources: Set<AudioBufferSourceNode> = new Set();
@@ -225,21 +433,31 @@ export class GeminiLiveVoiceSession {
     if (!apiKey) {
       this.callbacks.onStatusChange('error', 'Missing Gemini API key');
       this.callbacks.onError(
-        'Gemini Live voice chat requires a Gemini API key. Add it in Settings → AI Provider API Keys.'
+        'Gemini Live voice chat requires a Gemini API key. Add it in Settings → AI API Keys.',
+        'missing_key'
       );
       return;
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
       this.callbacks.onStatusChange('error', 'Microphone unavailable');
-      this.callbacks.onError('Your browser does not support microphone capture.');
+      this.callbacks.onError('Your browser does not support microphone capture.', 'mic_denied');
       return;
     }
 
+    // Pre-warm playback AudioContext synchronously inside user gesture so Chrome/Android WebView allows audio
+    this.ensurePlaybackAudioContext();
+
     this.callbacks.onStatusChange('connecting', 'Discovering Gemini Live model...');
 
-    const candidateModels = await discoverGeminiLiveModels(apiKey);
+    const discovery = await discoverGeminiLiveModelsWithDetails(apiKey);
     if (this.isStopped) return;
+
+    if (discovery.authError) {
+      this.callbacks.onStatusChange('error', 'Invalid Gemini API key');
+      this.callbacks.onError(discovery.authError, 'auth_error');
+      return;
+    }
 
     // Request microphone access before opening socket so permission prompt happens immediately
     try {
@@ -254,7 +472,8 @@ export class GeminiLiveVoiceSession {
     } catch (err: any) {
       this.callbacks.onStatusChange('error', 'Microphone access denied');
       this.callbacks.onError(
-        err?.message || 'Microphone permission was denied. Allow microphone access to use Gemini Live.'
+        err?.message || 'Microphone permission was denied. Allow microphone access to use voice chat.',
+        'mic_denied'
       );
       return;
     }
@@ -264,65 +483,109 @@ export class GeminiLiveVoiceSession {
       return;
     }
 
-    // Try candidate live models until setup succeeds
-    for (let i = 0; i < candidateModels.length; i++) {
-      const modelId = candidateModels[i];
-      const connected = await this.connectWithModel(apiKey, modelId);
-      if (connected || this.isStopped) {
+    const attemptErrors: string[] = [];
+    const maxCandidates = Math.min(discovery.candidates.length, 6);
+
+    for (let i = 0; i < maxCandidates; i++) {
+      const candidate = discovery.candidates[i];
+      if (this.isStopped) return;
+
+      const firstAttempt = await this.connectWithModel(
+        apiKey,
+        candidate.modelId,
+        candidate.apiVersion,
+        'full'
+      );
+      if (firstAttempt.connected || this.isStopped) {
         return;
+      }
+
+      if (firstAttempt.reason || firstAttempt.closeCode) {
+        const msg = `${candidate.modelId} [${candidate.apiVersion}]: ${
+          firstAttempt.closeCode ? `code ${firstAttempt.closeCode}` : 'failed'
+        }${firstAttempt.reason ? ` (${firstAttempt.reason})` : ''}`;
+        console.warn('[MemoryHub][GeminiLive] Attempt failed:', msg);
+        attemptErrors.push(msg);
+      }
+
+      // If API key itself is unauthorized/blocked, stop retrying other models
+      if (
+        firstAttempt.reason &&
+        /api key|unauthenticated|permission denied|billing/i.test(firstAttempt.reason)
+      ) {
+        break;
+      }
+
+      // If 1007 (Invalid Argument), retry this model with a simplified setup payload
+      // (e.g., some models reject speechConfig or transcription/tools combinations)
+      if (firstAttempt.closeCode === 1007 && !this.isStopped) {
+        const noSpeech = await this.connectWithModel(
+          apiKey,
+          candidate.modelId,
+          candidate.apiVersion,
+          'no_speech_config'
+        );
+        if (noSpeech.connected || this.isStopped) return;
+
+        if (noSpeech.closeCode === 1007 && !this.isStopped) {
+          const minimal = await this.connectWithModel(
+            apiKey,
+            candidate.modelId,
+            candidate.apiVersion,
+            'minimal'
+          );
+          if (minimal.connected || this.isStopped) return;
+          if (minimal.reason) {
+            attemptErrors.push(`${candidate.modelId} [minimal]: ${minimal.reason}`);
+          }
+        } else if (noSpeech.reason) {
+          attemptErrors.push(`${candidate.modelId} [no_speech]: ${noSpeech.reason}`);
+        }
       }
     }
 
     if (!this.isStopped) {
-      this.callbacks.onStatusChange('error', 'Could not connect to Gemini Live');
+      const summary =
+        attemptErrors.length > 0
+          ? attemptErrors[0]
+          : 'WebSocket connection timed out or closed before setup completed.';
+      const isAuth = /api key|unauthenticated|permission denied/i.test(summary);
+      this.callbacks.onStatusChange('error', 'Gemini Live API unavailable');
       this.callbacks.onError(
-        'Could not open a Gemini Live session with your API key. Check your internet connection and Gemini API key permissions.'
+        `Gemini Live API failed — ${summary}`,
+        isAuth ? 'auth_error' : 'api_error'
       );
       this.stop();
     }
   }
 
-  private connectWithModel(apiKey: string, modelId: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      let resolved = false;
-      const settle = (ok: boolean) => {
-        if (!resolved) {
-          resolved = true;
-          resolve(ok);
-        }
-      };
+  private ensurePlaybackAudioContext(): AudioContext | null {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!this.playbackAudioCtx || this.playbackAudioCtx.state === 'closed') {
+      try {
+        this.playbackAudioCtx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        // Fallback for Android WebView / devices that reject non-native sampleRate
+        this.playbackAudioCtx = new AudioCtx();
+      }
+    }
+    if (this.playbackAudioCtx.state === 'suspended') {
+      this.playbackAudioCtx.resume().catch(() => {});
+    }
+    return this.playbackAudioCtx;
+  }
 
-      this.activeModelId = modelId;
-      this.callbacks.onStatusChange('connecting', `Connecting to ${modelId}...`);
+  private buildSetupPayload(modelId: string, mode: SetupMode): Record<string, any> {
+    const state = this.getState();
+    const { contextText } = buildMinimalSystemContext(
+      state,
+      null,
+      state.agentMemories || [],
+      this.conversation?.rollingSummary
+    );
 
-      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(
-        apiKey
-      )}`;
-
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
-
-      const setupTimeout = window.setTimeout(() => {
-        if (!this.setupCompleted) {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          settle(false);
-        }
-      }, 8000);
-
-      ws.onopen = () => {
-        const state = this.getState();
-        const { contextText } = buildMinimalSystemContext(
-          state,
-          null,
-          state.agentMemories || [],
-          this.conversation?.rollingSummary
-        );
-
-        const liveSystemText = `${contextText}
+    const liveSystemText = `${contextText}
 
 LIVE VOICE MODE INSTRUCTIONS:
 - You are in a real-time spoken voice conversation via Gemini Live.
@@ -330,37 +593,97 @@ LIVE VOICE MODE INSTRUCTIONS:
 - Keep spoken answers natural, warm, and concise (2-4 sentences unless the user asks for details).
 - You can call all Memory Hub workspace tools during this voice conversation to check calendar events, tasks, pages, files, folders, emails, or to create/update items.`;
 
-        const setupPayload = {
-          setup: {
-            model: `models/${modelId}`,
-            generationConfig: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: 'Kore',
-                  },
-                },
-              },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            systemInstruction: {
-              parts: [{ text: liveSystemText }],
-            },
-            tools: [
-              {
-                functionDeclarations: AGENT_TOOL_DEFINITIONS.map((t) => ({
-                  name: t.name,
-                  description: t.description,
-                  parameters: t.parameters,
-                })),
-              },
-            ],
-          },
-        };
+    const generationConfig: Record<string, any> = {
+      responseModalities: ['AUDIO'],
+    };
 
-        ws.send(JSON.stringify(setupPayload));
+    if (mode === 'full') {
+      generationConfig.speechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: 'Kore',
+          },
+        },
+      };
+    }
+
+    const setup: Record<string, any> = {
+      model: `models/${modelId}`,
+      generationConfig,
+      systemInstruction: {
+        parts: [{ text: liveSystemText }],
+      },
+    };
+
+    if (mode !== 'minimal') {
+      setup.inputAudioTranscription = {};
+      setup.outputAudioTranscription = {};
+      setup.tools = [
+        {
+          functionDeclarations: buildLiveFunctionDeclarations(AGENT_TOOL_DEFINITIONS),
+        },
+      ];
+    }
+
+    return { setup };
+  }
+
+  private connectWithModel(
+    apiKey: string,
+    modelId: string,
+    apiVersion: 'v1beta' | 'v1alpha',
+    setupMode: SetupMode
+  ): Promise<ConnectAttemptResult> {
+    return new Promise((resolve) => {
+      let resolved = false;
+      const settle = (result: ConnectAttemptResult) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(result);
+        }
+      };
+
+      this.activeModelId = modelId;
+      this.callbacks.onStatusChange(
+        'connecting',
+        `Connecting to ${modelId}${setupMode !== 'full' ? ` (${setupMode})` : ''}...`
+      );
+
+      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.${apiVersion}.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(
+        apiKey
+      )}`;
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch (err: any) {
+        settle({
+          connected: false,
+          reason: err?.message || 'Failed to open WebSocket',
+        });
+        return;
+      }
+      this.ws = ws;
+
+      const setupTimeout = globalThis.setTimeout(() => {
+        if (!this.setupCompleted) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          settle({ connected: false, reason: 'Setup handshake timed out (8s)' });
+        }
+      }, 8000);
+
+      ws.onopen = () => {
+        const setupPayload = this.buildSetupPayload(modelId, setupMode);
+        try {
+          ws.send(JSON.stringify(setupPayload));
+        } catch (err: any) {
+          globalThis.clearTimeout(setupTimeout);
+          settle({ connected: false, reason: err?.message || 'Failed to send setup payload' });
+        }
       };
 
       ws.onmessage = async (event) => {
@@ -369,6 +692,8 @@ LIVE VOICE MODE INSTRUCTIONS:
           rawText = event.data;
         } else if (event.data instanceof Blob) {
           rawText = await event.data.text();
+        } else if (event.data instanceof ArrayBuffer) {
+          rawText = new TextDecoder('utf-8').decode(event.data);
         } else {
           return;
         }
@@ -380,13 +705,30 @@ LIVE VOICE MODE INSTRUCTIONS:
           return;
         }
 
+        if (msg.error) {
+          const errMsg = msg.error?.message || JSON.stringify(msg.error);
+          if (!this.setupCompleted) {
+            globalThis.clearTimeout(setupTimeout);
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            settle({ connected: false, closeCode: msg.error?.code, reason: errMsg });
+            return;
+          }
+          this.callbacks.onStatusChange('error', 'Gemini Live API error');
+          this.callbacks.onError(`Gemini Live error: ${errMsg}`, 'api_error');
+          return;
+        }
+
         if (msg.setupComplete) {
-          window.clearTimeout(setupTimeout);
+          globalThis.clearTimeout(setupTimeout);
           this.setupCompleted = true;
           this.callbacks.onModelResolved?.(modelId);
           this.startMicStreaming();
           this.callbacks.onStatusChange('listening', `Live (${modelId}) — speak naturally`);
-          settle(true);
+          settle({ connected: true });
           return;
         }
 
@@ -394,24 +736,30 @@ LIVE VOICE MODE INSTRUCTIONS:
       };
 
       ws.onerror = () => {
-        window.clearTimeout(setupTimeout);
-        if (!this.setupCompleted) {
-          settle(false);
-        } else if (!this.isStopped) {
+        // Note: browser fires onclose immediately after onerror with the actual close code & reason,
+        // so only settle immediately if socket didn't complete setup and won't deliver a close reason.
+        if (this.setupCompleted && !this.isStopped) {
           this.callbacks.onStatusChange('error', 'Live connection interrupted');
-          this.callbacks.onError('Gemini Live connection encountered a network error.');
+          this.callbacks.onError('Gemini Live connection encountered a network error.', 'network_error');
         }
       };
 
       ws.onclose = (ev) => {
-        window.clearTimeout(setupTimeout);
+        globalThis.clearTimeout(setupTimeout);
         if (!this.setupCompleted) {
-          settle(false);
+          settle({
+            connected: false,
+            closeCode: ev.code,
+            reason: ev.reason || (ev.code === 1006 ? 'Connection closed abnormally (network or blocked)' : ''),
+          });
         } else if (!this.isStopped) {
           this.flushTurnIfAny();
           this.stop();
-          if (ev.code !== 1000 && ev.reason) {
-            this.callbacks.onError(`Gemini Live session closed: ${ev.reason}`);
+          if (ev.code !== 1000) {
+            this.callbacks.onError(
+              `Gemini Live session closed (${ev.code})${ev.reason ? `: ${ev.reason}` : ''}`,
+              'api_error'
+            );
           }
         }
       };
@@ -423,8 +771,16 @@ LIVE VOICE MODE INSTRUCTIONS:
 
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     this.inputAudioCtx = new AudioCtx();
+    if (this.inputAudioCtx.state === 'suspended') {
+      this.inputAudioCtx.resume().catch(() => {});
+    }
+
     this.inputSource = this.inputAudioCtx.createMediaStreamSource(this.micStream);
     this.inputProcessor = this.inputAudioCtx.createScriptProcessor(4096, 1, 1);
+
+    // Connect through a zero-gain node so onaudioprocess runs without ever echoing mic audio to speakers
+    this.inputMuteGain = this.inputAudioCtx.createGain();
+    this.inputMuteGain.gain.value = 0;
 
     this.inputProcessor.onaudioprocess = (ev) => {
       if (this.isStopped || this.isMuted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -434,15 +790,14 @@ LIVE VOICE MODE INSTRUCTIONS:
       const base64Pcm = downsampleTo16kPcmBase64(inputData, this.inputAudioCtx!.sampleRate);
 
       try {
+        // Use current `realtimeInput.audio` schema (replaces deprecated `mediaChunks`)
         this.ws.send(
           JSON.stringify({
             realtimeInput: {
-              mediaChunks: [
-                {
-                  mimeType: 'audio/pcm;rate=16000',
-                  data: base64Pcm,
-                },
-              ],
+              audio: {
+                mimeType: 'audio/pcm;rate=16000',
+                data: base64Pcm,
+              },
             },
           })
         );
@@ -452,29 +807,25 @@ LIVE VOICE MODE INSTRUCTIONS:
     };
 
     this.inputSource.connect(this.inputProcessor);
-    this.inputProcessor.connect(this.inputAudioCtx.destination);
+    this.inputProcessor.connect(this.inputMuteGain);
+    this.inputMuteGain.connect(this.inputAudioCtx.destination);
   }
 
   private enqueueAudioChunk(base64Pcm: string) {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!this.playbackAudioCtx) {
-      this.playbackAudioCtx = new AudioCtx({ sampleRate: 24000 });
-    }
-    if (this.playbackAudioCtx.state === 'suspended') {
-      this.playbackAudioCtx.resume().catch(() => {});
-    }
+    const ctx = this.ensurePlaybackAudioContext();
+    if (!ctx) return;
 
     const floatSamples = decodeBase64Pcm24kToFloat32(base64Pcm);
     if (floatSamples.length === 0) return;
 
-    const buffer = this.playbackAudioCtx.createBuffer(1, floatSamples.length, 24000);
+    const buffer = ctx.createBuffer(1, floatSamples.length, 24000);
     buffer.getChannelData(0).set(floatSamples);
 
-    const source = this.playbackAudioCtx.createBufferSource();
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.playbackAudioCtx.destination);
+    source.connect(ctx.destination);
 
-    const now = this.playbackAudioCtx.currentTime;
+    const now = ctx.currentTime;
     const startAt = Math.max(now, this.nextPlaybackTime);
     this.nextPlaybackTime = startAt + buffer.duration;
 
@@ -608,7 +959,7 @@ LIVE VOICE MODE INSTRUCTIONS:
       functionResponses.push({
         id: fc.id,
         name: fc.name,
-        response: outcome.result,
+        response: { output: outcome.result },
       });
     }
 
@@ -687,6 +1038,15 @@ LIVE VOICE MODE INSTRUCTIONS:
         // ignore
       }
       this.inputSource = null;
+    }
+
+    if (this.inputMuteGain) {
+      try {
+        this.inputMuteGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.inputMuteGain = null;
     }
 
     if (this.micStream) {
