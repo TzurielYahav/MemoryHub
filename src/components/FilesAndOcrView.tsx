@@ -257,15 +257,18 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               {activeFile.driveWebViewLink && (
                 <a
                   href={activeFile.driveWebViewLink}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 transition"
+                  className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 transition"
+                  title="Open in Google Drive"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" /> Open in Google Drive
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">Drive</span>
+                  <span className="hidden sm:inline">Open in Google Drive</span>
                 </a>
               )}
 
@@ -278,37 +281,41 @@ export const FilesAndOcrView: React.FC<FilesAndOcrViewProps> = ({
                   setIsSyncingDrive(false);
                   setDriveSyncBanner(`Synced with Google Drive: ${res.uploaded} uploaded, ${res.downloaded} downloaded.`);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition disabled:opacity-50"
+                className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition disabled:opacity-50"
                 title="Sync files with Google Drive (/MemoryHub) across devices"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
-                Sync Drive
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingDrive ? 'animate-spin' : ''}`} />
+                <span className="sm:hidden">Sync</span>
+                <span className="hidden sm:inline">Sync Drive</span>
               </button>
 
               {activeFile.dataUrl && (
                 <a
                   href={activeFile.dataUrl}
                   download={activeFile.name}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                  className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                  title="Download"
                 >
-                  <Download className="w-3.5 h-3.5" /> Download
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">Save</span>
+                  <span className="hidden sm:inline">Download</span>
                 </a>
               )}
 
               <button
                 onClick={() => setMovingFile(activeFile)}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                className="p-1 sm:p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 title={t.project.moveItem}
               >
-                <FolderInput className="w-4 h-4" />
+                <FolderInput className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </button>
 
               <button
                 onClick={() => deleteFileToTrash(activeFile.id)}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600"
+                className="p-1 sm:p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600"
                 title="Move to Trash (also moves to Google Drive Trash)"
               >
-                <Trash2 className="w-4 h-4" />
+                <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </button>
             </div>
           </div>

@@ -30,8 +30,18 @@ import {
   PhoneOff,
   Square,
   Clock,
+  ArrowUp,
+  ArrowLeft,
+  Image as ImageIcon,
+  FileText,
+  AudioLines,
 } from 'lucide-react';
-import { AIProviderId, AgentMemoryCategory, AgentRunStep } from '../types/domain';
+import {
+  AIProviderId,
+  AgentChatAttachment,
+  AgentMemoryCategory,
+  AgentRunStep,
+} from '../types/domain';
 import { AgentPromptRef, useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
 import { getActiveAgentMemories } from '../services/agentMemoryService';
@@ -46,6 +56,8 @@ import { MarkdownMessage } from './MarkdownMessage';
 
 interface AgentWorkspaceViewProps {
   mode?: 'chat' | 'review-inbox';
+  isMainSidebarCollapsed?: boolean;
+  onShowMainSidebar?: () => void;
 }
 
 const PROVIDER_MODELS: Record<AIProviderId, { label: string; models: string[] }> = {
@@ -128,11 +140,16 @@ function renderStepStatusIcon(status: AgentRunStep['status']) {
   return <AlertCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />;
 }
 
-export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = 'chat' }) => {
+export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({
+  mode = 'chat',
+  isMainSidebarCollapsed,
+  onShowMainSidebar,
+}) => {
   const {
     state,
     isLoaded,
     setActiveNav,
+    goBackNav,
     agentPromptDraft,
     setAgentPromptDraft,
     agentPromptRefs,
@@ -144,7 +161,6 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     liveAgentRunState,
     sendAgentPrompt,
     cancelAgentRun,
-    resetAiTokenUsage,
     deleteConversation,
     clearConversationMessages,
     getAgentToolExecutors,
@@ -160,6 +176,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     deleteMeetingToTrash,
     deleteCanvasToTrash,
     deleteCalendarEvent,
+    connectAndSyncFirestore,
   } = useWorkspace();
   const t = useTranslations(state.settings.language);
 
@@ -180,13 +197,6 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   } | null>(null);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const todayDateKey = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-      d.getDate()
-    ).padStart(2, '0')}`;
-  }, []);
-  const [selectedTokenDate, setSelectedTokenDate] = useState<string>(todayDateKey);
 
   // Gemini Live / Standard Fallback Voice Chat state
   const [liveVoiceStatus, setLiveVoiceStatus] = useState<GeminiLiveStatus>('idle');
@@ -195,15 +205,81 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
   const [liveVoiceMuted, setLiveVoiceMuted] = useState(false);
   const [liveVoiceError, setLiveVoiceError] = useState<string | null>(null);
   const [liveVoiceToolLabel, setLiveVoiceToolLabel] = useState<string | null>(null);
+  const [voiceActivityLevel, setVoiceActivityLevel] = useState<number>(0);
   const [liveTranscript, setLiveTranscript] = useState<{ userText: string; assistantText: string }>({
     userText: '',
     assistantText: '',
   });
 
-  // Gemini-style Expandable Sidebar & Inline Model Picker state
+  // Chat photo / file attachments state
+  const [attachedFiles, setAttachedFiles] = useState<AgentChatAttachment[]>([]);
+  const [isAttachMenuOpen, setIsAttachMenuOpen] = useState(false);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Gemini-style Expandable Sidebar & Top Model Picker state
   const [isAgentSidebarOpen, setIsAgentSidebarOpen] = useState(false);
   const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
+  const [isSyncingFirebase, setIsSyncingFirebase] = useState(false);
+  const [firebaseSyncNote, setFirebaseSyncNote] = useState<string | null>(null);
+
+  const handleSyncFirebase = async () => {
+    const cfg = state.settings.firebaseConfig;
+    if (!cfg.projectId?.trim() || !cfg.apiKey?.trim()) {
+      setIsAgentSidebarOpen(false);
+      setActiveNav('settings');
+      return;
+    }
+    setIsSyncingFirebase(true);
+    setFirebaseSyncNote(null);
+    try {
+      const res = await connectAndSyncFirestore();
+      if (res.success) {
+        setFirebaseSyncNote(`Synced · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+      } else {
+        setFirebaseSyncNote(res.error || 'Sync failed');
+      }
+    } finally {
+      setIsSyncingFirebase(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAttachMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setIsAttachMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isAttachMenuOpen]);
+
+  // Smooth decay / ambient motion for voice activity glow when idle or in standard voice mode
+  useEffect(() => {
+    if (liveVoiceStatus === 'idle') {
+      setVoiceActivityLevel(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setVoiceActivityLevel((prev) => {
+        if (liveVoiceMuted) return Math.max(0, prev * 0.6);
+        if (liveVoiceMode === 'standard') {
+          if (liveVoiceStatus === 'speaking') return 0.45 + Math.random() * 0.45;
+          if (liveVoiceStatus === 'listening') return 0.18 + Math.random() * 0.25;
+          if (liveVoiceStatus === 'connecting' || liveVoiceStatus === 'tool_running') return 0.22;
+        }
+        if (liveVoiceStatus === 'connecting' || liveVoiceStatus === 'tool_running') {
+          return 0.2 + Math.sin(Date.now() / 280) * 0.08;
+        }
+        // Gentle decay between RMS callbacks so the glow looks fluid
+        return prev > 0.04 ? prev * 0.84 : 0.03;
+      });
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [liveVoiceStatus, liveVoiceMuted, liveVoiceMode]);
 
   // Persistent Agent Memory Sidebar UI state
   const [isMemoryPanelOpen, setIsMemoryPanelOpen] = useState(true);
@@ -267,22 +343,6 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     [state.conversations, selectedConvId]
   );
 
-  const conversationTokenTotals = useMemo(() => {
-    const msgs = activeConversation?.messages || [];
-    return msgs.reduce(
-      (acc, m) => {
-        if (m.tokenUsage) {
-          acc.prompt += m.tokenUsage.promptTokens || 0;
-          acc.completion += m.tokenUsage.completionTokens || 0;
-          acc.thoughts += m.tokenUsage.thoughtsTokens || 0;
-          acc.total += m.tokenUsage.totalTokens || 0;
-        }
-        return acc;
-      },
-      { prompt: 0, completion: 0, thoughts: 0, total: 0 }
-    );
-  }, [activeConversation?.messages]);
-
   const activeMemories = useMemo(
     () => getActiveAgentMemories(state.agentMemories),
     [state.agentMemories]
@@ -300,65 +360,6 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
   }, [liveAgentRunState?.isRunning, liveAgentRunState?.startedAt]);
-
-  const dailyModelUsageMap = useMemo(() => {
-    const stored = state.aiTokenUsage?.dailyModelUsage;
-    if (stored && Object.keys(stored).length > 0) {
-      return stored;
-    }
-    // Derive from existing conversation messages if dailyModelUsage has not been populated yet
-    const derived: Record<
-      string,
-      Record<
-        string,
-        {
-          promptTokens: number;
-          completionTokens: number;
-          thoughtsTokens: number;
-          totalTokens: number;
-          requestsCount: number;
-        }
-      >
-    > = {};
-    for (const conv of state.conversations) {
-      for (const m of conv.messages) {
-        if (!m.tokenUsage || m.tokenUsage.totalTokens <= 0) continue;
-        const day = (m.timestamp || '').slice(0, 10) || todayDateKey;
-        const model = (m.modelUsed || 'unknown').replace(/^(gemini-live|gemini|openai|claude):/i, '');
-        if (!derived[day]) derived[day] = {};
-        if (!derived[day][model]) {
-          derived[day][model] = {
-            promptTokens: 0,
-            completionTokens: 0,
-            thoughtsTokens: 0,
-            totalTokens: 0,
-            requestsCount: 0,
-          };
-        }
-        derived[day][model].promptTokens += m.tokenUsage.promptTokens || 0;
-        derived[day][model].completionTokens += m.tokenUsage.completionTokens || 0;
-        derived[day][model].thoughtsTokens += m.tokenUsage.thoughtsTokens || 0;
-        derived[day][model].totalTokens += m.tokenUsage.totalTokens || 0;
-        derived[day][model].requestsCount += 1;
-      }
-    }
-    return derived;
-  }, [state.aiTokenUsage?.dailyModelUsage, state.conversations, todayDateKey]);
-
-  const availableTokenDates = useMemo(() => {
-    const dates = Array.from(new Set([todayDateKey, ...Object.keys(dailyModelUsageMap)]));
-    return dates.sort((a, b) => (a < b ? 1 : -1));
-  }, [dailyModelUsageMap, todayDateKey]);
-
-  const selectedDayModelEntries = useMemo(() => {
-    const dayObj = dailyModelUsageMap[selectedTokenDate] || {};
-    return Object.entries(dayObj).sort((a, b) => b[1].totalTokens - a[1].totalTokens);
-  }, [dailyModelUsageMap, selectedTokenDate]);
-
-  const selectedDayTotalTokens = useMemo(
-    () => selectedDayModelEntries.reduce((sum, [, b]) => sum + b.totalTokens, 0),
-    [selectedDayModelEntries]
-  );
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -535,9 +536,65 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     });
   };
 
+  const handleAttachSelectedFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 6);
+    const nextAttachments: AgentChatAttachment[] = [];
+
+    for (const file of files) {
+      const mimeType = file.type || 'application/octet-stream';
+      const isTextLike =
+        mimeType.startsWith('text/') ||
+        /\.(txt|md|markdown|csv|json|js|ts|tsx|jsx|py|java|kt|html|css|xml|yaml|yml|log)$/i.test(
+          file.name
+        );
+
+      let dataUrl: string | undefined;
+      let textContent: string | undefined;
+
+      if (isTextLike && file.size < 300_000) {
+        try {
+          textContent = await file.text();
+        } catch {
+          // fallback to dataUrl
+        }
+      }
+
+      if (
+        mimeType.startsWith('image/') ||
+        mimeType === 'application/pdf' ||
+        mimeType.startsWith('audio/') ||
+        !textContent
+      ) {
+        dataUrl = await new Promise<string | undefined>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
+          reader.onerror = () => resolve(undefined);
+          reader.readAsDataURL(file);
+        });
+      }
+
+      nextAttachments.push({
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        mimeType,
+        sizeBytes: file.size,
+        dataUrl,
+        textContent,
+      });
+    }
+
+    if (nextAttachments.length > 0) {
+      setAttachedFiles((prev) => [...prev, ...nextAttachments].slice(0, 8));
+    }
+    setIsAttachMenuOpen(false);
+    promptTextareaRef.current?.focus();
+  };
+
   const handleSend = async (customPrompt?: string) => {
     const baseText = (customPrompt ?? promptInput).trim();
-    if (!baseText) return;
+    const attachmentsSnapshot = customPrompt ? [] : [...attachedFiles];
+    if (!baseText && attachmentsSnapshot.length === 0) return;
 
     const targetConvId = activeConversation?.id || `conv-${Date.now()}`;
     const refsSnapshot = [...agentPromptRefs];
@@ -550,10 +607,16 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
     setPromptInput('');
     setAgentPromptRefs([]);
+    setAttachedFiles([]);
     setSlashState(null);
     setIsSending(true);
     try {
-      await sendAgentPrompt(`${baseText}${refFooter}`, targetConvId, null);
+      await sendAgentPrompt(
+        `${baseText}${refFooter}`,
+        targetConvId,
+        null,
+        attachmentsSnapshot.length > 0 ? attachmentsSnapshot : undefined
+      );
     } finally {
       setIsSending(false);
     }
@@ -693,6 +756,9 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
         onToolActivity: (label) => {
           setLiveVoiceToolLabel(label);
         },
+        onAudioLevel: (level) => {
+          setVoiceActivityLevel((prev) => Math.max(level, prev * 0.55));
+        },
         onTurnComplete: (turn) => {
           appendLiveVoiceTurn(convId, turn);
         },
@@ -758,81 +824,113 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
     );
 
     return (
-      <div className="space-y-6">
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <GitCompare className="w-5 h-5 text-indigo-600" />
-              {t.nav.reviewInbox} ({allPending.length} Pending)
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              Every Page or Canvas creation/edit proposed by the AI Agent or Automated Routines waits here for your side-by-side approval.
-            </p>
+      <div className="flex flex-col w-full h-full">
+        {/* Top Review Inbox Header Bar — matches Home, Settings & Routines headers */}
+        <header className="pt-safe md:pt-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0 sticky top-0 z-20">
+          <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={goBackNav}
+                className="md:hidden p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+                aria-label="Go back"
+                title="Back"
+              >
+                <ArrowLeft className="w-5 h-5 rtl:rotate-180" />
+              </button>
+              {isMainSidebarCollapsed && onShowMainSidebar && (
+                <button
+                  type="button"
+                  onClick={onShowMainSidebar}
+                  className="hidden md:inline-flex p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+                  title="Show Main Navigation Sidebar"
+                >
+                  <PanelLeftOpen className="w-4 h-4 text-indigo-600" />
+                </button>
+              )}
+              <GitCompare className="w-4 h-4 text-indigo-600 shrink-0" />
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                {t.nav.reviewInbox}
+              </h2>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 shrink-0">
+                {allPending.length} pending
+              </span>
+            </div>
           </div>
+        </header>
 
-          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50 dark:bg-slate-800 text-xs">
-            <button
-              type="button"
-              onClick={() => setReviewOriginFilter('all')}
-              className={`px-3 py-1.5 font-semibold transition ${
-                reviewOriginFilter === 'all'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
-              }`}
-            >
-              All ({allPending.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setReviewOriginFilter('routine')}
-              className={`px-3 py-1.5 font-semibold transition ${
-                reviewOriginFilter === 'routine'
-                  ? 'bg-amber-500 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
-              }`}
-            >
-              From Routines ({routinePendingCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => setReviewOriginFilter('chat')}
-              className={`px-3 py-1.5 font-semibold transition ${
-                reviewOriginFilter === 'chat'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
-              }`}
-            >
-              From AI Chat ({chatPendingCount})
-            </button>
+        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-6">
+          <div className="space-y-5 max-w-5xl">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-500 hidden sm:block">
+                Every Page or Canvas creation/edit proposed by the AI Agent or Automated Routines waits here for your side-by-side approval.
+              </p>
+
+              <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-900 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setReviewOriginFilter('all')}
+                  className={`px-3 py-1.5 font-semibold transition ${
+                    reviewOriginFilter === 'all'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  All ({allPending.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReviewOriginFilter('routine')}
+                  className={`px-3 py-1.5 font-semibold transition ${
+                    reviewOriginFilter === 'routine'
+                      ? 'bg-amber-500 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Routines ({routinePendingCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReviewOriginFilter('chat')}
+                  className={`px-3 py-1.5 font-semibold transition ${
+                    reviewOriginFilter === 'chat'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  AI Chat ({chatPendingCount})
+                </button>
+              </div>
+            </div>
+
+            {pendingProposals.length === 0 ? (
+              <div className="p-10 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-slate-500 text-sm">
+                {reviewOriginFilter === 'routine'
+                  ? '🎉 No pending file changes from Routines right now.'
+                  : reviewOriginFilter === 'chat'
+                  ? '🎉 No pending file changes from AI Chat right now.'
+                  : '🎉 No pending agent edit proposals! Ask the AI Agent to edit a page/canvas or run a Routine to queue changes here.'}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {pendingProposals.map((prop) => (
+                  <DiffReviewCard key={prop.id} proposal={prop} />
+                ))}
+              </div>
+            )}
+
+            {resolvedProposals.length > 0 && (
+              <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Resolved Edit Proposals History ({resolvedProposals.length})
+                </h3>
+                {resolvedProposals.map((prop) => (
+                  <DiffReviewCard key={prop.id} proposal={prop} />
+                ))}
+              </div>
+            )}
           </div>
         </div>
-
-        {pendingProposals.length === 0 ? (
-          <div className="p-10 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-slate-500 text-sm">
-            {reviewOriginFilter === 'routine'
-              ? '🎉 No pending file changes from Routines right now.'
-              : reviewOriginFilter === 'chat'
-              ? '🎉 No pending file changes from AI Chat right now.'
-              : '🎉 No pending agent edit proposals! Ask the AI Agent to edit a page/canvas or run a Routine to queue changes here.'}
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {pendingProposals.map((prop) => (
-              <DiffReviewCard key={prop.id} proposal={prop} />
-            ))}
-          </div>
-        )}
-
-        {resolvedProposals.length > 0 && (
-          <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              Resolved Edit Proposals History ({resolvedProposals.length})
-            </h3>
-            {resolvedProposals.map((prop) => (
-              <DiffReviewCard key={prop.id} proposal={prop} />
-            ))}
-          </div>
-        )}
       </div>
     );
   }
@@ -864,7 +962,8 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
       {/* Expandable Agent Sidebar (styled like App sidebar: slide-over on mobile, docked on md+) */}
       {isAgentSidebarOpen && (
-        <aside className="fixed inset-y-0 start-0 z-50 md:static md:z-auto w-72 md:w-80 max-w-[85vw] shrink-0 flex flex-col gap-4 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 shadow-2xl md:shadow-none pt-safe pb-safe p-3.5 md:p-4 overflow-y-auto select-none">
+        <aside className="fixed inset-y-0 start-0 z-50 md:static md:z-auto w-72 md:w-80 max-w-[85vw] h-full shrink-0 flex flex-col bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 shadow-2xl md:shadow-none pt-safe pb-safe overflow-hidden select-none">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 md:p-4 space-y-4">
           {/* Sidebar Header: Title on Left, Collapse Button on Right, New Chat Underneath */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2 px-1">
@@ -1164,117 +1263,169 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
             )}
           </div>
 
-          {/* 3. Token Usage Tracker (Per Day / Per Model) */}
-          <div className="p-3 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                <Coins className="w-3.5 h-3.5" />
-                Token Usage
-              </span>
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={selectedTokenDate}
-                  onChange={(e) => setSelectedTokenDate(e.target.value)}
-                  className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
-                  title="Select day for per-model token breakdown"
-                >
-                  {availableTokenDates.map((d) => (
-                    <option key={d} value={d}>
-                      {d === todayDateKey ? `Today (${d})` : d}
-                    </option>
-                  ))}
-                </select>
-                {(state.aiTokenUsage?.totalTokens || 0) > 0 && (
-                  <button
-                    type="button"
-                    onClick={resetAiTokenUsage}
-                    className="text-[10px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
-                    title="Reset token usage counters"
-                  >
-                    Reset
-                  </button>
-                )}
-              </div>
-            </div>
+          </div>
 
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
-                <div className="text-[10px] text-slate-500">
-                  {selectedTokenDate === todayDateKey ? 'Today Total' : selectedTokenDate}
-                </div>
-                <div className="font-mono font-bold text-amber-700 dark:text-amber-300">
-                  {formatTokenCount(selectedDayTotalTokens)}
-                </div>
-                <div className="text-[10px] text-slate-400 font-mono">
-                  {selectedDayModelEntries.length} model{selectedDayModelEntries.length === 1 ? '' : 's'}
-                </div>
-              </div>
-              <div className="p-2 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/60 dark:border-amber-900/40">
-                <div className="text-[10px] text-slate-500">This Chat</div>
-                <div className="font-mono font-bold text-slate-900 dark:text-white">
-                  {formatTokenCount(conversationTokenTotals.total)}
-                </div>
-                <div className="text-[10px] text-slate-400 font-mono">
-                  {formatTokenCount(conversationTokenTotals.prompt)} in ·{' '}
-                  {formatTokenCount(conversationTokenTotals.completion)} out
-                </div>
-              </div>
-            </div>
-
-            {/* Per-Model Breakdown for Selected Day */}
-            <div className="space-y-1">
-              {selectedDayModelEntries.length === 0 ? (
-                <p className="text-[10px] text-slate-400 text-center py-1">
-                  No tokens recorded for {selectedTokenDate === todayDateKey ? 'today' : selectedTokenDate}.
-                </p>
-              ) : (
-                selectedDayModelEntries.map(([modelName, bucket]) => (
-                  <div
-                    key={modelName}
-                    className="px-2 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-amber-200/50 dark:border-amber-900/40 flex items-center justify-between gap-2 text-[11px]"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">
-                        {modelName}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        {bucket.requestsCount} turn{bucket.requestsCount === 1 ? '' : 's'} ·{' '}
-                        {formatTokenCount(bucket.promptTokens)} in ·{' '}
-                        {formatTokenCount(bucket.completionTokens)} out
-                        {bucket.thoughtsTokens > 0
-                          ? ` · ${formatTokenCount(bucket.thoughtsTokens)} think`
-                          : ''}
-                      </div>
-                    </div>
-                    <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0">
-                      {formatTokenCount(bucket.totalTokens)}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
+          {/* 3. Pinned Bottom Firebase Sync Icon Button */}
+          <div className="shrink-0 px-3.5 md:px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={handleSyncFirebase}
+              disabled={isSyncingFirebase}
+              className="p-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 flex items-center justify-center transition disabled:opacity-50"
+              title={
+                firebaseSyncNote ||
+                (isSyncingFirebase
+                  ? 'Syncing Firebase...'
+                  : state.settings.firebaseConfig.projectId
+                  ? state.usageStats.lastSyncedAt
+                    ? `Sync with Firebase (Last sync: ${new Date(
+                        state.usageStats.lastSyncedAt
+                      ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                    : 'Sync with Firebase'
+                  : 'Connect Firebase')
+              }
+              aria-label="Sync with Firebase"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncingFirebase ? 'animate-spin' : ''}`} />
+            </button>
           </div>
         </aside>
       )}
 
       {/* Full-Page Gemini-Style Chat Column */}
       <div className="flex-1 flex flex-col min-w-0 relative">
-        {/* Minimal Floating Sidebar Expand Control (when sidebar is collapsed) */}
-        {!isAgentSidebarOpen && (
-          <div className="absolute top-3 start-3 z-20 flex items-center gap-1">
+        {/* Top Agent Header Bar: Sidebar Toggle + Model Selector at Top + Quick New Chat */}
+        <header className="pt-safe md:pt-0 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800/80 shrink-0 z-20">
+          <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {!isAgentSidebarOpen && (
+                <button
+                  type="button"
+                  onClick={() => setIsAgentSidebarOpen(true)}
+                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+                  title="Open Agent sidebar (Conversations & Memory)"
+                >
+                  <PanelLeftOpen className="w-4 h-4" />
+                </button>
+              )}
+
+              {/* Top Model Picker Button + Popover */}
+              <div ref={modelPickerRef} className="relative min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setIsModelPickerOpen((open) => !open)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-xs font-semibold text-slate-800 dark:text-slate-100 transition max-w-[215px] sm:max-w-xs"
+                  title="Switch AI provider & model"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span className="truncate">{activeModelShortLabel}</span>
+                  {!hasActiveApiKey && (
+                    <span
+                      className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                      title="API key missing — click to configure"
+                    />
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                      isModelPickerOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {isModelPickerOpen && (
+                  <div className="absolute top-full start-0 mt-2 z-40 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Choose Model
+                      </span>
+                      {hasActiveApiKey ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="w-3 h-3" /> Key Ready
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsModelPickerOpen(false);
+                            setActiveNav('settings');
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
+                        >
+                          <AlertCircle className="w-3 h-3" /> Add API Key
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Provider Tabs */}
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['gemini', 'claude', 'openai'] as AIProviderId[]).map((prov) => (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() =>
+                            updateSettings({
+                              selectedProvider: prov,
+                              selectedModelId: PROVIDER_MODELS[prov].models[0],
+                            })
+                          }
+                          className={`py-1 px-2 rounded-lg text-xs font-semibold capitalize transition ${
+                            state.settings.selectedProvider === prov
+                              ? 'bg-indigo-600 text-white shadow-2xs'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {prov}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Models for Selected Provider */}
+                    <div className="space-y-1">
+                      {availableModelsForProvider.map((m) => {
+                        const isSelected = activeModelId === m;
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => {
+                              updateSettings({ selectedModelId: m });
+                              setIsModelPickerOpen(false);
+                            }}
+                            className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition ${
+                              isSelected
+                                ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <span className="truncate">{MODEL_LABELS[m] || m}</span>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
             <button
               type="button"
-              onClick={() => setIsAgentSidebarOpen(true)}
-              className="p-2 rounded-xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-xs border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-300 shadow-2xs transition"
-              title="Open Agent sidebar (Conversations, Memory & Token Usage)"
+              onClick={() => {
+                setSelectedConvId(null);
+                setPromptInput('');
+                setAttachedFiles([]);
+                setAgentPromptRefs([]);
+              }}
+              className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+              title="New Chat"
             >
-              <PanelLeftOpen className="w-4 h-4" />
+              <Plus className="w-4 h-4" />
             </button>
           </div>
-        )}
+        </header>
 
         {/* Messages Scroll Area (centered like Gemini) */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-8 pt-14 pb-6">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden px-3.5 sm:px-8 pt-5 pb-6">
           <div className="max-w-3xl mx-auto space-y-5">
           {activeConversation?.messages.map((msg) => {
             const isUser = msg.role === 'user';
@@ -1302,7 +1453,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                   {isUser ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
                 </div>
 
-                <div className="max-w-2xl space-y-2.5 flex-1">
+                <div className="max-w-2xl min-w-0 space-y-2.5 flex-1">
                   {/* Collapsible "Plan & Steps" Execution Trace */}
                   {hasExecutionTrace && (
                     <details className="group rounded-xl border border-slate-200/90 dark:border-slate-700/90 bg-slate-50/70 dark:bg-slate-800/50 text-xs overflow-hidden">
@@ -1381,12 +1532,42 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
                   <div
                     dir={dir}
-                    className={`p-4 rounded-2xl text-sm leading-relaxed ${
+                    className={`p-3.5 sm:p-4 rounded-2xl text-sm leading-relaxed space-y-2 ${
                       isUser
                         ? 'bg-indigo-600 text-white rounded-tr-xs whitespace-pre-wrap'
                         : 'bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700/80 rounded-tl-xs'
                     }`}
                   >
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {msg.attachments.map((att) =>
+                          att.mimeType.startsWith('image/') && att.dataUrl ? (
+                            <img
+                              key={att.id}
+                              src={att.dataUrl}
+                              alt={att.name}
+                              className="max-h-40 max-w-[200px] rounded-xl object-cover border border-white/20"
+                            />
+                          ) : (
+                            <span
+                              key={att.id}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium ${
+                                isUser
+                                  ? 'bg-white/15 text-white'
+                                  : 'bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                              }`}
+                            >
+                              {att.mimeType.startsWith('image/') ? (
+                                <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <FileText className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span className="truncate max-w-[160px]">{att.name}</span>
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
                     {isUser ? msg.content : <MarkdownMessage content={msg.content} />}
                   </div>
 
@@ -1490,21 +1671,21 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
 
           {/* Live Step-by-Step Orchestration Telemetry & Real-Time Stream Card */}
           {liveAgentRunState?.isRunning && (
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
               <div className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300">
                 <Bot className="w-4 h-4" />
               </div>
 
-              <div className="max-w-2xl flex-1 space-y-2.5">
+              <div className="max-w-2xl min-w-0 flex-1 space-y-2.5">
                 {/* Collapsible Thinking & Diagnostics Card */}
-                <div className="p-3.5 rounded-2xl rounded-tl-xs border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/40 dark:bg-indigo-950/25 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 min-w-0">
+                <div className="p-3 sm:p-3.5 rounded-2xl rounded-tl-xs border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/40 dark:bg-indigo-950/25 space-y-2.5 overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 min-w-0 flex-1">
                       <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                       <span className="truncate">{liveAgentRunState.currentLabel}</span>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {/* Live Elapsed Timer */}
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border ${
@@ -1616,12 +1797,12 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                                   >
                                     {badge.label}
                                   </span>
-                                  <span className="break-words">{step.label}</span>
+                                  <span className="break-words min-w-0 flex-1">{step.label}</span>
                                 </div>
                                 {step.detail && (
                                   <div
                                     dir="auto"
-                                    className="ml-6 pl-2.5 border-l-2 border-violet-300 dark:border-violet-700 text-[11px] italic text-slate-500 dark:text-slate-400 whitespace-pre-wrap max-h-32 overflow-y-auto"
+                                    className="ml-4 sm:ml-6 pl-2.5 border-l-2 border-violet-300 dark:border-violet-700 text-[11px] italic text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-words max-h-32 overflow-y-auto overflow-x-hidden"
                                   >
                                     {step.detail}
                                   </div>
@@ -1637,13 +1818,13 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                         !liveAgentRunState.steps.some(
                           (s) => s.status === 'running' && s.detail
                         ) && (
-                          <div className="p-2.5 rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/80 dark:border-violet-800/60 space-y-1">
+                          <div className="p-2.5 rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/80 dark:border-violet-800/60 space-y-1 overflow-hidden">
                             <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
                               Live Thinking
                             </span>
                             <p
                               dir="auto"
-                              className="text-xs italic text-slate-600 dark:text-slate-300 whitespace-pre-wrap max-h-36 overflow-y-auto"
+                              className="text-xs italic text-slate-600 dark:text-slate-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto overflow-x-hidden"
                             >
                               {liveAgentRunState.streamingThought}
                             </p>
@@ -1657,7 +1838,7 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
                 {liveAgentRunState.streamingText && (
                   <div
                     dir={detectTextDirection(liveAgentRunState.streamingText)}
-                    className="p-4 rounded-2xl rounded-tl-xs bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 border border-indigo-200/80 dark:border-indigo-700/80"
+                    className="p-3.5 sm:p-4 rounded-2xl rounded-tl-xs bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 border border-indigo-200/80 dark:border-indigo-700/80 break-words overflow-hidden"
                   >
                     <MarkdownMessage content={liveAgentRunState.streamingText} />
                     <span className="inline-block w-1.5 h-3.5 ml-1 bg-indigo-500 animate-pulse align-middle rounded-xs" />
@@ -1671,94 +1852,28 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           </div>
         </div>
 
-        {/* Gemini Live Real-Time Voice Session Banner */}
-        {liveVoiceStatus !== 'idle' && (
-          <div className="px-4 py-3 border-t border-indigo-200 dark:border-indigo-800 bg-gradient-to-r from-indigo-50 via-violet-50 to-fuchsia-50 dark:from-indigo-950/60 dark:via-violet-950/50 dark:to-fuchsia-950/40 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-indigo-800 dark:text-indigo-200">
-                <Radio
-                  className={`w-4 h-4 ${
-                    liveVoiceStatus === 'speaking'
-                      ? 'text-fuchsia-600 animate-pulse'
-                      : liveVoiceStatus === 'connecting'
-                      ? 'text-amber-500 animate-spin'
-                      : 'text-emerald-600 animate-pulse'
-                  }`}
-                />
-                <span>{liveVoiceMode === 'live' ? 'Gemini Live Voice' : 'Standard Voice Chat'}</span>
-                <span className="font-normal text-slate-600 dark:text-slate-300">
-                  — {liveVoiceDetail || liveVoiceStatus}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                {liveVoiceMode === 'standard' && liveVoiceStatus === 'listening' && (
-                  <button
-                    type="button"
-                    onClick={() => fallbackVoiceSessionRef.current?.sendNow()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition"
-                  >
-                    <Send className="w-3 h-3" />
-                    Send Now
-                  </button>
-                )}
-                {liveVoiceMode === 'standard' && liveVoiceStatus === 'speaking' && (
-                  <button
-                    type="button"
-                    onClick={() => fallbackVoiceSessionRef.current?.interruptSpeaking()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold transition"
-                  >
-                    <Square className="w-3 h-3 fill-current" />
-                    Interrupt
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={toggleLiveVoiceMute}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
-                    liveVoiceMuted
-                      ? 'bg-amber-100 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  {liveVoiceMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-                  {liveVoiceMuted ? 'Muted' : 'Mic On'}
-                </button>
-                <button
-                  type="button"
-                  onClick={stopGeminiLiveVoice}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition"
-                >
-                  <PhoneOff className="w-3.5 h-3.5" />
-                  {liveVoiceMode === 'live' ? 'End Live' : 'End Voice'}
-                </button>
-              </div>
-            </div>
-
-            {liveVoiceToolLabel && (
-              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-700 dark:text-indigo-300">
-                <Loader2 className="w-3 h-3 animate-spin" />
-                <span>{liveVoiceToolLabel}</span>
-              </div>
-            )}
-
-            {(liveTranscript.userText || liveTranscript.assistantText) && (
-              <div className="p-2.5 rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-700/80 text-xs space-y-1">
-                {liveTranscript.userText && (
-                  <p dir={detectTextDirection(liveTranscript.userText)} className="text-slate-600 dark:text-slate-300">
-                    <strong className="text-indigo-600 dark:text-indigo-400">You:</strong>{' '}
-                    {liveTranscript.userText}
-                  </p>
-                )}
-                {liveTranscript.assistantText && (
-                  <p dir={detectTextDirection(liveTranscript.assistantText)} className="text-slate-800 dark:text-slate-100">
-                    <strong className="text-violet-600 dark:text-violet-400">AI:</strong>{' '}
-                    {liveTranscript.assistantText}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Hidden Photo & File Inputs for Chat Attachments */}
+        <input
+          ref={photoInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            void handleAttachSelectedFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            void handleAttachSelectedFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
 
         {/* Gemini Live Error / Fallback Info Banner */}
         {liveVoiceError && (
@@ -1780,283 +1895,399 @@ export const AgentWorkspaceView: React.FC<AgentWorkspaceViewProps> = ({ mode = '
           </div>
         )}
 
-        {/* Bottom Gemini-Style Centered Prompt Composer with Model Selector, Slash ("/") Menu & Voice */}
-        <div className="px-4 sm:px-8 pb-4 pt-2 bg-white dark:bg-slate-900">
-          <div className="relative max-w-3xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 p-2.5 shadow-sm focus-within:border-indigo-400 dark:focus-within:border-indigo-600 focus-within:ring-2 focus-within:ring-indigo-500/20 transition space-y-2">
-          {/* Floating Slash ("/") Autocomplete Popover */}
-          {slashState && (
-            <div className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
-              <div className="px-3 py-1.5 bg-indigo-50/70 dark:bg-indigo-950/50 border-b border-indigo-100 dark:border-indigo-900 flex items-center justify-between text-[11px]">
-                <span className="font-bold text-indigo-700 dark:text-indigo-300">
-                  Reference a Project, Folder, Page, or File
-                </span>
-                <span className="text-[10px] text-slate-400 font-mono">
-                  ↑↓ navigate · Enter/Tab select · Esc close
-                </span>
-              </div>
-              {filteredSlashItems.length === 0 ? (
-                <div className="px-3 py-3 text-xs text-slate-400 text-center">
-                  No allowed projects, folders, or files match "/{slashState.query}".
-                </div>
-              ) : (
-                <div className="max-h-56 overflow-y-auto py-1">
-                  {filteredSlashItems.map((item, idx) => {
-                    const isHighlighted = idx === slashActiveIndex;
-                    return (
-                      <button
-                        key={`${item.type}-${item.id}`}
-                        type="button"
-                        onMouseEnter={() => setSlashActiveIndex(idx)}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          handleSelectSlashItem(item);
-                        }}
-                        className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition ${
-                          isHighlighted
-                            ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-100'
-                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          {item.icon && <span className="shrink-0">{item.icon}</span>}
-                          <div className="min-w-0">
-                            <div
-                              dir={detectTextDirection(item.name)}
-                              className="font-medium truncate"
-                            >
-                              {item.name}
-                            </div>
-                            <div className="text-[10px] text-slate-400 truncate">
-                              {item.subtitle}
-                            </div>
-                          </div>
-                        </div>
-                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono text-[9px] font-bold shrink-0">
-                          {item.badge}
-                        </span>
-                      </button>
-                    );
-                  })}
+        {/* Bottom Composer: Gemini-Style Glowing Live Voice Pill OR Sleek Icon-Only Chat Pill */}
+        <div className="px-3 sm:px-8 pb-3 sm:pb-4 pt-2 bg-white dark:bg-slate-900">
+          {liveVoiceStatus !== 'idle' ? (
+            <div className="max-w-3xl mx-auto space-y-2.5">
+              {/* Minimal Floating Live Transcript / Tool Caption */}
+              {(liveVoiceToolLabel || liveTranscript.userText || liveTranscript.assistantText) && (
+                <div className="px-3.5 py-2.5 rounded-2xl bg-slate-900/90 dark:bg-slate-800/95 border border-white/10 text-xs text-slate-100 space-y-1 shadow-lg">
+                  {liveVoiceToolLabel && (
+                    <div className="inline-flex items-center gap-1.5 text-[11px] text-sky-300 font-medium">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>{liveVoiceToolLabel}</span>
+                    </div>
+                  )}
+                  {liveTranscript.userText && (
+                    <p dir={detectTextDirection(liveTranscript.userText)} className="text-slate-300">
+                      <span className="text-sky-400 font-semibold">You:</span> {liveTranscript.userText}
+                    </p>
+                  )}
+                  {liveTranscript.assistantText && (
+                    <p dir={detectTextDirection(liveTranscript.assistantText)} className="text-white">
+                      <span className="text-indigo-300 font-semibold">AI:</span>{' '}
+                      {liveTranscript.assistantText}
+                    </p>
+                  )}
                 </div>
               )}
-            </div>
-          )}
 
-          {/* Attached "/" Reference Chips */}
-          {agentPromptRefs.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 px-1">
-              {agentPromptRefs.map((ref) => (
-                <span
-                  key={`${ref.type}-${ref.id}`}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-medium text-indigo-700 dark:text-indigo-300"
-                >
-                  <span className="uppercase text-[9px] font-bold opacity-75">{ref.type}</span>
-                  <span className="max-w-[180px] truncate">{ref.name}</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setAgentPromptRefs((prev) =>
-                        prev.filter((r) => !(r.type === ref.type && r.id === ref.id))
-                      )
-                    }
-                    className="ml-0.5 opacity-60 hover:opacity-100"
-                    title="Remove reference"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          <textarea
-            ref={promptTextareaRef}
-            dir={detectTextDirection(promptInput)}
-            value={promptInput}
-            onChange={(e) => {
-              const val = e.target.value;
-              setPromptInput(val);
-              detectSlashTrigger(val, e.target.selectionStart ?? val.length);
-            }}
-            onClick={(e) => {
-              const target = e.currentTarget;
-              detectSlashTrigger(target.value, target.selectionStart ?? target.value.length);
-            }}
-            onKeyDown={(e) => {
-              if (slashState && filteredSlashItems.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setSlashActiveIndex((prev) => (prev + 1) % filteredSlashItems.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setSlashActiveIndex((prev) =>
-                    prev === 0 ? filteredSlashItems.length - 1 : prev - 1
-                  );
-                  return;
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault();
-                  const picked = filteredSlashItems[slashActiveIndex] || filteredSlashItems[0];
-                  if (picked) handleSelectSlashItem(picked);
-                  return;
-                }
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setSlashState(null);
-                  return;
-                }
-              } else if (slashState && e.key === 'Escape') {
-                e.preventDefault();
-                setSlashState(null);
-                return;
-              }
-
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                handleSend();
-              }
-            }}
-            rows={2}
-            placeholder={`${t.agent.placeholder} (Type / to reference a project, folder, or file)`}
-            className="w-full px-2.5 py-1.5 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none resize-none"
-          />
-
-          {/* Composer Action Row: Model Picker on Left, Voice + Send on Right */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            {/* Inline Model Picker Button + Popover */}
-            <div ref={modelPickerRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setIsModelPickerOpen((open) => !open)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-xs font-semibold text-slate-700 dark:text-slate-200 transition"
-                title="Switch AI provider & model"
+              {/* Gemini-Style Dark Glowing Pill Bar with Real-Time Voice Activity Aura */}
+              <div
+                style={{
+                  boxShadow: liveVoiceMuted
+                    ? '0 6px 24px rgba(15, 23, 42, 0.45)'
+                    : `0 8px ${Math.round(24 + voiceActivityLevel * 28)}px rgba(59, 130, 246, ${
+                        0.3 + voiceActivityLevel * 0.45
+                      })`,
+                }}
+                className="relative h-14 sm:h-16 rounded-full bg-[#131722] border border-white/15 overflow-hidden px-2.5 sm:px-4 flex items-center justify-between gap-2 transition-shadow duration-150"
               >
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                <span>{activeModelShortLabel}</span>
-                {!hasActiveApiKey && (
-                  <span
-                    className="w-2 h-2 rounded-full bg-amber-500"
-                    title="API key missing — click to configure"
+                {/* Bottom Radiant Blue/Cyan/White Voice-Reactive Glow Wave */}
+                <div
+                  aria-hidden="true"
+                  style={{
+                    opacity: liveVoiceMuted ? 0.14 : Math.min(1, 0.45 + voiceActivityLevel * 0.55),
+                    transform: `scaleY(${liveVoiceMuted ? 0.45 : 0.72 + voiceActivityLevel * 0.95})`,
+                  }}
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-11 origin-bottom transition-transform duration-100 ease-out"
+                >
+                  <div
+                    className="gemini-live-aura absolute -inset-x-6 bottom-0 h-full"
+                    style={{
+                      background:
+                        liveVoiceStatus === 'speaking'
+                          ? 'radial-gradient(ellipse 68% 95% at 52% 100%, rgba(255,255,255,0.96) 0%, rgba(186,230,253,0.9) 24%, rgba(99,102,241,0.78) 54%, rgba(37,99,235,0.28) 78%, transparent 100%)'
+                          : 'radial-gradient(ellipse 72% 95% at 50% 100%, rgba(255,255,255,0.95) 0%, rgba(147,197,253,0.9) 26%, rgba(59,130,246,0.82) 55%, rgba(29,78,216,0.25) 78%, transparent 100%)',
+                      filter: 'blur(6px)',
+                    }}
                   />
-                )}
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
-                    isModelPickerOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
+                  <div
+                    className="absolute inset-x-4 bottom-0 h-2.5 rounded-full"
+                    style={{
+                      background:
+                        'linear-gradient(90deg, rgba(59,130,246,0.3), rgba(224,242,254,0.95), rgba(255,255,255,1), rgba(147,197,253,0.95), rgba(59,130,246,0.3))',
+                      filter: 'blur(4px)',
+                    }}
+                  />
+                </div>
 
-              {isModelPickerOpen && (
-                <div className="absolute bottom-full start-0 mb-2 z-40 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                      Choose Model
-                    </span>
-                    {hasActiveApiKey ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 className="w-3 h-3" /> Key Ready
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsModelPickerOpen(false);
-                          setActiveNav('settings');
-                        }}
-                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
-                      >
-                        <AlertCircle className="w-3 h-3" /> Add API Key
-                      </button>
-                    )}
-                  </div>
+                {/* Left: Attach Photo/File Button */}
+                <button
+                  type="button"
+                  onClick={() => photoInputRef.current?.click()}
+                  className="relative z-10 w-10 h-10 rounded-full text-white/90 hover:bg-white/10 flex items-center justify-center transition shrink-0"
+                  title="Attach photo"
+                >
+                  <Plus className="w-5 h-5" />
+                </button>
 
-                  {/* Provider Tabs */}
-                  <div className="grid grid-cols-3 gap-1">
-                    {(['gemini', 'claude', 'openai'] as AIProviderId[]).map((prov) => (
-                      <button
-                        key={prov}
-                        type="button"
-                        onClick={() =>
-                          updateSettings({
-                            selectedProvider: prov,
-                            selectedModelId: PROVIDER_MODELS[prov].models[0],
-                          })
-                        }
-                        className={`py-1 px-2 rounded-lg text-xs font-semibold capitalize transition ${
-                          state.settings.selectedProvider === prov
-                            ? 'bg-indigo-600 text-white shadow-2xs'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        {prov}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Models for Selected Provider */}
-                  <div className="space-y-1">
-                    {availableModelsForProvider.map((m) => {
-                      const isSelected = activeModelId === m;
+                {/* Center: Live Voice Activity Indicator + Status */}
+                <div className="relative z-10 flex-1 min-w-0 flex items-center justify-center gap-2.5 px-1">
+                  <div className="flex items-center gap-[3px] h-5 shrink-0" aria-hidden="true">
+                    {[0.65, 1, 0.8, 0.55].map((mult, idx) => {
+                      const barPct = liveVoiceMuted
+                        ? 18
+                        : Math.min(100, Math.max(22, Math.round((0.18 + voiceActivityLevel * mult) * 100)));
                       return (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => {
-                            updateSettings({ selectedModelId: m });
-                            setIsModelPickerOpen(false);
-                          }}
-                          className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition ${
-                            isSelected
-                              ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold'
-                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          <span className="truncate">{MODEL_LABELS[m] || m}</span>
-                          {isSelected && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
-                        </button>
+                        <span
+                          key={idx}
+                          style={{ height: `${barPct}%` }}
+                          className="w-[3px] rounded-full bg-white/90 transition-all duration-100"
+                        />
                       );
                     })}
                   </div>
+                  <span className="text-sm font-medium text-white/85 truncate">
+                    {liveVoiceMuted
+                      ? 'Muted'
+                      : liveVoiceStatus === 'connecting'
+                      ? 'Connecting...'
+                      : liveVoiceStatus === 'speaking'
+                      ? 'Speaking...'
+                      : liveVoiceStatus === 'tool_running'
+                      ? 'Working...'
+                      : 'Listening...'}
+                  </span>
+                </div>
+
+                {/* Right: Icon-Only Controls (Standard Send/Interrupt + Mic Toggle + Close X) */}
+                <div className="relative z-10 flex items-center gap-1 shrink-0">
+                  {liveVoiceMode === 'standard' && liveVoiceStatus === 'listening' && (
+                    <button
+                      type="button"
+                      onClick={() => fallbackVoiceSessionRef.current?.sendNow()}
+                      className="w-10 h-10 rounded-full text-sky-200 hover:bg-white/10 flex items-center justify-center transition"
+                      title="Send voice input now"
+                    >
+                      <ArrowUp className="w-5 h-5" />
+                    </button>
+                  )}
+                  {liveVoiceMode === 'standard' && liveVoiceStatus === 'speaking' && (
+                    <button
+                      type="button"
+                      onClick={() => fallbackVoiceSessionRef.current?.interruptSpeaking()}
+                      className="w-10 h-10 rounded-full text-sky-200 hover:bg-white/10 flex items-center justify-center transition"
+                      title="Interrupt"
+                    >
+                      <Square className="w-4 h-4 fill-current" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={toggleLiveVoiceMute}
+                    className={`w-10 h-10 rounded-full flex items-center justify-center transition ${
+                      liveVoiceMuted
+                        ? 'bg-amber-400/25 text-amber-200'
+                        : 'text-white/90 hover:bg-white/10'
+                    }`}
+                    title={liveVoiceMuted ? 'Unmute microphone' : 'Mute microphone'}
+                  >
+                    {liveVoiceMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopGeminiLiveVoice}
+                    className="w-10 h-10 rounded-full text-white/90 hover:bg-white/10 flex items-center justify-center transition"
+                    title="End Live Voice"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="relative max-w-3xl mx-auto space-y-2">
+              {/* Floating Slash ("/") Autocomplete Popover */}
+              {slashState && (
+                <div className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+                  <div className="px-3 py-1.5 bg-indigo-50/70 dark:bg-indigo-950/50 border-b border-indigo-100 dark:border-indigo-900 flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                      Reference a Project, Folder, Page, or File
+                    </span>
+                    <span className="hidden sm:inline text-[10px] text-slate-400 font-mono">
+                      ↑↓ navigate · Enter/Tab select · Esc close
+                    </span>
+                  </div>
+                  {filteredSlashItems.length === 0 ? (
+                    <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                      No allowed projects, folders, or files match "/{slashState.query}".
+                    </div>
+                  ) : (
+                    <div className="max-h-56 overflow-y-auto py-1">
+                      {filteredSlashItems.map((item, idx) => {
+                        const isHighlighted = idx === slashActiveIndex;
+                        return (
+                          <button
+                            key={`${item.type}-${item.id}`}
+                            type="button"
+                            onMouseEnter={() => setSlashActiveIndex(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectSlashItem(item);
+                            }}
+                            className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition ${
+                              isHighlighted
+                                ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-100'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {item.icon && <span className="shrink-0">{item.icon}</span>}
+                              <div className="min-w-0">
+                                <div
+                                  dir={detectTextDirection(item.name)}
+                                  className="font-medium truncate"
+                                >
+                                  {item.name}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate">
+                                  {item.subtitle}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono text-[9px] font-bold shrink-0">
+                              {item.badge}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={toggleGeminiLiveVoice}
-                className={`p-2 rounded-xl border transition ${
-                  liveVoiceStatus !== 'idle'
-                    ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
-                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40'
-                }`}
-                title={
-                  liveVoiceStatus !== 'idle'
-                    ? 'End Gemini Live Voice Chat'
-                    : 'Start Real-Time Gemini Live Voice Chat (Auto-detects Hebrew & English)'
-                }
-              >
-                {liveVoiceStatus !== 'idle' ? (
-                  <PhoneOff className="w-4 h-4" />
-                ) : (
-                  <Mic className="w-4 h-4" />
-                )}
-              </button>
+              {/* Attached Photos / Files & "/" Reference Chips */}
+              {(attachedFiles.length > 0 || agentPromptRefs.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5 px-1">
+                  {attachedFiles.map((att) => (
+                    <div
+                      key={att.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200"
+                    >
+                      {att.mimeType.startsWith('image/') && att.dataUrl ? (
+                        <img
+                          src={att.dataUrl}
+                          alt={att.name}
+                          className="w-6 h-6 rounded-md object-cover shrink-0"
+                        />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      )}
+                      <span className="max-w-[140px] truncate text-[11px] font-medium">
+                        {att.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachedFiles((prev) => prev.filter((f) => f.id !== att.id))
+                        }
+                        className="text-slate-400 hover:text-rose-500"
+                        title="Remove attachment"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  {agentPromptRefs.map((ref) => (
+                    <span
+                      key={`${ref.type}-${ref.id}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-medium text-indigo-700 dark:text-indigo-300"
+                    >
+                      <span className="uppercase text-[9px] font-bold opacity-75">{ref.type}</span>
+                      <span className="max-w-[160px] truncate">{ref.name}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAgentPromptRefs((prev) =>
+                            prev.filter((r) => !(r.type === ref.type && r.id === ref.id))
+                          )
+                        }
+                        className="ml-0.5 opacity-60 hover:opacity-100"
+                        title="Remove reference"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
 
-              <button
-                type="button"
-                onClick={() => handleSend()}
-                disabled={isSending || !promptInput.trim()}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-40"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>{isSending ? 'Running...' : 'Send'}</span>
-              </button>
+              {/* Sleek Pill Chat Bar — Icon-Only Buttons (No Button Text) */}
+              <div className="flex items-end gap-1.5 rounded-[28px] border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/90 px-2 py-1.5 shadow-sm focus-within:border-indigo-400 dark:focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 transition">
+                {/* "+" Attach Photo / File Button & Mini Popover */}
+                <div ref={attachMenuRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsAttachMenuOpen((v) => !v)}
+                    className="w-9 h-9 rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700 flex items-center justify-center transition"
+                    title="Attach photo or file"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+
+                  {isAttachMenuOpen && (
+                    <div className="absolute bottom-full start-0 mb-2 z-40 w-44 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => photoInputRef.current?.click()}
+                        className="w-full px-3 py-2 rounded-xl text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 transition"
+                      >
+                        <ImageIcon className="w-4 h-4 text-indigo-500 shrink-0" />
+                        <span>Photo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="w-full px-3 py-2 rounded-xl text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 transition"
+                      >
+                        <FileText className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span>File / PDF</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Auto-expanding Textarea */}
+                <textarea
+                  ref={promptTextareaRef}
+                  dir={detectTextDirection(promptInput)}
+                  value={promptInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPromptInput(val);
+                    detectSlashTrigger(val, e.target.selectionStart ?? val.length);
+                  }}
+                  onClick={(e) => {
+                    const target = e.currentTarget;
+                    detectSlashTrigger(target.value, target.selectionStart ?? target.value.length);
+                  }}
+                  onKeyDown={(e) => {
+                    if (slashState && filteredSlashItems.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSlashActiveIndex((prev) => (prev + 1) % filteredSlashItems.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSlashActiveIndex((prev) =>
+                          prev === 0 ? filteredSlashItems.length - 1 : prev - 1
+                        );
+                        return;
+                      }
+                      if (e.key === 'Enter' || e.key === 'Tab') {
+                        e.preventDefault();
+                        const picked = filteredSlashItems[slashActiveIndex] || filteredSlashItems[0];
+                        if (picked) handleSelectSlashItem(picked);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashState(null);
+                        return;
+                      }
+                    } else if (slashState && e.key === 'Escape') {
+                      e.preventDefault();
+                      setSlashState(null);
+                      return;
+                    }
+
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleSend();
+                    }
+                  }}
+                  rows={1}
+                  placeholder={state.settings.language === 'he' ? 'שאל הכל...' : 'Ask anything...'}
+                  className="flex-1 min-w-0 max-h-32 px-1.5 py-2 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none resize-none leading-snug"
+                />
+
+                {/* Right Icon-Only Controls: Live Voice + Send/Stop */}
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={toggleGeminiLiveVoice}
+                    className="w-9 h-9 rounded-full text-slate-600 dark:text-slate-300 hover:bg-indigo-100/80 hover:text-indigo-600 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-300 flex items-center justify-center transition"
+                    title="Start Live Voice Chat"
+                  >
+                    <AudioLines className="w-5 h-5" />
+                  </button>
+
+                  {isSending ? (
+                    <button
+                      type="button"
+                      onClick={cancelAgentRun}
+                      className="w-9 h-9 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center transition shadow-xs"
+                      title="Stop generating"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleSend()}
+                      disabled={!promptInput.trim() && attachedFiles.length === 0}
+                      className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition shadow-xs disabled:opacity-35"
+                      title="Send"
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

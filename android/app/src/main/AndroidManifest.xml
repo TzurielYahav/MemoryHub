@@ -41,6 +41,15 @@
 
         </activity>
 
+        <!-- Dedicated half-transparent Quick Add Task overlay launched from Android Widget -->
+        <activity
+            android:name=".widget.QuickAddTaskActivity"
+            android:theme="@style/Theme.MemoryHub.QuickAddOverlay"
+            android:windowSoftInputMode="adjustResize|stateAlwaysVisible"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:exported="false" />
+
         <!-- Native Android Home-Screen Task & Quick-Entry Widget -->
         <receiver
             android:name=".widget.MemoryHubTaskWidgetProvider"
@@ -60,6 +69,12 @@
             android:permission="android.permission.BIND_REMOTEVIEWS"
             android:exported="false" />
 
+        <!-- Native Foreground Service for Meeting Audio Recording (Mic + Android 10+ Device Audio) -->
+        <service
+            android:name=".meeting.MeetingAudioService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -76,4 +91,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 </manifest>

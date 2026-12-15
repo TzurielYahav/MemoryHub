@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/quick_add_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#7A000000">
+
+    <LinearLayout
+        android:id="@+id/quick_add_content_wrapper"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:fitsSystemWindows="true">
+
+        <!-- Half-transparent dimmed backdrop: tapping anywhere here closes the page -->
+        <View
+            android:id="@+id/scrim_dismiss_area"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:clickable="true"
+            android:focusable="false"
+            android:contentDescription="Dismiss quick add task" />
+
+        <!-- Bottom-anchored Google-Tasks-style Quick Add Sheet -->
+        <LinearLayout
+            android:id="@+id/quick_add_sheet"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_quick_add_sheet_dark"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:paddingTop="18dp"
+            android:paddingBottom="10dp"
+            android:clickable="true"
+            android:focusable="true">
+
+            <!-- Main Task Title Input -->
+            <com.personal.memoryhub.widget.QuickAddEditText
+                android:id="@+id/edit_quick_task_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@null"
+                android:hint="New task"
+                android:textColor="#E8EAED"
+                android:textColorHint="#9AA0A6"
+                android:textSize="18sp"
+                android:paddingTop="4dp"
+                android:paddingBottom="8dp"
+                android:maxLines="3"
+                android:inputType="textCapSentences|textMultiLine"
+                android:imeOptions="actionDone" />
+
+            <!-- Optional Collapsible Details Input (shown when Details icon is tapped) -->
+            <com.personal.memoryhub.widget.QuickAddEditText
+                android:id="@+id/edit_quick_task_details"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@null"
+                android:hint="Add details"
+                android:textColor="#BDC1C6"
+                android:textColorHint="#80868B"
+                android:textSize="14sp"
+                android:paddingTop="2dp"
+                android:paddingBottom="8dp"
+                android:maxLines="3"
+                android:inputType="textCapSentences|textMultiLine"
+                android:visibility="gone" />
+
+            <!-- Selected Date/Time Pill Chip (visible only when a due date is chosen) -->
+            <LinearLayout
+                android:id="@+id/row_selected_chips"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingTop="2dp"
+                android:paddingBottom="8dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/chip_due_date"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="8dp"
+                    android:background="@drawable/bg_quick_add_chip_dark">
+
+                    <TextView
+                        android:id="@+id/txt_due_date_chip"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="#8AB4F8"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btn_clear_due_date"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="4dp"
+                        android:text="✕"
+                        android:textColor="#9AA0A6"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Compact Bottom Action Row: only Details, Date/Time, Star/Priority + Save -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <ImageButton
+                    android:id="@+id/btn_toggle_details"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:src="@drawable/ic_quick_details"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Add details" />
+
+                <ImageButton
+                    android:id="@+id/btn_pick_datetime"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="6dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:src="@drawable/ic_quick_clock"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Set date and time" />
+
+                <ImageButton
+                    android:id="@+id/btn_toggle_priority"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="6dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:src="@drawable/ic_quick_star_outline"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Toggle priority" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/btn_save_quick_task"
+                    android:layout_width="wrap_content"
+                    android:layout_height="42dp"
+                    android:gravity="center"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="10dp"
+                    android:text="Save"
+                    android:textColor="#6E7278"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:enabled="false" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

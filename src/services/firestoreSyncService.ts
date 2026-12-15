@@ -24,6 +24,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  AgentConversation,
   AgentEditProposal,
   AgentMemoryItem,
   CanvasBoard,
@@ -33,6 +34,7 @@ import {
   Routine,
   RoutineClaim,
   RoutineRunLog,
+  SpeakerVoiceProfile,
   Subfolder,
   Task,
   WorkspaceFile,
@@ -168,6 +170,28 @@ export function sanitizePayloadForFirestore(collectionName: string, payload: any
 
   if (collectionName === 'meetings') {
     delete sanitized.audioDataUrl; // Audio is stored in Google Drive
+  }
+
+  if (collectionName === 'speaker_profiles') {
+    delete sanitized.sampleAudioDataUrl; // Voice sample clip is stored in Google Drive
+  }
+
+  if (collectionName === 'conversations' && Array.isArray(sanitized.messages)) {
+    // Strip heavy base64 attachment dataUrls so conversation docs stay lightweight (<1 MiB) in Firestore
+    sanitized.messages = sanitized.messages.slice(-80).map((msg: any) => {
+      if (!msg || typeof msg !== 'object') return msg;
+      if (!Array.isArray(msg.attachments)) return msg;
+      return {
+        ...msg,
+        attachments: msg.attachments.map((att: any) => ({
+          id: att.id,
+          name: att.name,
+          mimeType: att.mimeType,
+          sizeBytes: att.sizeBytes,
+          textContent: typeof att.textContent === 'string' ? att.textContent.slice(0, 4000) : undefined,
+        })),
+      };
+    });
   }
 
   return encodeForFirestore(sanitized, false);
@@ -315,6 +339,8 @@ export async function pullAllWorkspaceFromFirestore(
       'routine_logs',
       'edit_proposals',
       'agent_memories',
+      'conversations',
+      'speaker_profiles',
     ] as const;
 
     for (const colName of collectionsToFetch) {
@@ -408,6 +434,16 @@ export async function pullAllWorkspaceFromFirestore(
         case 'agent_memories':
           result.agentMemories = docs as AgentMemoryItem[];
           break;
+        case 'conversations':
+          result.conversations = (docs as AgentConversation[])
+            .filter((c) => c && typeof c.id === 'string')
+            .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+          break;
+        case 'speaker_profiles':
+          result.speakerProfiles = (docs as SpeakerVoiceProfile[])
+            .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string')
+            .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+          break;
       }
     }
 
@@ -450,6 +486,8 @@ export async function pushFullWorkspaceToFirestore(
     { name: 'routine_logs', items: (state.routineLogs || []).slice(0, 100), idKey: 'id' },
     { name: 'edit_proposals', items: (state.editProposals || []).slice(0, 80), idKey: 'id' },
     { name: 'agent_memories', items: state.agentMemories || [], idKey: 'id' },
+    { name: 'conversations', items: (state.conversations || []).slice(0, 60), idKey: 'id' },
+    { name: 'speaker_profiles', items: state.speakerProfiles || [], idKey: 'id' },
   ];
 
   let totalWrites = 0;

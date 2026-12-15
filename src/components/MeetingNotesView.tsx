@@ -1,36 +1,47 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  Bookmark,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileAudio,
+  Loader2,
   Mic,
   MonitorSpeaker,
-  Square,
+  Pause,
+  Pencil,
+  Play,
+  RefreshCw,
+  Search,
   Sparkles,
-  UserCheck,
-  Check,
-  X,
-  Edit3,
+  Square,
   Trash2,
+  Upload,
+  UserCheck,
+  UserPlus,
   Volume2,
   VolumeX,
   WifiOff,
-  FileText,
-  CheckCircle2,
-  Play,
-  Pause,
-  KeyRound,
-  ExternalLink,
-  Activity,
-  RotateCcw,
-  Languages,
+  X,
 } from 'lucide-react';
-import { MeetingNote, TranscriptSegment } from '../types/domain';
+import { MeetingBookmark, MeetingNote, TranscriptSegment } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { detectTextDirection, useTranslations } from '../i18n/translations';
+import { detectTextDirection } from '../i18n/translations';
 import {
-  detectSegmentLanguage,
-  normalizeMixedHebrewEnglishText,
-  transcribeBilingualAudioChunk,
-  transcribeAndSummarizeMeetingAudio,
-} from '../services/mediaAiService';
+  MeetingCaptureMode,
+  MeetingRecorderController,
+  MeetingRecordingDraft,
+  RecorderMeters,
+  RecorderStatus,
+  blobToAudioDataUrl,
+  clearMeetingRecordingDraft,
+  getRecorderPlatformCapabilities,
+  loadMeetingRecordingDraft,
+} from '../services/meetingRecorderService';
+import { formatMmSs } from '../services/meetingTranscriptionService';
+import { extractSpeakerVoiceSampleFromMeeting } from '../services/speakerProfileService';
 
 interface MeetingNotesViewProps {
   projectId: string;
@@ -39,276 +50,229 @@ interface MeetingNotesViewProps {
   isNewRecordingMode?: boolean;
 }
 
-function formatDuration(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) sec = 0;
-  const totalSec = Math.floor(sec);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+const SPEAKER_COLORS = [
+  'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800',
+  'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+  'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+  'bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-950/80 dark:text-fuchsia-300 border-fuchsia-200 dark:border-fuchsia-800',
+  'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 border-sky-200 dark:border-sky-800',
+  'bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+];
+
+function getSpeakerBadgeClass(speakerId: string, allIds: string[]): string {
+  if (speakerId === 'speaker_me') return SPEAKER_COLORS[0];
+  const idx = Math.max(0, allIds.indexOf(speakerId));
+  return SPEAKER_COLORS[(idx + 1) % SPEAKER_COLORS.length];
 }
 
-function getLanguageBadgeInfo(lang: 'he' | 'en' | 'mixed') {
+function getLangBadge(lang: TranscriptSegment['language']) {
   if (lang === 'mixed') {
     return {
       label: 'עברית + EN',
-      className:
-        'bg-violet-100 text-violet-800 dark:bg-violet-950/70 dark:text-violet-300 border-violet-200 dark:border-violet-800',
+      cls: 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300 border-violet-200 dark:border-violet-800',
     };
   }
   if (lang === 'he') {
     return {
       label: 'עברית',
-      className:
-        'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800',
+      cls: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800',
     };
   }
   return {
-    label: 'English',
-    className:
-      'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 border-sky-200 dark:border-sky-800',
+    label: 'EN',
+    cls: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 border-sky-200 dark:border-sky-800',
   };
 }
 
-/**
- * Custom Audio Player that solves the Chromium MediaRecorder WebM `duration === Infinity` bug
- * where native `<audio controls>` jumps straight to the end until playback finishes.
- * Pre-decodes the exact finite duration via Web Audio API and supports instant seeking,
- * accurate progress bar from 0% to 100%, and playback speed control.
- */
-const MeetingAudioPlayer: React.FC<{
+// ============================================================================
+// CUSTOM SEEKABLE AUDIO PLAYER (handles WebM Infinity duration & .m4a cleanly)
+// ============================================================================
+interface MeetingAudioPlayerProps {
   audioDataUrl: string;
   fallbackDurationSec: number;
-}> = ({ audioDataUrl, fallbackDurationSec }) => {
+  seekRequest: { timeSec: number; seq: number } | null;
+  onDeleteAudio: () => void;
+}
+
+const MeetingAudioPlayer: React.FC<MeetingAudioPlayerProps> = ({
+  audioDataUrl,
+  fallbackDurationSec,
+  seekRequest,
+  onDeleteAudio,
+}) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const isFixingInfinityRef = useRef(false);
+  const fixingInfinityRef = useRef(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [resolvedDuration, setResolvedDuration] = useState<number>(
-    Math.max(1, fallbackDurationSec || 1)
-  );
-  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [duration, setDuration] = useState<number>(Math.max(1, fallbackDurationSec || 1));
+  const [rate, setRate] = useState<number>(1);
   const [isMuted, setIsMuted] = useState(false);
 
-  // Pre-decode exact finite duration from the audio Data URL using AudioContext
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(0);
-    setResolvedDuration(Math.max(1, fallbackDurationSec || 1));
+    setDuration(Math.max(1, fallbackDurationSec || 1));
 
     let cancelled = false;
-    const decodeExactDuration = async () => {
+    (async () => {
       try {
         const res = await fetch(audioDataUrl);
-        const arrayBuf = await res.arrayBuffer();
+        const buf = await res.arrayBuffer();
         const AudioCtx =
-          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return;
         const ctx = new AudioCtx();
-        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        const decoded = await ctx.decodeAudioData(buf.slice(0));
         if (!cancelled && Number.isFinite(decoded.duration) && decoded.duration > 0) {
-          setResolvedDuration(decoded.duration);
+          setDuration(decoded.duration);
         }
         await ctx.close();
       } catch {
-        // Fallback to fallbackDurationSec or metadata duration
+        // Fallback to metadata or fallbackDurationSec
       }
-    };
+    })();
 
-    decodeExactDuration();
     return () => {
       cancelled = true;
     };
   }, [audioDataUrl, fallbackDurationSec]);
 
-  const handleLoadedMetadata = () => {
+  useEffect(() => {
+    if (!seekRequest || !audioRef.current) return;
     const el = audioRef.current;
-    if (!el) return;
-    if (Number.isFinite(el.duration) && el.duration > 0) {
-      setResolvedDuration(el.duration);
-    } else {
-      // Chromium WebM streaming blob duration workaround: seek to end once so browser calculates finite duration
-      isFixingInfinityRef.current = true;
-      el.currentTime = 1e101;
-    }
-  };
+    const clamped = Math.max(0, Math.min(duration, seekRequest.timeSec));
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+    el.play()
+      .then(() => setIsPlaying(true))
+      .catch(() => {});
+  }, [seekRequest, duration]);
 
-  const handleDurationChange = () => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (Number.isFinite(el.duration) && el.duration > 0) {
-      setResolvedDuration(el.duration);
-    }
-  };
-
-  const handleTimeUpdate = () => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (isFixingInfinityRef.current) {
-      isFixingInfinityRef.current = false;
-      el.currentTime = 0;
-      if (Number.isFinite(el.duration) && el.duration > 0) {
-        setResolvedDuration(el.duration);
-      }
-      setCurrentTime(0);
-      return;
-    }
-    setCurrentTime(el.currentTime);
-    if (Number.isFinite(el.duration) && el.duration > 0 && el.duration > resolvedDuration) {
-      setResolvedDuration(el.duration);
-    }
-  };
-
-  const togglePlay = async () => {
+  const togglePlay = () => {
     const el = audioRef.current;
     if (!el) return;
     if (isPlaying) {
       el.pause();
       setIsPlaying(false);
     } else {
-      if (el.currentTime >= resolvedDuration - 0.15) {
-        el.currentTime = 0;
-        setCurrentTime(0);
-      }
-      try {
-        await el.play();
-        setIsPlaying(true);
-      } catch {
-        setIsPlaying(false);
-      }
+      el.play()
+        .then(() => setIsPlaying(true))
+        .catch(() => {});
     }
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const nextTime = Number(e.target.value);
-    setCurrentTime(nextTime);
-    if (audioRef.current && !isFixingInfinityRef.current) {
-      audioRef.current.currentTime = nextTime;
-    }
-  };
-
-  const cyclePlaybackRate = () => {
+  const cycleRate = () => {
     const rates = [1, 1.25, 1.5, 2];
-    const nextRate = rates[(rates.indexOf(playbackRate) + 1) % rates.length];
-    setPlaybackRate(nextRate);
-    if (audioRef.current) {
-      audioRef.current.playbackRate = nextRate;
-    }
+    const next = rates[(rates.indexOf(rate) + 1) % rates.length];
+    setRate(next);
+    if (audioRef.current) audioRef.current.playbackRate = next;
   };
 
   const toggleMute = () => {
     const next = !isMuted;
     setIsMuted(next);
-    if (audioRef.current) {
-      audioRef.current.muted = next;
-    }
+    if (audioRef.current) audioRef.current.muted = next;
   };
 
-  const safeDuration = Math.max(0.1, resolvedDuration);
-  const progressPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
+  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const t = Number(e.target.value);
+    setCurrentTime(t);
+    if (audioRef.current) audioRef.current.currentTime = t;
+  };
 
   return (
-    <div className="flex items-center gap-3 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 flex items-center gap-2.5">
       <audio
         ref={audioRef}
         src={audioDataUrl}
         preload="metadata"
-        onLoadedMetadata={handleLoadedMetadata}
-        onDurationChange={handleDurationChange}
-        onTimeUpdate={handleTimeUpdate}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onEnded={() => {
-          setIsPlaying(false);
-          setCurrentTime(resolvedDuration);
+        onLoadedMetadata={() => {
+          const el = audioRef.current;
+          if (!el) return;
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setDuration(el.duration);
+          } else {
+            fixingInfinityRef.current = true;
+            el.currentTime = 1e101;
+          }
         }}
-        className="hidden"
+        onTimeUpdate={() => {
+          const el = audioRef.current;
+          if (!el) return;
+          if (fixingInfinityRef.current) {
+            fixingInfinityRef.current = false;
+            el.currentTime = 0;
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              setDuration(el.duration);
+            }
+            setCurrentTime(0);
+            return;
+          }
+          setCurrentTime(el.currentTime);
+        }}
+        onEnded={() => setIsPlaying(false)}
       />
 
-      {/* Play / Pause Button */}
       <button
         type="button"
         onClick={togglePlay}
-        className="w-8 h-8 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center shrink-0 shadow-2xs transition"
-        title={isPlaying ? 'Pause' : 'Play recording'}
+        className="w-9 h-9 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center shrink-0 transition shadow-2xs"
+        title={isPlaying ? 'Pause' : 'Play'}
       >
-        {isPlaying ? (
-          <Pause className="w-4 h-4 fill-current" />
-        ) : (
-          <Play className="w-4 h-4 fill-current ms-0.5" />
-        )}
+        {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ms-0.5" />}
       </button>
 
-      {/* Restart Button */}
-      <button
-        type="button"
-        onClick={() => {
-          if (audioRef.current) {
-            audioRef.current.currentTime = 0;
-            setCurrentTime(0);
-          }
-        }}
-        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700 shrink-0 transition"
-        title="Restart from 00:00"
-      >
-        <RotateCcw className="w-3.5 h-3.5" />
-      </button>
-
-      {/* Time Display */}
-      <div className="text-xs font-mono text-slate-600 dark:text-slate-300 shrink-0 min-w-[82px]">
-        <span className="font-semibold text-slate-900 dark:text-white">
-          {formatDuration(currentTime)}
-        </span>{' '}
-        / {formatDuration(resolvedDuration)}
-      </div>
-
-      {/* Accurate Progress Scrubber Bar */}
-      <div className="relative flex-1 flex items-center h-6">
-        <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden pointer-events-none">
-          <div
-            className="h-full bg-indigo-600 dark:bg-indigo-500 rounded-full transition-[width] duration-75"
-            style={{ width: `${progressPct}%` }}
-          />
-        </div>
+      <div className="flex-1 min-w-0 space-y-1">
         <input
           type="range"
           min={0}
-          max={safeDuration}
-          step={0.05}
-          value={Math.min(currentTime, safeDuration)}
+          max={Math.max(1, duration)}
+          step={0.5}
+          value={Math.min(currentTime, duration)}
           onChange={handleSeek}
-          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-          title="Drag to seek through recording"
+          className="w-full accent-indigo-600 cursor-pointer h-1.5"
         />
+        <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+          <span>{formatMmSs(currentTime)}</span>
+          <span>{formatMmSs(duration)}</span>
+        </div>
       </div>
 
-      {/* Playback Speed Button */}
       <button
         type="button"
-        onClick={cyclePlaybackRate}
-        className="px-2 py-1 rounded-lg text-[11px] font-mono font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 shrink-0"
-        title="Change Playback Speed"
+        onClick={cycleRate}
+        className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-mono font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+        title="Playback speed"
       >
-        {playbackRate}x
+        {rate}x
       </button>
 
-      {/* Mute / Unmute Button */}
       <button
         type="button"
         onClick={toggleMute}
-        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700 shrink-0"
+        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-700 shrink-0"
         title={isMuted ? 'Unmute' : 'Mute'}
       >
-        {isMuted ? (
-          <VolumeX className="w-4 h-4 text-rose-500" />
-        ) : (
-          <Volume2 className="w-4 h-4 text-indigo-600" />
-        )}
+        {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+      </button>
+
+      <button
+        type="button"
+        onClick={onDeleteAudio}
+        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0"
+        title="Delete audio file (keep transcript)"
+      >
+        <Trash2 className="w-4 h-4" />
       </button>
     </div>
   );
 };
 
+// ============================================================================
+// MAIN MEETING NOTES VIEW (RECORDING STUDIO + SAVED MEETING VIEWER)
+// ============================================================================
 export const MeetingNotesView: React.FC<MeetingNotesViewProps> = ({
   projectId,
   folderId,
@@ -317,1469 +281,1298 @@ export const MeetingNotesView: React.FC<MeetingNotesViewProps> = ({
 }) => {
   const {
     state,
-    selectedMeetingId,
-    setSelectedMeetingId,
-    setActiveProjectFile,
+    meetingTranscriptionProgress,
     createMeetingNote,
+    retranscribeMeeting,
     updateMeetingNote,
     renameMeetingSpeaker,
     deleteMeetingOriginalAudio,
     handleMeetingTaskSuggestion,
     deleteMeetingToTrash,
-    updateSettings,
+    saveSpeakerProfile,
+    deleteSpeakerProfile,
+    setActiveProjectFile,
+    setActiveNav,
   } = useWorkspace();
-  const t = useTranslations(state.settings.language);
 
-  const projectMeetings = useMemo(
-    () => state.meetings.filter((m) => !m.isDeleted && m.projectId === projectId),
-    [state.meetings, projectId]
+  const capabilities = useMemo(() => getRecorderPlatformCapabilities(), []);
+  const hasGeminiKey = Boolean(state.settings.apiKeys.gemini?.trim());
+
+  const activeMeeting: MeetingNote | null = useMemo(() => {
+    if (isNewRecordingMode || !meetingId) return null;
+    return state.meetings.find((m) => m.id === meetingId && !m.isDeleted) || null;
+  }, [isNewRecordingMode, meetingId, state.meetings]);
+
+  // --- Recording Studio State ---
+  const [captureMode, setCaptureMode] = useState<MeetingCaptureMode>(
+    capabilities.supportsSystemAudio ? 'mic_and_system_audio' : 'mic_only'
   );
-
-  const [showRecorderPanel, setShowRecorderPanel] = useState(isNewRecordingMode);
-  const [showApiKeyHelper, setShowApiKeyHelper] = useState(false);
-
-  // Requirement 1: When creating a new meeting (isNewRecordingMode or showRecorderPanel),
-  // NEVER fall back to or display the previous meeting — open a totally new empty meeting view.
-  const isCreatingNewMeeting = isNewRecordingMode || showRecorderPanel;
-  const targetMeetingId = isCreatingNewMeeting ? null : meetingId || selectedMeetingId;
-
-  const activeMeeting: MeetingNote | undefined = useMemo(() => {
-    if (isCreatingNewMeeting) return undefined;
-    if (targetMeetingId) {
-      return projectMeetings.find((m) => m.id === targetMeetingId) || projectMeetings[0];
-    }
-    return projectMeetings[0];
-  }, [projectMeetings, targetMeetingId, isCreatingNewMeeting]);
-
-  // Live Recording State
-  const [isRecording, setIsRecording] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
-  const [isReTranscribing, setIsReTranscribing] = useState(false);
-  const [isProcessingLiveChunk, setIsProcessingLiveChunk] = useState(false);
-  const [captureMode, setCaptureMode] = useState<'mic_only' | 'mic_and_system_audio'>(
-    'mic_and_system_audio'
-  );
+  const [recorderStatus, setRecorderStatus] = useState<RecorderStatus>('idle');
+  const [meters, setMeters] = useState<RecorderMeters>({
+    micLevel: 0,
+    systemLevel: 0,
+    elapsedSec: 0,
+  });
   const [recordingTitle, setRecordingTitle] = useState('');
-  const [liveUserNotes, setLiveUserNotes] = useState('');
-  const [elapsedSec, setElapsedSec] = useState(0);
+  const [liveNotes, setLiveNotes] = useState('');
+  const [bookmarks, setBookmarks] = useState<MeetingBookmark[]>([]);
+  const [bookmarkLabelInput, setBookmarkLabelInput] = useState('');
+  const [recorderWarning, setRecorderWarning] = useState<string | null>(null);
+  const [recorderError, setRecorderError] = useState<string | null>(null);
+  const [isImportingAudio, setIsImportingAudio] = useState(false);
+  const [recoverableDraft, setRecoverableDraft] = useState<MeetingRecordingDraft | null>(null);
 
-  // Requirement 2: Bilingual Hebrew + English + Intra-Sentence Code-Switching Live Transcription
-  const [soundBars, setSoundBars] = useState<number[]>(() => Array(28).fill(6));
-  const [peakVolumePct, setPeakVolumePct] = useState(0);
-  const [liveTranscriptSegments, setLiveTranscriptSegments] = useState<TranscriptSegment[]>([]);
-  const [interimSpeechText, setInterimSpeechText] = useState('');
-  const [activeLiveSpeaker, setActiveLiveSpeaker] = useState<'speaker_1' | 'speaker_2'>('speaker_1');
-  const [activeRecognitionLocale, setActiveRecognitionLocale] = useState<'he-IL' | 'en-US'>(
-    state.settings.language === 'he' ? 'he-IL' : 'en-US'
-  );
+  const recorderRef = useRef<MeetingRecorderController | null>(null);
+  const audioImportRef = useRef<HTMLInputElement | null>(null);
 
-  // Reset form to a completely clean empty meeting whenever entering New Recording mode
+  // Refs for latest draft context so 10s checkpoint saves stay current
+  const draftContextRef = useRef({
+    projectId,
+    folderId,
+    title: recordingTitle,
+    userLiveNotes: liveNotes,
+    bookmarks,
+  });
+  draftContextRef.current = {
+    projectId,
+    folderId,
+    title: recordingTitle,
+    userLiveNotes: liveNotes,
+    bookmarks,
+  };
+
+  // --- Saved Meeting Viewer State ---
+  const [activeTab, setActiveTab] = useState<'summary' | 'transcript'>('summary');
+  const [transcriptSearch, setTranscriptSearch] = useState('');
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
+  const [speakerDraft, setSpeakerDraft] = useState('');
+  const [savingVoiceForSpeakerId, setSavingVoiceForSpeakerId] = useState<string | null>(null);
+  const [voiceProfileNotice, setVoiceProfileNotice] = useState<string | null>(null);
+  const [copiedTranscript, setCopiedTranscript] = useState(false);
+  const [seekRequest, setSeekRequest] = useState<{ timeSec: number; seq: number } | null>(null);
+
+  // Check for any crash-recovered recording draft in IndexedDB when opening the recorder
   useEffect(() => {
-    setShowRecorderPanel(isNewRecordingMode);
-    if (isNewRecordingMode && !isRecording) {
-      setRecordingTitle('');
-      setLiveUserNotes('');
-      setLiveTranscriptSegments([]);
-      setInterimSpeechText('');
-      setElapsedSec(0);
-    }
+    if (!isNewRecordingMode) return;
+    let mounted = true;
+    loadMeetingRecordingDraft().then((draft) => {
+      if (mounted && draft) setRecoverableDraft(draft);
+    });
+    return () => {
+      mounted = false;
+    };
   }, [isNewRecordingMode]);
 
-  const openFreshEmptyMeeting = () => {
-    setRecordingTitle('');
-    setLiveUserNotes('');
-    setLiveTranscriptSegments([]);
-    setInterimSpeechText('');
-    setElapsedSec(0);
-    setSelectedMeetingId(null);
-    setShowRecorderPanel(true);
-    setActiveProjectFile({
-      type: 'new-meeting',
-      id: `new-${Date.now()}`,
-      folderId,
-    });
-  };
-
-  const handleRetryTranscription = async () => {
-    if (!activeMeeting || !activeMeeting.audioDataUrl || isReTranscribing) return;
-    setIsReTranscribing(true);
-    try {
-      const result = await transcribeAndSummarizeMeetingAudio(
-        activeMeeting.audioDataUrl,
-        activeMeeting.audioMimeType || 'audio/webm',
-        activeMeeting.userLiveNotes || '',
-        activeMeeting.title,
-        state.settings
-      );
-      updateMeetingNote(activeMeeting.id, {
-        speakerLabels: result.speakerLabels,
-        segments: result.segments,
-        summary: result.summary,
-        keyPoints: result.keyPoints,
-        decisions: result.decisions,
-        taskSuggestions: result.taskSuggestions,
-        transcriptionStatus: 'completed',
-      });
-    } catch (err) {
-      console.error('Retry transcription failed:', err);
-    } finally {
-      setIsReTranscribing(false);
-    }
-  };
-
-  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
-  const [speakerNameInput, setSpeakerNameInput] = useState('');
-  const [editingSuggestionId, setEditingSuggestionId] = useState<string | null>(null);
-  const [suggestionTitleInput, setSuggestionTitleInput] = useState('');
-
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
-  const timerRef = useRef<number | null>(null);
-  const recordingStartMsRef = useRef<number>(0);
-  const streamsToCleanupRef = useRef<MediaStream[]>([]);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const animFrameRef = useRef<number | null>(null);
-  const speechRecRef = useRef<any>(null);
-  const isRecordingRef = useRef(false);
-  const activeSpeakerRef = useRef<'speaker_1' | 'speaker_2'>('speaker_1');
-  const segmentStartSecRef = useRef<number>(0);
-
-  // Non-overlapping standalone audio chunk recorder for live Gemini bilingual + code-switching ASR
-  const chunkRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunkStartSecRef = useRef<number>(0);
-  const chunkMaxPeakRef = useRef<number>(0);
-  const liveChunkTimerRef = useRef<number | null>(null);
-  const finalStreamRef = useRef<MediaStream | null>(null);
-  const liveSegmentsRef = useRef<TranscriptSegment[]>([]);
-  const recordingTitleRef = useRef<string>('');
-  const liveUserNotesRef = useRef<string>('');
-  const settingsRef = useRef(state.settings);
-
-  useEffect(() => {
-    settingsRef.current = state.settings;
-  }, [state.settings]);
-
-  useEffect(() => {
-    liveSegmentsRef.current = liveTranscriptSegments;
-  }, [liveTranscriptSegments]);
-
-  useEffect(() => {
-    recordingTitleRef.current = recordingTitle;
-  }, [recordingTitle]);
-
-  useEffect(() => {
-    liveUserNotesRef.current = liveUserNotes;
-  }, [liveUserNotes]);
-
-  useEffect(() => {
-    activeSpeakerRef.current = activeLiveSpeaker;
-  }, [activeLiveSpeaker]);
-
-  /**
-   * Starts a fresh standalone 7-second MediaRecorder on `finalStream` so every chunk has
-   * its own valid WebM container header and is sent to Gemini's native acoustic audio model
-   * with sliding context (previous sentences + meeting title + notes).
-   * Never locks into a single language—distinguishes Hebrew sentences, English sentences,
-   * and English words embedded inside Hebrew sentences.
-   */
-  const startNextStandaloneAudioChunk = () => {
-    const stream = finalStreamRef.current;
-    const geminiKey = settingsRef.current.apiKeys.gemini?.trim();
-    if (!isRecordingRef.current || !stream || !geminiKey || !navigator.onLine) return;
-
-    try {
-      const localBlobs: Blob[] = [];
-      const chunkStartSec = Math.max(
-        0,
-        Math.round((Date.now() - recordingStartMsRef.current) / 1000)
-      );
-      chunkStartSecRef.current = chunkStartSec;
-      chunkMaxPeakRef.current = 0;
-
-      const chunkRec = new MediaRecorder(stream);
-      chunkRecorderRef.current = chunkRec;
-
-      chunkRec.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          localBlobs.push(ev.data);
-        }
-      };
-
-      chunkRec.onstop = async () => {
-        const peakDuringChunk = chunkMaxPeakRef.current;
-        const chunkEndSec = Math.max(
-          chunkStartSec + 1,
-          Math.round((Date.now() - recordingStartMsRef.current) / 1000)
-        );
-
-        // Start the next non-overlapping 7s chunk immediately if still recording
-        if (isRecordingRef.current) {
-          startNextStandaloneAudioChunk();
-        }
-
-        // Skip silent windows so zero tokens are spent on silence
-        if (peakDuringChunk < 9 || localBlobs.length === 0) return;
-
-        const chunkBlob = new Blob(localBlobs, {
-          type: chunkRec.mimeType || 'audio/webm',
-        });
-        if (chunkBlob.size < 400) return;
-
-        const dataUrl = await new Promise<string>((resolve) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(String(reader.result || ''));
-          reader.readAsDataURL(chunkBlob);
-        });
-        const base64Audio = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
-        if (!base64Audio) return;
-
-        const prevTail = liveSegmentsRef.current
-          .slice(-3)
-          .map((s) => s.text)
-          .join(' | ');
-
-        setIsProcessingLiveChunk(true);
-        try {
-          const bilingualSegments = await transcribeBilingualAudioChunk(
-            base64Audio,
-            chunkBlob.type || 'audio/webm',
-            chunkStartSec,
-            chunkEndSec,
-            activeSpeakerRef.current,
-            settingsRef.current,
-            {
-              meetingTitle: recordingTitleRef.current,
-              userLiveNotes: liveUserNotesRef.current,
-              previousTranscriptTail: prevTail,
-            }
-          );
-          if (bilingualSegments.length > 0) {
-            setLiveTranscriptSegments((prev) =>
-              [...prev, ...bilingualSegments].sort(
-                (a, b) => a.startTimeSec - b.startTimeSec
-              )
-            );
-          }
-        } finally {
-          setIsProcessingLiveChunk(false);
-        }
-      };
-
-      chunkRec.start();
-    } catch {
-      chunkRecorderRef.current = null;
-    }
-  };
-
-  const cleanupAudioAndSpeech = () => {
-    isRecordingRef.current = false;
-    if (timerRef.current) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    if (liveChunkTimerRef.current) {
-      window.clearInterval(liveChunkTimerRef.current);
-      liveChunkTimerRef.current = null;
-    }
-    if (animFrameRef.current) {
-      window.cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
-    }
-    if (chunkRecorderRef.current && chunkRecorderRef.current.state !== 'inactive') {
-      try {
-        chunkRecorderRef.current.onstop = null;
-        chunkRecorderRef.current.stop();
-      } catch {
-        // Ignore
-      }
-      chunkRecorderRef.current = null;
-    }
-    if (speechRecRef.current) {
-      try {
-        speechRecRef.current.onend = null;
-        speechRecRef.current.stop();
-      } catch {
-        // Ignore stop error
-      }
-      speechRecRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
-    finalStreamRef.current = null;
-    streamsToCleanupRef.current.forEach((s) => s.getTracks().forEach((tr) => tr.stop()));
-    streamsToCleanupRef.current = [];
-    setSoundBars(Array(28).fill(6));
-    setPeakVolumePct(0);
-    setInterimSpeechText('');
-  };
-
+  // Clean up active recorder only if component unmounts while idle/cancelled
   useEffect(() => {
     return () => {
-      cleanupAudioAndSpeech();
+      if (recorderRef.current && recorderRef.current.getStatus() !== 'idle') {
+        recorderRef.current.cancel();
+      }
     };
   }, []);
 
-  /**
-   * Starts instant Live Speech Recognition (`SpeechRecognition` / `webkitSpeechRecognition`)
-   * with automatic Hebrew/English code-switching normalization (`normalizeMixedHebrewEnglishText`)
-   * so English terms spoken inside Hebrew sentences are preserved in Latin script.
-   */
-  const startLiveSpeechRecognition = (locale: 'he-IL' | 'en-US') => {
-    setActiveRecognitionLocale(locale);
-    const SpeechRec =
-      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: any }).webkitSpeechRecognition;
+  const defaultMeetingTitle = () =>
+    `Meeting · ${new Date().toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+    })}, ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 
-    if (!SpeechRec) return;
+  const handleStartRecording = async () => {
+    setRecorderError(null);
+    setRecorderWarning(null);
 
-    if (speechRecRef.current) {
-      try {
-        speechRecRef.current.onend = null;
-        speechRecRef.current.stop();
-      } catch {
-        // Ignore
-      }
-    }
+    const controller = new MeetingRecorderController({
+      onStatusChange: (status) => setRecorderStatus(status),
+      onMeters: (m) => setMeters(m),
+      onWarning: (msg) => setRecorderWarning(msg),
+      onDraftContext: () => draftContextRef.current,
+    });
+    recorderRef.current = controller;
 
     try {
-      const rec = new SpeechRec();
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.lang = locale;
-
-      rec.onresult = (event: any) => {
-        let interim = '';
-        const nowSec = Math.max(
-          0,
-          Math.floor((Date.now() - recordingStartMsRef.current) / 1000)
-        );
-
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const res = event.results[i];
-          const rawTranscript = String(res[0]?.transcript || '').trim();
-          if (!rawTranscript) continue;
-
-          // Normalize mixed Hebrew + English code-switching (e.g., English terms inside Hebrew sentences)
-          const normalizedTranscript = normalizeMixedHebrewEnglishText(rawTranscript);
-
-          if (res.isFinal) {
-            const startSec = segmentStartSecRef.current;
-            const endSec = Math.max(startSec + 1, nowSec);
-            segmentStartSecRef.current = endSec;
-
-            const newSeg: TranscriptSegment = {
-              id: `live-webspeech-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              speakerId: activeSpeakerRef.current,
-              startTimeSec: startSec,
-              endTimeSec: endSec,
-              text: normalizedTranscript,
-              language: detectSegmentLanguage(normalizedTranscript),
-            };
-            setLiveTranscriptSegments((prev) => [...prev, newSeg]);
-            setInterimSpeechText('');
-          } else {
-            interim += normalizedTranscript + ' ';
-          }
-        }
-
-        if (interim.trim()) {
-          setInterimSpeechText(interim.trim());
-        }
-      };
-
-      rec.onerror = () => {
-        // Ignore transient no-speech errors
-      };
-
-      rec.onend = () => {
-        // Automatically restart continuous recognition while recording is active
-        if (isRecordingRef.current) {
-          try {
-            rec.start();
-          } catch {
-            // Ignore
-          }
-        }
-      };
-
-      rec.start();
-      speechRecRef.current = rec;
-    } catch {
-      // Browser SpeechRecognition unavailable
+      const res = await controller.start(captureMode);
+      setCaptureMode(res.captureMode);
+    } catch (err: any) {
+      setRecorderError(err?.message || 'Could not start recording.');
+      setRecorderStatus('idle');
     }
   };
 
-  const startLiveRecording = async () => {
-    recordedChunksRef.current = [];
-    streamsToCleanupRef.current = [];
-    chunkStartSecRef.current = 0;
-    chunkMaxPeakRef.current = 0;
-    setLiveTranscriptSegments([]);
-    setInterimSpeechText('');
-    segmentStartSecRef.current = 0;
-    recordingStartMsRef.current = Date.now();
-    isRecordingRef.current = true;
-
-    let finalStream: MediaStream | null = null;
+  const handleStopAndSave = async () => {
+    const controller = recorderRef.current;
+    if (!controller) return;
+    setRecorderError(null);
 
     try {
-      const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamsToCleanupRef.current.push(micStream);
-
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const audioCtx = new AudioCtx();
-      if (audioCtx.state === 'suspended') {
-        await audioCtx.resume().catch(() => {});
-      }
-      audioCtxRef.current = audioCtx;
-
-      const dest = audioCtx.createMediaStreamDestination();
-      const micSource = audioCtx.createMediaStreamSource(micStream);
-      micSource.connect(dest);
-
-      if (captureMode === 'mic_and_system_audio' && navigator.mediaDevices.getDisplayMedia) {
-        try {
-          const sysStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: true,
-          });
-          streamsToCleanupRef.current.push(sysStream);
-
-          if (sysStream.getAudioTracks().length > 0) {
-            const sysSource = audioCtx.createMediaStreamSource(
-              new MediaStream(sysStream.getAudioTracks())
-            );
-            sysSource.connect(dest);
-          }
-        } catch {
-          // Fallback to microphone if user cancels screen/system audio picker
-        }
-      }
-
-      finalStream = dest.stream;
-      finalStreamRef.current = finalStream;
-
-      // Connect Web Audio AnalyserNode for real-time Sound Height Bar feedback + voice activity peak tracking
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
-      analyser.smoothingTimeConstant = 0.72;
-      const analyserSource = audioCtx.createMediaStreamSource(finalStream);
-      analyserSource.connect(analyser);
-
-      const freqData = new Uint8Array(analyser.frequencyBinCount);
-      const updateSoundMeter = () => {
-        if (!isRecordingRef.current) return;
-        analyser.getByteFrequencyData(freqData);
-
-        const barsCount = 28;
-        const nextBars: number[] = [];
-        let maxVal = 0;
-        for (let i = 0; i < barsCount; i++) {
-          const binIdx = Math.min(freqData.length - 1, Math.floor((i / barsCount) * (freqData.length * 0.85)));
-          const val = freqData[binIdx] || 0;
-          if (val > maxVal) maxVal = val;
-          // Normalize 0..255 to 6..100% height
-          nextBars.push(Math.max(6, Math.min(100, Math.round((val / 255) * 100))));
-        }
-
-        const currentPeakPct = Math.min(100, Math.round((maxVal / 255) * 100));
-        if (currentPeakPct > chunkMaxPeakRef.current) {
-          chunkMaxPeakRef.current = currentPeakPct;
-        }
-        setSoundBars(nextBars);
-        setPeakVolumePct(currentPeakPct);
-        animFrameRef.current = window.requestAnimationFrame(updateSoundMeter);
-      };
-      animFrameRef.current = window.requestAnimationFrame(updateSoundMeter);
-
-      const recorder = new MediaRecorder(finalStream);
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          recordedChunksRef.current.push(ev.data);
-        }
-      };
-      recorder.start(500);
-      mediaRecorderRef.current = recorder;
-    } catch {
-      mediaRecorderRef.current = null;
-    }
-
-    // Always start real-time speech recognition so words appear on screen immediately as you talk
-    startLiveSpeechRecognition(activeRecognitionLocale);
-
-    const geminiConfigured = Boolean(settingsRef.current.apiKeys.gemini?.trim());
-    if (geminiConfigured && navigator.onLine) {
-      startNextStandaloneAudioChunk();
-      liveChunkTimerRef.current = window.setInterval(() => {
-        if (
-          isRecordingRef.current &&
-          chunkRecorderRef.current &&
-          chunkRecorderRef.current.state === 'recording'
-        ) {
-          try {
-            chunkRecorderRef.current.stop();
-          } catch {
-            // Ignore
-          }
-        }
-      }, 7000);
-    }
-
-    setElapsedSec(0);
-    setIsRecording(true);
-    if (!recordingTitle.trim()) {
-      setRecordingTitle(
-        `פגישת עבודה / Sync Meeting (${new Date().toLocaleDateString()})`
-      );
-    }
-    timerRef.current = window.setInterval(() => {
-      setElapsedSec(
-        Math.max(1, Math.round((Date.now() - recordingStartMsRef.current) / 1000))
-      );
-    }, 500);
-  };
-
-  const stopAndTranscribeRecording = async () => {
-    setIsRecording(false);
-    setIsTranscribing(true);
-
-    try {
-      const measuredDurationSec = Math.max(
-        1,
-        Math.round((Date.now() - recordingStartMsRef.current) / 1000) || elapsedSec
-      );
-
-      // Stop any in-flight live chunk recorder
-      if (chunkRecorderRef.current && chunkRecorderRef.current.state !== 'inactive') {
-        try {
-          chunkRecorderRef.current.onstop = null;
-          chunkRecorderRef.current.stop();
-        } catch {
-          // Ignore
-        }
-        chunkRecorderRef.current = null;
-      }
-
-      // Flush any pending interim speech text into live segments before stopping
-      const finalLiveSegments = [...liveSegmentsRef.current];
-      if (interimSpeechText.trim()) {
-        const normalizedInterim = normalizeMixedHebrewEnglishText(interimSpeechText.trim());
-        finalLiveSegments.push({
-          id: `live-seg-${Date.now()}`,
-          speakerId: activeLiveSpeaker,
-          startTimeSec: segmentStartSecRef.current,
-          endTimeSec: measuredDurationSec,
-          text: normalizedInterim,
-          language: detectSegmentLanguage(normalizedInterim),
-        });
-      }
-
-      let audioDataUrl: string | undefined;
-      let audioMimeType = 'audio/webm';
-      let exactDecodedDurationSec = measuredDurationSec;
-
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(() => resolve(), 2500);
-          if (!mediaRecorderRef.current) {
-            window.clearTimeout(timer);
-            return resolve();
-          }
-          mediaRecorderRef.current.onstop = () => {
-            window.clearTimeout(timer);
-            resolve();
-          };
-          try {
-            mediaRecorderRef.current.stop();
-          } catch {
-            window.clearTimeout(timer);
-            resolve();
-          }
-        });
-
-        if (recordedChunksRef.current.length > 0) {
-          const blob = new Blob(recordedChunksRef.current, { type: 'audio/webm' });
-          audioMimeType = 'audio/webm';
-
-          // Decode exact duration from the recorded Blob so the player knows the true duration immediately (Requirement 3)
-          try {
-            const arrayBuf = await blob.arrayBuffer();
-            const AudioCtx =
-              window.AudioContext ||
-              (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-            if (AudioCtx) {
-              const tempCtx = new AudioCtx();
-              const audioBuffer = await tempCtx.decodeAudioData(arrayBuf.slice(0));
-              if (Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
-                exactDecodedDurationSec = Math.max(1, Math.round(audioBuffer.duration));
-              }
-              await tempCtx.close();
-            }
-          } catch {
-            // Fallback to measuredDurationSec
-          }
-
-          audioDataUrl = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(String(reader.result || ''));
-            reader.onerror = () => resolve('');
-            reader.readAsDataURL(blob);
-          });
-        }
-      }
-
-      cleanupAudioAndSpeech();
+      const recorded = await controller.stop();
+      recorderRef.current = null;
+      const finalTitle = recordingTitle.trim() || defaultMeetingTitle();
 
       const created = await createMeetingNote({
         projectId,
         folderId,
-        title: recordingTitle.trim() || 'Recorded Meeting / סיכום פגישה',
-        captureMode,
-        durationSec: exactDecodedDurationSec,
-        userLiveNotes: liveUserNotes,
-        audioDataUrl,
-        audioMimeType,
-        liveSegments: finalLiveSegments.length > 0 ? finalLiveSegments : undefined,
+        title: finalTitle,
+        captureMode: recorded.captureMode,
+        durationSec: recorded.durationSec,
+        userLiveNotes: liveNotes,
+        bookmarks,
+        audioDataUrl: recorded.audioDataUrl,
+        audioMimeType: recorded.audioMimeType,
       });
 
       setRecordingTitle('');
-      setLiveUserNotes('');
-      setLiveTranscriptSegments([]);
-      setShowRecorderPanel(false);
-      setSelectedMeetingId(created.id);
-      setActiveProjectFile({ type: 'meeting', id: created.id });
-    } catch (err) {
-      console.error('Error stopping and transcribing meeting:', err);
-      cleanupAudioAndSpeech();
-    } finally {
-      setIsTranscribing(false);
+      setLiveNotes('');
+      setBookmarks([]);
+      setMeters({ micLevel: 0, systemLevel: 0, elapsedSec: 0 });
+      setActiveProjectFile({ type: 'meeting', id: created.id, folderId });
+    } catch (err: any) {
+      setRecorderError(err?.message || 'Failed to finalize recording.');
+      setRecorderStatus('idle');
     }
   };
 
-  const hasGeminiKey = Boolean(state.settings.apiKeys.gemini?.trim());
-  const hasGroqKey = Boolean(state.settings.apiKeys.groq?.trim());
-  const hasAiKey = hasGeminiKey || hasGroqKey;
+  const handleCancelRecording = () => {
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setRecorderStatus('idle');
+    setMeters({ micLevel: 0, systemLevel: 0, elapsedSec: 0 });
+    setRecorderWarning(null);
+  };
 
-  return (
-    <div className="space-y-5">
-      {/* Granola-Style Live Audio + Notes Recorder Panel */}
-      {(showRecorderPanel || !activeMeeting) && (
-        <div className="p-5 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-gradient-to-br from-indigo-50/70 via-white to-violet-50/50 dark:from-indigo-950/40 dark:via-slate-900 dark:to-slate-900 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-              <Sparkles className="w-3.5 h-3.5" />
-              Granola-Style Live Meeting Recorder
-            </span>
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Quick API Key Setup & Status Toggle */}
+  const handleAddBookmark = () => {
+    const timeSec = recorderRef.current?.getElapsedSec() ?? meters.elapsedSec;
+    const label = bookmarkLabelInput.trim() || `Highlight at ${formatMmSs(timeSec)}`;
+    setBookmarks((prev) => [
+      ...prev,
+      { id: `bm-${Date.now()}`, timeSec, label },
+    ]);
+    setBookmarkLabelInput('');
+  };
+
+  const handleRecoverDraft = async () => {
+    if (!recoverableDraft) return;
+    try {
+      const blob = new Blob(recoverableDraft.chunks, { type: recoverableDraft.mimeType });
+      const dataUrl = await blobToAudioDataUrl(blob);
+      const created = await createMeetingNote({
+        projectId: recoverableDraft.projectId || projectId,
+        folderId: recoverableDraft.folderId ?? folderId,
+        title: recoverableDraft.title.trim() || `${defaultMeetingTitle()} (Recovered)`,
+        captureMode: recoverableDraft.captureMode,
+        durationSec: Math.max(1, recoverableDraft.durationSec),
+        userLiveNotes: recoverableDraft.userLiveNotes,
+        bookmarks: recoverableDraft.bookmarks,
+        audioDataUrl: dataUrl,
+        audioMimeType: recoverableDraft.mimeType,
+      });
+      await clearMeetingRecordingDraft();
+      setRecoverableDraft(null);
+      setActiveProjectFile({ type: 'meeting', id: created.id, folderId });
+    } catch (err: any) {
+      setRecorderError(err?.message || 'Could not recover saved audio draft.');
+    }
+  };
+
+  const handleImportAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsImportingAudio(true);
+    setRecorderError(null);
+    try {
+      const dataUrl = await blobToAudioDataUrl(file);
+      let durationSec = 0;
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
+          durationSec = Math.max(1, Math.round(decoded.duration));
+          await ctx.close();
+        }
+      } catch {
+        // Estimate duration fallback from file size if codec decode fails
+        durationSec = Math.max(1, Math.round(file.size / 6000));
+      }
+
+      const cleanName = file.name.replace(/\.[^/.]+$/, '').trim();
+      const created = await createMeetingNote({
+        projectId,
+        folderId,
+        title: recordingTitle.trim() || cleanName || defaultMeetingTitle(),
+        captureMode: 'mic_only',
+        durationSec,
+        userLiveNotes: liveNotes,
+        bookmarks,
+        audioDataUrl: dataUrl,
+        audioMimeType: file.type || 'audio/mp4',
+      });
+      setActiveProjectFile({ type: 'meeting', id: created.id, folderId });
+    } catch (err: any) {
+      setRecorderError(err?.message || 'Could not import audio file.');
+    } finally {
+      setIsImportingAudio(false);
+    }
+  };
+
+  // ============================================================================
+  // MODE 1: NEW RECORDING STUDIO
+  // ============================================================================
+  if (isNewRecordingMode || !activeMeeting) {
+    const isRecordingOrPaused = recorderStatus === 'recording' || recorderStatus === 'paused';
+    const isBusy = recorderStatus === 'starting' || recorderStatus === 'stopping' || isImportingAudio;
+
+    return (
+      <div className="max-w-3xl mx-auto space-y-4">
+        {/* Crash-recovery banner if an interrupted recording was found */}
+        {recoverableDraft && recorderStatus === 'idle' && (
+          <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="text-amber-900 dark:text-amber-200">
+              <strong>Unsaved recording found</strong> ({formatMmSs(recoverableDraft.durationSec)})
+            </div>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowApiKeyHelper((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
-                  hasAiKey
-                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
-                }`}
-                title="Configure your API Keys for AI transcription & summaries"
+                onClick={handleRecoverDraft}
+                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold"
               >
-                <KeyRound className="w-3 h-3" />
-                <span>
-                  {hasAiKey
-                    ? `✓ AI Connected (${[hasGroqKey && 'Groq', hasGeminiKey && 'Gemini'].filter(Boolean).join(' + ')})`
-                    : 'Setup AI Keys (Free)'}
-                </span>
+                Recover &amp; Transcribe
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void clearMeetingRecordingDraft();
+                  setRecoverableDraft(null);
+                }}
+                className="px-2.5 py-1.5 rounded-xl border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
 
-              {!navigator.onLine && (
-                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
-                  <WifiOff className="w-3 h-3" /> Offline Queue Ready
+        {/* Gemini API Key Warning */}
+        {!hasGeminiKey && (
+          <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              Add your Gemini API key in Settings for automatic multilingual transcription. You can still record now and transcribe later.
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveNav('settings')}
+              className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold shrink-0"
+            >
+              Open Settings
+            </button>
+          </div>
+        )}
+
+        {/* Main Recorder Card */}
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                  recorderStatus === 'recording'
+                    ? 'bg-rose-600 text-white animate-pulse'
+                    : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+                }`}
+              >
+                <Mic className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  New Meeting Recording
+                </h2>
+              </div>
+            </div>
+
+            {recorderStatus === 'idle' && (
+              <>
+                <input
+                  ref={audioImportRef}
+                  type="file"
+                  accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg"
+                  className="hidden"
+                  onChange={handleImportAudioFile}
+                />
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => audioImportRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition disabled:opacity-50"
+                  title="Import existing audio recording"
+                >
+                  {isImportingAudio ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">Import Audio</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Meeting Title */}
+          <input
+            type="text"
+            dir={detectTextDirection(recordingTitle)}
+            value={recordingTitle}
+            onChange={(e) => setRecordingTitle(e.target.value)}
+            placeholder="Meeting title (e.g. Weekly Sync / הרצאה אלגוריתמים)..."
+            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+
+          {/* Audio Source Selector (locked while actively recording) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={isRecordingOrPaused || isBusy || !capabilities.supportsSystemAudio}
+              onClick={() => setCaptureMode('mic_and_system_audio')}
+              className={`p-3 rounded-xl border text-start transition flex items-start gap-2.5 disabled:opacity-60 ${
+                captureMode === 'mic_and_system_audio'
+                  ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40 ring-1 ring-indigo-500'
+                  : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+              }`}
+            >
+              <MonitorSpeaker className="w-4 h-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                  Mic + Device Audio
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Stereo: your voice (Left) + Zoom/Meet/video audio (Right)
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              disabled={isRecordingOrPaused || isBusy}
+              onClick={() => setCaptureMode('mic_only')}
+              className={`p-3 rounded-xl border text-start transition flex items-start gap-2.5 disabled:opacity-60 ${
+                captureMode === 'mic_only'
+                  ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40 ring-1 ring-indigo-500'
+                  : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+              }`}
+            >
+              <Mic className="w-4 h-4 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                  Microphone Only
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Best for in-person meetings, lectures &amp; voice memos
+                </p>
+              </div>
+            </button>
+          </div>
+
+          {captureMode === 'mic_and_system_audio' && recorderStatus === 'idle' && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
+              {capabilities.systemAudioNote}
+            </p>
+          )}
+
+          {/* Active Recording Status, Timer & Dual Audio Meters */}
+          {isRecordingOrPaused && (
+            <div className="p-4 rounded-2xl bg-slate-950 text-white space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-xs font-semibold">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      recorderStatus === 'recording'
+                        ? 'bg-rose-500 animate-pulse'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  {recorderStatus === 'recording' ? 'Recording' : 'Paused'}
                 </span>
-              )}
-              {projectMeetings.length > 0 && !isRecording && isCreatingNewMeeting && (
+                <span className="font-mono text-xl font-bold tracking-wider">
+                  {formatMmSs(meters.elapsedSec)}
+                </span>
+              </div>
+
+              {/* Dual Live Level Meters */}
+              <div className="space-y-2 text-[11px]">
+                <div className="flex items-center gap-2">
+                  <span className="w-16 text-slate-300 shrink-0">Mic (L)</span>
+                  <div className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-75"
+                      style={{ width: `${Math.max(2, Math.round(meters.micLevel * 100))}%` }}
+                    />
+                  </div>
+                </div>
+                {captureMode === 'mic_and_system_audio' && (
+                  <div className="flex items-center gap-2">
+                    <span className="w-16 text-slate-300 shrink-0">Device (R)</span>
+                    <div className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-400 transition-all duration-75"
+                        style={{
+                          width: `${Math.max(2, Math.round(meters.systemLevel * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Action Buttons */}
+          <div className="flex flex-wrap items-center gap-2">
+            {recorderStatus === 'idle' ? (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleStartRecording}
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-sm transition disabled:opacity-50"
+              >
+                <Mic className="w-4 h-4" />
+                Start Recording
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    recorderStatus === 'recording'
+                      ? recorderRef.current?.pause()
+                      : recorderRef.current?.resume()
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-700 transition"
+                >
+                  {recorderStatus === 'recording' ? (
+                    <>
+                      <Pause className="w-4 h-4" /> Pause
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4" /> Resume
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleStopAndSave}
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-sm transition disabled:opacity-50"
+                >
+                  {recorderStatus === 'stopping' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Square className="w-4 h-4 fill-current" />
+                  )}
+                  {recorderStatus === 'stopping' ? 'Saving Audio...' : 'Stop & Transcribe'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleCancelRecording}
+                  className="px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition"
+                >
+                  Cancel
+                </button>
+              </>
+            )}
+          </div>
+
+          {recorderWarning && (
+            <p className="text-xs px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+              {recorderWarning}
+            </p>
+          )}
+          {recorderError && (
+            <p className="text-xs px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300">
+              {recorderError}
+            </p>
+          )}
+        </div>
+
+        {/* Live Notes + Timestamp Bookmarks Card */}
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Live Notes &amp; Timestamp Bookmarks
+            </h3>
+            <span className="text-[11px] text-slate-400">
+              Combined with Gemini&apos;s summary
+            </span>
+          </div>
+
+          {/* Quick Bookmark Bar */}
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              dir={detectTextDirection(bookmarkLabelInput)}
+              value={bookmarkLabelInput}
+              onChange={(e) => setBookmarkLabelInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddBookmark();
+                }
+              }}
+              placeholder="Optional bookmark label (e.g. Exam question / API decision)..."
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <button
+              type="button"
+              onClick={handleAddBookmark}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-950 shrink-0 transition"
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span>{formatMmSs(meters.elapsedSec)}</span>
+            </button>
+          </div>
+
+          {bookmarks.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {bookmarks.map((bm) => (
+                <span
+                  key={bm.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-200"
+                >
+                  <span className="font-mono font-bold">{formatMmSs(bm.timeSec)}</span>
+                  <span dir={detectTextDirection(bm.label)}>{bm.label}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBookmarks((prev) => prev.filter((x) => x.id !== bm.id))}
+                    className="text-indigo-400 hover:text-rose-500"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <textarea
+            rows={5}
+            dir={detectTextDirection(liveNotes)}
+            value={liveNotes}
+            onChange={(e) => setLiveNotes(e.target.value)}
+            placeholder="Jot down quick notes while listening (Hebrew or English)..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm resize-y focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // MODE 2: SAVED MEETING NOTE VIEWER
+  // ============================================================================
+  const progress = meetingTranscriptionProgress[activeMeeting.id];
+  const allSpeakerIds = useMemo(() => {
+    const set = new Set<string>(Object.keys(activeMeeting.speakerLabels || {}));
+    activeMeeting.segments.forEach((s) => set.add(s.speakerId));
+    return Array.from(set);
+  }, [activeMeeting.speakerLabels, activeMeeting.segments]);
+
+  const handleSaveSpeakerVoiceProfile = async (spkId: string, label: string) => {
+    if (!activeMeeting.audioDataUrl) return;
+    setSavingVoiceForSpeakerId(spkId);
+    setVoiceProfileNotice(null);
+    try {
+      const sample = await extractSpeakerVoiceSampleFromMeeting({
+        audioDataUrl: activeMeeting.audioDataUrl,
+        segments: activeMeeting.segments,
+        speakerId: spkId,
+        captureMode: activeMeeting.captureMode,
+        maxDurationSec: 10,
+      });
+      // "Me" / local mic speaker is saved globally across all projects; remote speakers are scoped to this project
+      const isSelf = spkId === 'speaker_me' || label.trim().toLowerCase() === 'me';
+      saveSpeakerProfile({
+        name: label,
+        projectIds: isSelf ? [] : [activeMeeting.projectId],
+        sampleAudioDataUrl: sample.audioDataUrl,
+        sampleAudioMimeType: sample.audioMimeType,
+        sampleDurationSec: sample.durationSec,
+        sourceMeetingId: activeMeeting.id,
+      });
+      setVoiceProfileNotice(
+        `Saved ${sample.durationSec}s voice profile for "${label}". Future meetings will recognize this speaker automatically.`
+      );
+    } catch (err: any) {
+      setVoiceProfileNotice(err?.message || 'Could not extract voice sample for this speaker.');
+    } finally {
+      setSavingVoiceForSpeakerId(null);
+    }
+  };
+
+  const filteredSegments = useMemo(() => {
+    const q = transcriptSearch.trim().toLowerCase();
+    if (!q) return activeMeeting.segments;
+    return activeMeeting.segments.filter((seg) => {
+      const spk = (activeMeeting.speakerLabels[seg.speakerId] || seg.speakerId).toLowerCase();
+      return seg.text.toLowerCase().includes(q) || spk.includes(q);
+    });
+  }, [activeMeeting.segments, activeMeeting.speakerLabels, transcriptSearch]);
+
+  const jumpToTime = (sec: number) => {
+    setSeekRequest({ timeSec: sec, seq: Date.now() });
+  };
+
+  const handleCopyTranscript = async () => {
+    const lines = activeMeeting.segments.map(
+      (s) =>
+        `[${formatMmSs(s.startTimeSec)}] ${activeMeeting.speakerLabels[s.speakerId] || s.speakerId}: ${
+          s.text
+        }`
+    );
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedTranscript(true);
+      window.setTimeout(() => setCopiedTranscript(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    const md = [
+      `# ${activeMeeting.title}`,
+      `Recorded: ${new Date(activeMeeting.recordedAt).toLocaleString()} (${formatMmSs(
+        activeMeeting.durationSec
+      )})`,
+      '',
+      '## Summary',
+      activeMeeting.summary || '_No summary yet._',
+      '',
+      ...(activeMeeting.keyPoints.length > 0
+        ? ['## Key Points', ...activeMeeting.keyPoints.map((p) => `- ${p}`), '']
+        : []),
+      ...(activeMeeting.decisions.length > 0
+        ? ['## Decisions', ...activeMeeting.decisions.map((d) => `- ${d}`), '']
+        : []),
+      ...(activeMeeting.userLiveNotes.trim()
+        ? ['## Live Notes', activeMeeting.userLiveNotes.trim(), '']
+        : []),
+      '## Transcript',
+      ...activeMeeting.segments.map(
+        (s) =>
+          `- **[${formatMmSs(s.startTimeSec)}] ${
+            activeMeeting.speakerLabels[s.speakerId] || s.speakerId
+          }:** ${s.text}`
+      ),
+    ].join('\n');
+
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeMeeting.title.replace(/[^\w\u0590-\u05FF\- ]+/g, '_')}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-4">
+      {/* Compact Header Card */}
+      <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1 space-y-1">
+            {editingTitle ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  dir={detectTextDirection(titleDraft)}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && titleDraft.trim()) {
+                      updateMeetingNote(activeMeeting.id, { title: titleDraft.trim() });
+                      setEditingTitle(false);
+                    }
+                    if (e.key === 'Escape') setEditingTitle(false);
+                  }}
+                  className="flex-1 min-w-0 px-2.5 py-1 rounded-lg border border-indigo-400 bg-slate-50 dark:bg-slate-800 text-base font-bold"
+                />
                 <button
                   type="button"
                   onClick={() => {
-                    const fallback = projectMeetings[0];
-                    setShowRecorderPanel(false);
-                    if (fallback) {
-                      setSelectedMeetingId(fallback.id);
-                      setActiveProjectFile({
-                        type: 'meeting',
-                        id: fallback.id,
-                        folderId: fallback.folderId,
-                      });
+                    if (titleDraft.trim()) {
+                      updateMeetingNote(activeMeeting.id, { title: titleDraft.trim() });
                     }
+                    setEditingTitle(false);
                   }}
-                  className="text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 transition"
+                  className="p-1.5 rounded-lg bg-indigo-600 text-white"
                 >
-                  Cancel New Meeting
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setTitleDraft(activeMeeting.title);
+                  setEditingTitle(true);
+                }}
+                className="group inline-flex items-center gap-1.5 text-start max-w-full"
+              >
+                <h2
+                  dir={detectTextDirection(activeMeeting.title)}
+                  className="text-lg font-extrabold text-slate-900 dark:text-white truncate"
+                >
+                  {activeMeeting.title}
+                </h2>
+                <Pencil className="w-3.5 h-3.5 text-slate-400 opacity-0 group-hover:opacity-100 shrink-0" />
+              </button>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+              <span>{new Date(activeMeeting.recordedAt).toLocaleString()}</span>
+              <span>•</span>
+              <span className="font-mono font-semibold">
+                {formatMmSs(activeMeeting.durationSec)}
+              </span>
+              <span>•</span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
+                {activeMeeting.captureMode === 'mic_and_system_audio' ? (
+                  <>
+                    <MonitorSpeaker className="w-3 h-3" /> Mic + Device
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-3 h-3" /> Mic
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+
+          {/* Short compact header action buttons */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeMeeting.audioDataUrl && activeMeeting.transcriptionStatus !== 'transcribing' && (
+              <button
+                type="button"
+                onClick={() => void retranscribeMeeting(activeMeeting.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition"
+                title="Transcribe / Re-transcribe with Gemini Native Audio"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="sm:hidden">Transcribe</span>
+                <span className="hidden sm:inline">
+                  {activeMeeting.segments.length > 0 ? 'Re-transcribe' : 'Transcribe'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleExportMarkdown}
+              className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1"
+              title="Export Markdown"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">.MD</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                deleteMeetingToTrash(activeMeeting.id);
+                setActiveProjectFile(null);
+              }}
+              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+              title="Move meeting to Trash"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Status Banners (Transcribing / Offline / Error) */}
+        {activeMeeting.transcriptionStatus === 'transcribing' && (
+          <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-center gap-2.5 text-xs text-indigo-800 dark:text-indigo-200">
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            <div className="min-w-0">
+              <div className="font-semibold">
+                {progress?.message || 'Transcribing multilingual audio with Gemini Native Audio...'}
+              </div>
+              {progress?.totalChunks && progress.totalChunks > 1 && (
+                <div className="text-[11px] opacity-80">
+                  Chunk {progress.chunkIndex} / {progress.totalChunks}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeMeeting.transcriptionStatus === 'queued_offline' && (
+          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+            <span className="inline-flex items-center gap-2">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              Saved offline — will transcribe automatically with Gemini when back online.
+            </span>
+            {navigator.onLine && (
+              <button
+                type="button"
+                onClick={() => void retranscribeMeeting(activeMeeting.id)}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold shrink-0"
+              >
+                Transcribe Now
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeMeeting.transcriptionStatus === 'error' && (
+          <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+            <span className="inline-flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              {activeMeeting.transcriptionError || 'Transcription failed. Your audio is safely saved.'}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {!hasGeminiKey && (
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('settings')}
+                  className="px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-700 font-semibold"
+                >
+                  Settings
+                </button>
+              )}
+              {activeMeeting.audioDataUrl && (
+                <button
+                  type="button"
+                  onClick={() => void retranscribeMeeting(activeMeeting.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold"
+                >
+                  <RefreshCw className="w-3 h-3" /> Retry
                 </button>
               )}
             </div>
           </div>
+        )}
 
-          {/* Quick AI Keys Setup Card */}
-          {showApiKeyHelper && (
-            <div className="mb-4 p-4 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 space-y-3.5 text-xs shadow-2xs">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
-                  Connect Free AI Keys for Accurate Transcription & Summaries:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowApiKeyHelper(false)}
-                  className="text-slate-400 hover:text-slate-600"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                {/* Gemini Key Input */}
-                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">Google Gemini API Key</span>
-                    <a
-                      href="https://aistudio.google.com/apikey"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-0.5"
-                    >
-                      Get Key ↗
-                    </a>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Powers automatic model discovery, meeting summaries, key points & action items.
-                  </p>
-                  <input
-                    type="password"
-                    value={state.settings.apiKeys.gemini}
-                    onChange={(e) =>
-                      updateSettings({
-                        apiKeys: { ...state.settings.apiKeys, gemini: e.target.value },
-                      })
-                    }
-                    placeholder="AIzaSy... (Gemini API Key)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
-                  />
-                </div>
-
-                {/* Groq Key Input */}
-                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">Groq Whisper API Key (Free)</span>
-                    <a
-                      href="https://console.groq.com/keys"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-0.5"
-                    >
-                      Get Free Key ↗
-                    </a>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Recommended for mixed Hebrew + English meetings: instant, highly accurate acoustic Whisper Large v3.
-                  </p>
-                  <input
-                    type="password"
-                    value={state.settings.apiKeys.groq || ''}
-                    onChange={(e) =>
-                      updateSettings({
-                        apiKeys: { ...state.settings.apiKeys, groq: e.target.value },
-                      })
-                    }
-                    placeholder="gsk_... (Groq Whisper Key)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowApiKeyHelper(false)}
-                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs"
-                >
-                  Save & Close
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
-            <input
-              type="text"
-              dir={detectTextDirection(recordingTitle)}
-              value={recordingTitle}
-              onChange={(e) => setRecordingTitle(e.target.value)}
-              placeholder="Meeting title / כותרת הפגישה..."
-              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-
-            {/* Capture Mode Selector */}
-            <div className="grid grid-cols-2 gap-1.5 text-xs">
-              <button
-                type="button"
-                disabled={isRecording}
-                onClick={() => setCaptureMode('mic_and_system_audio')}
-                className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-left transition ${
-                  captureMode === 'mic_and_system_audio'
-                    ? 'border-indigo-600 bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <MonitorSpeaker className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="truncate">{t.meetings.micAndSystem}</span>
-              </button>
-              <button
-                type="button"
-                disabled={isRecording}
-                onClick={() => setCaptureMode('mic_only')}
-                className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-left transition ${
-                  captureMode === 'mic_only'
-                    ? 'border-indigo-600 bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <Mic className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="truncate">{t.meetings.micOnly}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Bilingual Acoustic ASR Status Bar (No Language Selection Needed) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 px-3 py-2 rounded-xl bg-white/80 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 text-xs">
-            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
-              <Languages className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <div>
-                <span className="font-semibold">
-                  Auto Bilingual Acoustic ASR (עברית + English + Code-Switching):
-                </span>{' '}
-                <span className="text-slate-500 dark:text-slate-400 text-[11px]">
-                  {hasGeminiKey
-                    ? 'Active — Automatically detects Hebrew sentences, English sentences, and English words inside Hebrew sentences without choosing a language'
-                    : 'Connect your Gemini API Key above to enable true bilingual Hebrew + English acoustic recognition'}
-                </span>
-              </div>
-            </div>
-
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-violet-100 text-violet-800 dark:bg-violet-950/70 dark:text-violet-300 border border-violet-200 dark:border-violet-800">
-              🌐 Auto עברית + English
-            </span>
-          </div>
-
-          {/* Live User Notes Scratchpad during recording */}
-          <textarea
-            dir={detectTextDirection(liveUserNotes)}
-            value={liveUserNotes}
-            onChange={(e) => setLiveUserNotes(e.target.value)}
-            rows={3}
-            placeholder={t.meetings.liveNotesPlaceholder}
-            className="w-full p-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-800/90 mb-3 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+        {/* Audio Player */}
+        {activeMeeting.audioDataUrl ? (
+          <MeetingAudioPlayer
+            audioDataUrl={activeMeeting.audioDataUrl}
+            fallbackDurationSec={activeMeeting.durationSec}
+            seekRequest={seekRequest}
+            onDeleteAudio={() => deleteMeetingOriginalAudio(activeMeeting.id)}
           />
+        ) : (
+          <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 text-[11px] text-slate-400 flex items-center gap-2">
+            <FileAudio className="w-3.5 h-3.5" />
+            <span>Original audio removed or stored on another device — transcript &amp; summary preserved.</span>
+          </div>
+        )}
 
-          {!isRecording ? (
-            <button
-              onClick={startLiveRecording}
-              disabled={isTranscribing}
-              className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-xs transition disabled:opacity-50"
-            >
-              <Mic className="w-4 h-4" />
-              {isTranscribing
-                ? 'Summarizing & Finalizing Meeting...'
-                : t.meetings.startRecording}
-            </button>
-          ) : (
-            <div className="space-y-3">
-              {/* Requirement 2: Live Sound Height Visualizer Bar + Peak Level Meter */}
-              <div className="p-3.5 rounded-xl bg-slate-900 text-white border border-slate-800 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
-                    <span className="text-xs font-semibold text-rose-300">
-                      Recording ({captureMode === 'mic_and_system_audio' ? 'Mic + System' : 'Mic'})
-                    </span>
-                    <span className="text-[11px] text-slate-400 flex items-center gap-1 ms-2">
-                      <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                      Input Level: {peakVolumePct}%
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-violet-600/90 text-white">
-                      🌐 Auto עברית + EN
-                    </span>
-
-                    <div className="flex items-center gap-1 bg-slate-800 rounded-lg p-0.5 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => setActiveLiveSpeaker('speaker_1')}
-                        className={`px-2 py-0.5 rounded-md font-semibold transition ${
-                          activeLiveSpeaker === 'speaker_1'
-                            ? 'bg-emerald-600 text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        Speaker 1
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveLiveSpeaker('speaker_2')}
-                        className={`px-2 py-0.5 rounded-md font-semibold transition ${
-                          activeLiveSpeaker === 'speaker_2'
-                            ? 'bg-emerald-600 text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        Speaker 2
-                      </button>
-                    </div>
-
-                    <span className="font-mono text-sm font-bold text-rose-400 ms-1">
-                      {formatDuration(elapsedSec)}
-                    </span>
-                  </div>
-                </div>
-
-                {/* 28-Bar Real-Time Sound Height Equalizer */}
-                <div className="h-12 px-2 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800/80 flex items-end justify-between gap-1">
-                  {soundBars.map((barHeight, idx) => {
-                    const isLoud = barHeight > 70;
-                    const isMedium = barHeight > 30;
-                    return (
-                      <div
-                        key={idx}
-                        className={`flex-1 rounded-full transition-all duration-75 ${
-                          isLoud
-                            ? 'bg-rose-500'
-                            : isMedium
-                            ? 'bg-emerald-400'
-                            : 'bg-indigo-500/70'
-                        }`}
-                        style={{ height: `${barHeight}%` }}
-                      />
-                    );
-                  })}
-                </div>
-
-                {/* Live Streaming Bilingual Transcript Feed During Recording */}
-                <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800 space-y-1.5 max-h-40 overflow-y-auto text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
-                    <span className="font-semibold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                      <span>● Live Bilingual Transcript (עברית + English)</span>
-                      {isProcessingLiveChunk && (
-                        <span className="px-1.5 py-0.5 rounded bg-violet-950 text-violet-300 border border-violet-700/60 animate-pulse normal-case">
-                          Refining Hebrew/English chunk...
-                        </span>
-                      )}
-                    </span>
-                    <span>
-                      {liveTranscriptSegments.length} segment
-                      {liveTranscriptSegments.length === 1 ? '' : 's'} captured
-                    </span>
-                  </div>
-
-                  {liveTranscriptSegments.length === 0 && !interimSpeechText ? (
-                    <p className="text-slate-400 italic text-[11px]">
-                      Speak in Hebrew, English, or mix English words inside Hebrew sentences — live words will appear here...
-                    </p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {liveTranscriptSegments.map((seg) => {
-                        const badge = getLanguageBadgeInfo(seg.language);
-                        return (
-                          <div
-                            key={seg.id}
-                            dir={detectTextDirection(seg.text)}
-                            style={{ unicodeBidi: 'plaintext' }}
-                            className="text-slate-200 leading-snug flex flex-wrap items-baseline gap-1.5"
-                          >
-                            <span className="font-mono text-[10px] text-indigo-400">
-                              [{formatDuration(seg.startTimeSec)}]
-                            </span>
-                            <span
-                              className={`text-[9px] font-bold px-1.5 py-0.2 rounded border ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            <span className="font-semibold text-emerald-400">
-                              {seg.speakerId === 'speaker_1' ? 'Speaker 1:' : 'Speaker 2:'}
-                            </span>
-                            <span style={{ unicodeBidi: 'plaintext' }}>{seg.text}</span>
-                          </div>
-                        );
-                      })}
-                      {interimSpeechText && (
-                        <div
-                          dir={detectTextDirection(interimSpeechText)}
-                          style={{ unicodeBidi: 'plaintext' }}
-                          className="text-indigo-200 italic animate-pulse"
-                        >
-                          <span className="font-semibold text-emerald-400 me-1.5">
-                            {activeLiveSpeaker === 'speaker_1' ? 'Speaker 1:' : 'Speaker 2:'}
-                          </span>
-                          <span style={{ unicodeBidi: 'plaintext' }}>
-                            {interimSpeechText}...
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <button
-                onClick={stopAndTranscribeRecording}
-                className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition shadow-sm"
-              >
-                <Square className="w-4 h-4 fill-current" />
-                {t.meetings.stopRecording}
-              </button>
-            </div>
-          )}
+        {/* View Tabs */}
+        <div className="flex items-center gap-1 pt-1 border-t border-slate-100 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setActiveTab('summary')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+              activeTab === 'summary'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            Summary &amp; Tasks
+            {activeMeeting.taskSuggestions.filter((t) => t.status === 'pending').length > 0 && (
+              <span className="ms-1.5 px-1.5 py-0.2 rounded-full bg-white/20 text-[10px]">
+                {activeMeeting.taskSuggestions.filter((t) => t.status === 'pending').length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('transcript')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+              activeTab === 'transcript'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            Transcript ({activeMeeting.segments.length})
+          </button>
         </div>
-      )}
+      </div>
 
-      {/* Active Meeting Note Full-Width Editor View (Hidden when creating a New Empty Meeting) */}
-      <div>
-        {!activeMeeting ? (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-8 space-y-5">
-            <div className="text-center space-y-1.5">
-              <div className="w-11 h-11 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
-                <Mic className="w-5 h-5" />
-              </div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                {recordingTitle.trim() || 'New Empty Meeting / פגישה חדשה'}
+      {/* TAB 1: SUMMARY, DECISIONS, BOOKMARKS, LIVE NOTES & ACTION ITEMS */}
+      {activeTab === 'summary' && (
+        <div className="space-y-4">
+          {/* AI Summary + Key Points + Decisions */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" /> Executive Summary
               </h3>
-              <p className="text-xs text-slate-500 max-w-lg mx-auto">
-                This is a brand-new empty meeting workspace. Start recording above — both Hebrew and English (including English words inside Hebrew sentences) will be transcribed and summarized here.
+              <p
+                dir={detectTextDirection(activeMeeting.summary)}
+                className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed whitespace-pre-wrap"
+              >
+                {activeMeeting.summary || 'No summary generated yet.'}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 opacity-75">
-              <div className="p-3.5 rounded-xl bg-indigo-50/40 dark:bg-indigo-950/15 border border-indigo-100 dark:border-indigo-900/40">
-                <h4 className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 mb-1">
-                  ✨ {t.meetings.summary}
+            {activeMeeting.keyPoints.length > 0 && (
+              <div className="space-y-1.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Key Points
                 </h4>
-                <p className="text-xs text-slate-400 italic">
-                  Will be generated automatically when recording ends...
-                </p>
+                <ul className="space-y-1.5 text-sm text-slate-700 dark:text-slate-300 list-disc ps-5">
+                  {activeMeeting.keyPoints.map((pt, i) => (
+                    <li key={i} dir={detectTextDirection(pt)}>
+                      {pt}
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800">
-                <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1">
-                  📌 {t.meetings.keyPoints} &amp; {t.meetings.decisions}
-                </h4>
-                <p className="text-xs text-slate-400 italic">
-                  Waiting for meeting audio &amp; live notes...
-                </p>
-              </div>
-              <div className="p-3.5 rounded-xl bg-amber-50/30 dark:bg-amber-950/15 border border-amber-200/60 dark:border-amber-900/40">
-                <h4 className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 mb-1">
-                  🎯 {t.meetings.suggestedTasks}
-                </h4>
-                <p className="text-xs text-slate-400 italic">
-                  Action items will appear here after the meeting...
-                </p>
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-6 shadow-xs">
-            {/* Header */}
-            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xl">🎙️</span>
-                  <input
-                    type="text"
-                    dir={detectTextDirection(activeMeeting.title)}
-                    value={activeMeeting.title}
-                    onChange={(e) =>
-                      updateMeetingNote(activeMeeting.id, { title: e.target.value })
-                    }
-                    className="text-xl font-bold text-slate-900 dark:text-white bg-transparent border-b border-transparent hover:border-slate-300 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-slate-500">
-                  <span>{new Date(activeMeeting.recordedAt).toLocaleString()}</span>
-                  <span>•</span>
-                  <span>Duration: {formatDuration(activeMeeting.durationSec)}</span>
-                  <span>•</span>
-                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium">
-                    {activeMeeting.captureMode === 'mic_and_system_audio'
-                      ? 'Mic + Windows System Audio'
-                      : 'Microphone Only'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Record New Meeting + Audio Retention & Delete Controls */}
-              <div className="flex flex-wrap items-center gap-2">
-                {!showRecorderPanel && (
-                  <button
-                    type="button"
-                    onClick={openFreshEmptyMeeting}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition"
-                  >
-                    <Mic className="w-3.5 h-3.5" />
-                    <span>New Recording</span>
-                  </button>
-                )}
-
-                {!activeMeeting.audioDeleted && activeMeeting.audioDataUrl && (
-                  <button
-                    type="button"
-                    disabled={isReTranscribing}
-                    onClick={handleRetryTranscription}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 transition disabled:opacity-50"
-                    title="Re-run transcription on the saved audio using Gemini 3.8 Flash"
-                  >
-                    <RotateCcw className={`w-3.5 h-3.5 ${isReTranscribing ? 'animate-spin' : ''}`} />
-                    <span>{isReTranscribing ? 'Transcribing...' : 'Re-transcribe Audio'}</span>
-                  </button>
-                )}
-
-                {!activeMeeting.audioDeleted ? (
-                  <button
-                    onClick={() => deleteMeetingOriginalAudio(activeMeeting.id)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 transition"
-                    title="Deletes the raw audio file to save storage while keeping the full transcript and summary"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    {t.meetings.deleteAudio}
-                  </button>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs bg-slate-100 dark:bg-slate-800 text-slate-500">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                    {t.meetings.audioDeletedBadge}
-                  </span>
-                )}
-
-                <button
-                  onClick={() => deleteMeetingToTrash(activeMeeting.id)}
-                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-rose-600 hover:bg-rose-50"
-                  title="Move meeting note to Trash"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Requirement 3: Accurate Pre-Loaded Progress Bar Audio Player */}
-            {!activeMeeting.audioDeleted && activeMeeting.audioDataUrl && (
-              <MeetingAudioPlayer
-                audioDataUrl={activeMeeting.audioDataUrl}
-                fallbackDurationSec={activeMeeting.durationSec}
-              />
             )}
 
-            {/* Re-transcription Alert Banner when transcription had failed or returned empty */}
-            {!activeMeeting.audioDeleted &&
-              activeMeeting.audioDataUrl &&
-              (activeMeeting.segments.length === 0 ||
-                activeMeeting.summary.startsWith('Transcription failed')) && (
-                <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs">
-                  <div className="space-y-0.5">
-                    <span className="font-bold text-amber-900 dark:text-amber-200 block">
-                      Audio is safely saved on your device.
-                    </span>
-                    <span className="text-amber-700 dark:text-amber-400">
-                      You can run AI transcription with Gemini 3.8 Flash now:
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isReTranscribing}
-                    onClick={handleRetryTranscription}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition disabled:opacity-50"
-                  >
-                    <RotateCcw className={`w-3.5 h-3.5 ${isReTranscribing ? 'animate-spin' : ''}`} />
-                    <span>{isReTranscribing ? 'Transcribing...' : 'Retry AI Transcription'}</span>
-                  </button>
-                </div>
-              )}
-
-            {/* Post-Meeting Structured Summary, Key Points & Decisions */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-4 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-100 dark:border-indigo-900/40 md:col-span-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 mb-1.5">
-                  ✨ {t.meetings.summary}
+            {activeMeeting.decisions.length > 0 && (
+              <div className="space-y-1.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  Decisions
                 </h4>
-                <p
-                  dir={detectTextDirection(activeMeeting.summary)}
-                  className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap"
-                >
-                  {activeMeeting.summary}
-                </p>
-              </div>
-
-              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2">
-                  📌 {t.meetings.keyPoints}
-                </h4>
-                <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
-                  {activeMeeting.keyPoints.map((kp, i) => (
-                    <li key={i} dir={detectTextDirection(kp)} className="flex items-start gap-1.5">
-                      <span className="text-indigo-500 font-bold">•</span>
-                      <span>{kp}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-
-              <div className="p-4 rounded-xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/40">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 mb-2">
-                  ✅ {t.meetings.decisions}
-                </h4>
-                <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+                <ul className="space-y-1.5 text-sm text-slate-700 dark:text-slate-300 list-disc ps-5">
                   {activeMeeting.decisions.map((dec, i) => (
-                    <li key={i} dir={detectTextDirection(dec)} className="flex items-start gap-1.5">
-                      <span className="text-emerald-600 font-bold">✓</span>
-                      <span>{dec}</span>
+                    <li key={i} dir={detectTextDirection(dec)}>
+                      {dec}
                     </li>
                   ))}
                 </ul>
+              </div>
+            )}
+          </div>
+
+          {/* Clickable Bookmarks */}
+          {activeMeeting.bookmarks && activeMeeting.bookmarks.length > 0 && (
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5 text-indigo-500" />
+                Bookmarks ({activeMeeting.bookmarks.length})
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                {activeMeeting.bookmarks.map((bm) => (
+                  <button
+                    key={bm.id}
+                    type="button"
+                    onClick={() => jumpToTime(bm.timeSec)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-950 text-xs text-indigo-800 dark:text-indigo-200 transition"
+                  >
+                    <span className="font-mono font-bold">{formatMmSs(bm.timeSec)}</span>
+                    <span dir={detectTextDirection(bm.label)}>{bm.label}</span>
+                  </button>
+                ))}
               </div>
             </div>
+          )}
 
-            {/* Interactive Task Suggestions from Meeting */}
-            <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/15">
-              <div className="flex items-center justify-between mb-3">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                  🎯 {t.meetings.suggestedTasks}
-                </h4>
-                <span className="text-[11px] text-amber-700 dark:text-amber-400">
-                  Accepted tasks link back to this meeting note
-                </span>
-              </div>
-
+          {/* Action Items / Task Suggestions */}
+          {activeMeeting.taskSuggestions.length > 0 && (
+            <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Suggested Action Items ({activeMeeting.taskSuggestions.length})
+              </h3>
               <div className="space-y-2">
-                {activeMeeting.taskSuggestions.map((sug) => (
+                {activeMeeting.taskSuggestions.map((ts) => (
                   <div
-                    key={sug.id}
-                    className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                    key={ts.id}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 flex flex-wrap items-center justify-between gap-2"
                   >
-                    <div className="flex-1 min-w-[200px]">
-                      {editingSuggestionId === sug.id ? (
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            dir={detectTextDirection(suggestionTitleInput)}
-                            value={suggestionTitleInput}
-                            onChange={(e) => setSuggestionTitleInput(e.target.value)}
-                            className="flex-1 px-2 py-1 text-xs rounded border border-indigo-400 bg-white dark:bg-slate-800"
-                          />
-                          <button
-                            onClick={() => {
-                              handleMeetingTaskSuggestion(
-                                activeMeeting.id,
-                                sug.id,
-                                'accept',
-                                suggestionTitleInput
-                              );
-                              setEditingSuggestionId(null);
-                            }}
-                            className="px-2 py-1 text-xs rounded bg-emerald-600 text-white"
-                          >
-                            Save & Accept
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <p
-                            dir={detectTextDirection(sug.title)}
-                            className={`text-sm font-medium ${
-                              sug.status === 'rejected'
-                                ? 'line-through text-slate-400'
-                                : 'text-slate-800 dark:text-slate-100'
-                            }`}
-                          >
-                            {sug.title}
-                          </p>
-                          <p className="text-[11px] text-slate-500">
-                            Priority: {sug.priority} {sug.dueDate ? `• Due: ${sug.dueDate}` : ''}
-                          </p>
-                        </>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        dir={detectTextDirection(ts.title)}
+                        className="text-sm font-semibold text-slate-900 dark:text-white"
+                      >
+                        {ts.title}
+                      </div>
+                      {ts.description && (
+                        <p
+                          dir={detectTextDirection(ts.description)}
+                          className="text-xs text-slate-500 mt-0.5"
+                        >
+                          {ts.description}
+                        </p>
                       )}
                     </div>
 
-                    {sug.status === 'pending' ? (
-                      <div className="flex items-center gap-1.5">
+                    {ts.status === 'pending' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
+                          type="button"
                           onClick={() =>
-                            handleMeetingTaskSuggestion(activeMeeting.id, sug.id, 'accept')
+                            handleMeetingTaskSuggestion(activeMeeting.id, ts.id, 'accept')
                           }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                         >
-                          <Check className="w-3.5 h-3.5" /> Accept
+                          <Check className="w-3.5 h-3.5" /> Add Task
                         </button>
                         <button
-                          onClick={() => {
-                            setEditingSuggestionId(sug.id);
-                            setSuggestionTitleInput(sug.title);
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" /> Edit
-                        </button>
-                        <button
+                          type="button"
                           onClick={() =>
-                            handleMeetingTaskSuggestion(activeMeeting.id, sug.id, 'reject')
+                            handleMeetingTaskSuggestion(activeMeeting.id, ts.id, 'reject')
                           }
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-rose-600 hover:bg-rose-50"
+                          className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600"
+                          title="Dismiss"
                         >
-                          <X className="w-3.5 h-3.5" /> Reject
+                          <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     ) : (
                       <span
-                        className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                          sug.status === 'accepted'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : 'bg-slate-100 text-slate-500'
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold ${
+                          ts.status === 'accepted'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                            : 'bg-slate-200 text-slate-500 dark:bg-slate-700 dark:text-slate-400'
                         }`}
                       >
-                        {sug.status === 'accepted' ? '✓ Task Created' : 'Rejected'}
+                        {ts.status === 'accepted' ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Task Created
+                          </>
+                        ) : (
+                          'Dismissed'
+                        )}
                       </span>
                     )}
                   </div>
                 ))}
               </div>
             </div>
+          )}
 
-            {/* User Live Notes Section */}
-            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30">
-              <div className="flex items-center justify-between mb-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                  <FileText className="w-3.5 h-3.5 text-indigo-600" />
-                  Your Live Meeting Notes (Combined with Transcript)
-                </h4>
-              </div>
-              <textarea
-                dir={detectTextDirection(activeMeeting.userLiveNotes)}
-                value={activeMeeting.userLiveNotes}
-                onChange={(e) =>
-                  updateMeetingNote(activeMeeting.id, { userLiveNotes: e.target.value })
-                }
-                rows={3}
-                placeholder="Add or refine your personal notes from this meeting..."
-                className="w-full p-2.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-            </div>
+          {/* User Live Notes (Editable) */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Your Meeting Notes
+            </h3>
+            <textarea
+              rows={4}
+              dir={detectTextDirection(activeMeeting.userLiveNotes)}
+              value={activeMeeting.userLiveNotes}
+              onChange={(e) =>
+                updateMeetingNote(activeMeeting.id, { userLiveNotes: e.target.value })
+              }
+              placeholder="Add or edit personal notes for this meeting..."
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+        </div>
+      )}
 
-            {/* Speaker Diarization & Bilingual Transcript */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                  <UserCheck className="w-4 h-4 text-indigo-600" />
-                  Speaker-Diarized Transcript (Hebrew & English)
-                </h4>
-                <span className="text-[11px] text-slate-400">
-                  {t.meetings.speakerRenameHint}
+      {/* TAB 2: MULTILINGUAL SPEAKER-DIARIZED TRANSCRIPT */}
+      {activeTab === 'transcript' && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          {/* Speakers Bar (click to rename across entire transcript or save long-term voice profile) */}
+          {allSpeakerIds.length > 0 && (
+            <div className="space-y-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                  <UserCheck className="w-3.5 h-3.5" /> Speakers:
                 </span>
-              </div>
-
-              {/* Speaker Badges Bar for one-click renaming across transcript */}
-              <div className="flex flex-wrap items-center gap-2 pb-2">
-                {Object.entries(activeMeeting.speakerLabels).map(([speakerId, label]) => (
-                  <div key={speakerId} className="inline-flex items-center">
-                    {editingSpeakerId === speakerId ? (
-                      <div className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950 px-2 py-1 rounded-lg border border-indigo-400">
-                        <input
-                          type="text"
-                          value={speakerNameInput}
-                          onChange={(e) => setSpeakerNameInput(e.target.value)}
-                          className="text-xs px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 w-28"
-                          autoFocus
-                        />
-                        <button
-                          onClick={() => {
-                            if (speakerNameInput.trim()) {
-                              renameMeetingSpeaker(
-                                activeMeeting.id,
-                                speakerId,
-                                speakerNameInput.trim()
-                              );
-                            }
-                            setEditingSpeakerId(null);
-                          }}
-                          className="text-xs px-2 py-0.5 rounded bg-indigo-600 text-white"
-                        >
-                          Save
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => {
-                          setEditingSpeakerId(speakerId);
-                          setSpeakerNameInput(label);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 transition"
-                      >
-                        <span>👤 {label}</span>
-                        <Edit3 className="w-3 h-3 opacity-60" />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              {/* Diarized Transcript Segments */}
-              <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
-                {activeMeeting.segments.map((seg) => {
-                  const speakerName =
-                    activeMeeting.speakerLabels[seg.speakerId] || seg.speakerId;
-                  const segDir = detectTextDirection(seg.text);
-                  const langBadge = getLanguageBadgeInfo(
-                    seg.language || detectSegmentLanguage(seg.text)
+                {allSpeakerIds.map((spkId) => {
+                  const label = activeMeeting.speakerLabels[spkId] || spkId;
+                  const isEditing = editingSpeakerId === spkId;
+                  const existingProfile = (state.speakerProfiles || []).find(
+                    (p) => p.name.trim().toLowerCase() === label.trim().toLowerCase()
                   );
-                  return (
-                    <div
-                      key={seg.id}
-                      className="p-3 rounded-xl bg-slate-50/80 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                        <div className="flex items-center gap-2">
-                          <button
-                            onClick={() => {
-                              setEditingSpeakerId(seg.speakerId);
-                              setSpeakerNameInput(speakerName);
-                            }}
-                            className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
-                          >
-                            {speakerName}
-                          </button>
-                          <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${langBadge.className}`}
-                          >
-                            {langBadge.label}
-                          </span>
-                        </div>
-                        <span className="text-[11px] font-mono text-slate-400">
-                          {formatDuration(seg.startTimeSec)} – {formatDuration(seg.endTimeSec)}
-                        </span>
-                      </div>
-                      <p
-                        dir={segDir}
-                        style={{ unicodeBidi: 'plaintext' }}
-                        className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed"
+                  const isGenericLabel = /^speaker\s*\d+$/i.test(label.trim());
+                  const isSavingThis = savingVoiceForSpeakerId === spkId;
+
+                  return isEditing ? (
+                    <div key={spkId} className="inline-flex items-center gap-1">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={speakerDraft}
+                        onChange={(e) => setSpeakerDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && speakerDraft.trim()) {
+                            renameMeetingSpeaker(activeMeeting.id, spkId, speakerDraft.trim());
+                            setEditingSpeakerId(null);
+                          }
+                          if (e.key === 'Escape') setEditingSpeakerId(null);
+                        }}
+                        className="px-2 py-0.5 w-28 rounded-lg border border-indigo-400 bg-white dark:bg-slate-800 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (speakerDraft.trim()) {
+                            renameMeetingSpeaker(activeMeeting.id, spkId, speakerDraft.trim());
+                          }
+                          setEditingSpeakerId(null);
+                        }}
+                        className="p-1 rounded bg-indigo-600 text-white"
                       >
-                        {seg.text}
-                      </p>
+                        <Check className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      key={spkId}
+                      className={`inline-flex items-center rounded-full border text-xs font-semibold overflow-hidden ${getSpeakerBadgeClass(
+                        spkId,
+                        allSpeakerIds
+                      )}`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSpeakerId(spkId);
+                          setSpeakerDraft(label);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 hover:opacity-80 transition"
+                        title="Click to rename speaker everywhere"
+                      >
+                        <span>{label}</span>
+                        <Pencil className="w-2.5 h-2.5 opacity-60" />
+                      </button>
+
+                      {existingProfile ? (
+                        <button
+                          type="button"
+                          onClick={() => deleteSpeakerProfile(existingProfile.id)}
+                          className="inline-flex items-center gap-0.5 px-2 py-0.5 border-s border-current/20 text-[10px] hover:bg-rose-500/15 hover:text-rose-600 transition"
+                          title="Voice profile saved (click to delete profile)"
+                        >
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          <X className="w-2.5 h-2.5 opacity-70" />
+                        </button>
+                      ) : activeMeeting.audioDataUrl && !isGenericLabel ? (
+                        <button
+                          type="button"
+                          disabled={isSavingThis}
+                          onClick={() => void handleSaveSpeakerVoiceProfile(spkId, label)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 border-s border-current/20 text-[10px] hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-50"
+                          title={`Save ${label}'s voice profile for future meetings`}
+                        >
+                          {isSavingThis ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <UserPlus className="w-3 h-3" />
+                          )}
+                          <span>Save voice</span>
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })}
               </div>
+
+              {voiceProfileNotice && (
+                <p className="text-[11px] text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/70 px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2">
+                  <span>{voiceProfileNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceProfileNotice(null)}
+                    className="text-indigo-400 hover:text-indigo-600 shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </p>
+              )}
             </div>
+          )}
+
+          {/* Search & Copy */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={transcriptSearch}
+                onChange={(e) => setTranscriptSearch(e.target.value)}
+                placeholder="Search transcript (Hebrew or English)..."
+                className="w-full ps-8 pe-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            {activeMeeting.segments.length > 0 && (
+              <button
+                type="button"
+                onClick={handleCopyTranscript}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                {copiedTranscript ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-500" /> Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" /> Copy
+                  </>
+                )}
+              </button>
+            )}
           </div>
-        )}
-      </div>
+
+          {/* Segments List */}
+          {filteredSegments.length === 0 ? (
+            <p className="text-center py-8 text-xs text-slate-400">
+              {activeMeeting.segments.length === 0
+                ? 'No transcript segments yet.'
+                : 'No matching transcript lines found.'}
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredSegments.map((seg) => {
+                const speakerName = activeMeeting.speakerLabels[seg.speakerId] || seg.speakerId;
+                const langBadge = getLangBadge(seg.language);
+                return (
+                  <div
+                    key={seg.id}
+                    className="p-3 rounded-xl bg-slate-50/70 dark:bg-slate-800/40 border border-slate-200/70 dark:border-slate-800 space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[11px] font-bold ${getSpeakerBadgeClass(
+                            seg.speakerId,
+                            allSpeakerIds
+                          )}`}
+                        >
+                          {speakerName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => jumpToTime(seg.startTimeSec)}
+                          className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+                          title="Jump audio to this moment"
+                        >
+                          {formatMmSs(seg.startTimeSec)}
+                        </button>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.2 rounded border text-[10px] font-medium ${langBadge.cls}`}
+                      >
+                        {langBadge.label}
+                      </span>
+                    </div>
+                    <p
+                      dir={detectTextDirection(seg.text)}
+                      className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed"
+                    >
+                      {seg.text}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

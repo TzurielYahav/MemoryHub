@@ -1418,9 +1418,9 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
   return (
     <div className="w-full max-w-[1400px] mx-auto space-y-5">
       {/* Page Header & Action Bar */}
-      <div className="rounded-xl border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard p-5 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-notion-border dark:border-notion-darkBorder">
-          <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+      <div className="rounded-xl border border-notion-border dark:border-notion-darkBorder bg-white dark:bg-notion-darkCard p-3.5 sm:p-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pb-3 sm:pb-4 border-b border-notion-border dark:border-notion-darkBorder">
+          <div className="flex items-center gap-3 flex-1 min-w-[200px]">
             <div className="flex-1 min-w-0">
               {isEditMode ? (
                 <input
@@ -1470,7 +1470,7 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {/* Primary Toggle: Display View <-> Edit Mode */}
             <button
               type="button"
@@ -1486,7 +1486,7 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
                   setIsEditMode(true);
                 }
               }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition ${
+              className={`inline-flex items-center gap-1 sm:gap-1.5 px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold shadow-2xs transition ${
                 isEditMode
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                   : 'bg-indigo-600 hover:bg-indigo-700 text-white'
@@ -1499,13 +1499,15 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
             >
               {isEditMode ? (
                 <>
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>{isHe ? 'סיום עריכה (תצוגה)' : 'Done Editing'}</span>
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">{isHe ? 'סיום' : 'Done'}</span>
+                  <span className="hidden sm:inline">{isHe ? 'סיום עריכה (תצוגה)' : 'Done Editing'}</span>
                 </>
               ) : (
                 <>
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span>{isHe ? 'עריכת דף' : 'Edit Page'}</span>
+                  <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">{isHe ? 'ערוך' : 'Edit'}</span>
+                  <span className="hidden sm:inline">{isHe ? 'עריכת דף' : 'Edit Page'}</span>
                 </>
               )}
             </button>
@@ -1516,26 +1518,28 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
                 setShowAgentEditBox((v) => !v);
                 setAgentEditFeedback(null);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 transition"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 transition"
+              title={t.pages.proposeAgentEdit}
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              {t.pages.proposeAgentEdit}
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">{isHe ? 'עריכת AI' : 'AI Edit'}</span>
+              <span className="hidden sm:inline">{t.pages.proposeAgentEdit}</span>
             </button>
 
             <button
               type="button"
               onClick={handleManualSave}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder transition"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder transition"
               title="Create a manual save of this page"
             >
               {justSavedManual ? (
                 <>
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span className="text-emerald-700 dark:text-emerald-400">Saved</span>
                 </>
               ) : (
                 <>
-                  <Save className="w-3.5 h-3.5" />
+                  <Save className="w-3.5 h-3.5 shrink-0" />
                   <span>Save</span>
                 </>
               )}
@@ -1544,37 +1548,44 @@ export const PageBlockEditor: React.FC<{ page: PageDocument }> = ({ page: extern
             <button
               type="button"
               onClick={() => setShowVersionHistory((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder"
+              title={t.pages.versionHistory}
             >
-              <History className="w-3.5 h-3.5" />
-              {t.pages.versionHistory} ({page.versionHistory?.length || 0})
+              <History className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">
+                {isHe ? 'היסטוריה' : 'History'} ({page.versionHistory?.length || 0})
+              </span>
+              <span className="hidden sm:inline">
+                {t.pages.versionHistory} ({page.versionHistory?.length || 0})
+              </span>
             </button>
 
             <button
               type="button"
               onClick={exportPageAsMarkdown}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-medium bg-notion-sidebar dark:bg-notion-darkBg hover:bg-notion-hover dark:hover:bg-notion-darkHover border border-notion-border dark:border-notion-darkBorder"
+              title="Export page as Markdown"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               .MD
             </button>
 
             <button
               type="button"
               onClick={() => setShowMoveMenu((v) => !v)}
-              className="p-1.5 rounded-lg bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder text-notion-muted"
+              className="p-1 sm:p-1.5 rounded-lg bg-notion-sidebar dark:bg-notion-darkBg border border-notion-border dark:border-notion-darkBorder text-notion-muted"
               title="Move page to another project or subfolder"
             >
-              <FolderInput className="w-4 h-4" />
+              <FolderInput className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </button>
 
             <button
               type="button"
               onClick={() => deletePageToTrash(page.id)}
-              className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-notion-muted hover:text-rose-600"
+              className="p-1 sm:p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-notion-muted hover:text-rose-600"
               title="Move page to Trash"
             >
-              <Trash2 className="w-4 h-4" />
+              <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </button>
           </div>
         </div>

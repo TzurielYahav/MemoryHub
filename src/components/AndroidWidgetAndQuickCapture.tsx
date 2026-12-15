@@ -1,14 +1,16 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Smartphone,
   Plus,
   Mic,
   MessageSquare,
   Check,
-  Sparkles,
   X,
   Volume2,
   Send,
+  AlignLeft,
+  Clock,
+  Star,
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -231,22 +233,57 @@ export const QuickCaptureModal: React.FC = () => {
   } = useWorkspace();
 
   const [taskTitle, setTaskTitle] = useState('');
-  const [taskProjectId, setTaskProjectId] = useState('');
-  const [taskDueDate, setTaskDueDate] = useState(() =>
-    new Date().toISOString().slice(0, 10)
-  );
-  const [taskPriority, setTaskPriority] = useState<PriorityLevel>('medium');
+  const [taskDescription, setTaskDescription] = useState('');
+  const [showTaskDetails, setShowTaskDetails] = useState(false);
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [taskDueDate, setTaskDueDate] = useState('');
+  const [taskDueTime, setTaskDueTime] = useState('');
+  const [taskStarred, setTaskStarred] = useState(false);
   const [agentText, setAgentText] = useState('');
   const [voiceActive, setVoiceActive] = useState(true);
   const [voiceReply, setVoiceReply] = useState<string | null>(null);
+  const dateInputRef = useRef<HTMLInputElement | null>(null);
 
-  if (quickCaptureMode === 'none') return null;
+  const isHebrew = state.settings.language === 'he';
 
   const closeModal = () => {
+    const shouldCloseApp = quickCaptureLaunchedFromWidget;
     setVoiceReply(null);
+    setTaskTitle('');
+    setTaskDescription('');
+    setShowTaskDetails(false);
+    setShowDatePicker(false);
+    setTaskDueDate('');
+    setTaskDueTime('');
+    setTaskStarred(false);
     setQuickCaptureMode('none');
     setQuickCaptureLaunchedFromWidget(false);
+
+    if (shouldCloseApp && Capacitor.isNativePlatform()) {
+      const win = window as unknown as {
+        MemoryHubAndroidBridge?: { closeApp?: () => void };
+      };
+      if (win.MemoryHubAndroidBridge?.closeApp) {
+        win.MemoryHubAndroidBridge.closeApp();
+      } else {
+        void CapacitorApp.minimizeApp().catch(() => {});
+      }
+    }
   };
+
+  useEffect(() => {
+    if (quickCaptureMode === 'none') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [quickCaptureMode, quickCaptureLaunchedFromWidget]);
+
+  if (quickCaptureMode === 'none') return null;
 
   const handleQuickAddTask = (e: React.FormEvent) => {
     e.preventDefault();
@@ -254,17 +291,23 @@ export const QuickCaptureModal: React.FC = () => {
     const shouldCloseApp = quickCaptureLaunchedFromWidget;
 
     createTask({
-      projectId: taskProjectId,
+      projectId: '',
       folderId: null,
       title: taskTitle.trim(),
+      description: taskDescription.trim() || undefined,
       dueDate: taskDueDate || undefined,
-      priority: taskPriority,
+      dueTime: taskDueTime || undefined,
+      priority: taskStarred ? 'high' : 'none',
       reminderMinutesBefore: null,
     });
 
     setTaskTitle('');
-    setTaskProjectId('');
-    setTaskPriority('medium');
+    setTaskDescription('');
+    setShowTaskDetails(false);
+    setShowDatePicker(false);
+    setTaskDueDate('');
+    setTaskDueTime('');
+    setTaskStarred(false);
     setQuickCaptureMode('none');
     setQuickCaptureLaunchedFromWidget(false);
 
@@ -298,15 +341,151 @@ export const QuickCaptureModal: React.FC = () => {
     }
   };
 
+  if (quickCaptureMode === 'task') {
+    const canSave = taskTitle.trim().length > 0;
+    return (
+      <div
+        onClick={closeModal}
+        className="fixed inset-0 z-50 bg-black/50 flex flex-col justify-end"
+      >
+        <form
+          onSubmit={handleQuickAddTask}
+          onClick={(e) => e.stopPropagation()}
+          dir={isHebrew ? 'rtl' : 'ltr'}
+          className="w-full max-w-lg mx-auto rounded-t-3xl bg-white dark:bg-[#202124] px-5 pt-5 pb-3 shadow-2xl border-t border-slate-200 dark:border-slate-800 space-y-2"
+        >
+          <input
+            type="text"
+            autoFocus
+            dir={detectTextDirection(taskTitle || (isHebrew ? 'משימה חדשה' : 'New task'))}
+            value={taskTitle}
+            onChange={(e) => setTaskTitle(e.target.value)}
+            placeholder={isHebrew ? 'משימה חדשה' : 'New task'}
+            className="w-full bg-transparent text-lg text-slate-900 dark:text-[#E8EAED] placeholder:text-slate-400 dark:placeholder:text-[#9AA0A6] focus:outline-none py-1"
+          />
+
+          {showTaskDetails && (
+            <input
+              type="text"
+              dir={detectTextDirection(taskDescription || (isHebrew ? 'הוסף פרטים' : 'Add details'))}
+              value={taskDescription}
+              onChange={(e) => setTaskDescription(e.target.value)}
+              placeholder={isHebrew ? 'הוסף פרטים' : 'Add details'}
+              className="w-full bg-transparent text-sm text-slate-600 dark:text-[#BDC1C6] placeholder:text-slate-400 dark:placeholder:text-[#80868B] focus:outline-none py-1"
+            />
+          )}
+
+          {(showDatePicker || taskDueDate) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <input
+                ref={dateInputRef}
+                type="date"
+                value={taskDueDate}
+                onChange={(e) => setTaskDueDate(e.target.value)}
+                className="px-2.5 py-1 text-xs rounded-full border border-slate-300 dark:border-[#3C4043] bg-slate-100 dark:bg-[#2D2E33] text-indigo-600 dark:text-[#8AB4F8] focus:outline-none"
+              />
+              {taskDueDate && (
+                <input
+                  type="time"
+                  value={taskDueTime}
+                  onChange={(e) => setTaskDueTime(e.target.value)}
+                  className="px-2.5 py-1 text-xs rounded-full border border-slate-300 dark:border-[#3C4043] bg-slate-100 dark:bg-[#2D2E33] text-indigo-600 dark:text-[#8AB4F8] focus:outline-none"
+                />
+              )}
+              {taskDueDate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTaskDueDate('');
+                    setTaskDueTime('');
+                    setShowDatePicker(false);
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-200"
+                  title={isHebrew ? 'נקה תאריך' : 'Clear date'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-2">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setShowTaskDetails((prev) => !prev)}
+                className={`p-2.5 rounded-full transition ${
+                  showTaskDetails || taskDescription
+                    ? 'text-indigo-600 dark:text-[#8AB4F8] bg-indigo-50 dark:bg-white/10'
+                    : 'text-slate-600 dark:text-[#E8EAED] hover:bg-slate-100 dark:hover:bg-white/10'
+                }`}
+                title={isHebrew ? 'הוסף פרטים' : 'Add details'}
+              >
+                <AlignLeft className="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDatePicker((prev) => !prev);
+                  if (!taskDueDate) {
+                    setTaskDueDate(new Date().toISOString().slice(0, 10));
+                  }
+                }}
+                className={`p-2.5 rounded-full transition ${
+                  taskDueDate
+                    ? 'text-indigo-600 dark:text-[#8AB4F8] bg-indigo-50 dark:bg-white/10'
+                    : 'text-slate-600 dark:text-[#E8EAED] hover:bg-slate-100 dark:hover:bg-white/10'
+                }`}
+                title={isHebrew ? 'תאריך ושעה' : 'Date & time'}
+              >
+                <Clock className="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTaskStarred((prev) => !prev)}
+                className={`p-2.5 rounded-full transition ${
+                  taskStarred
+                    ? 'text-indigo-600 dark:text-[#8AB4F8] bg-indigo-50 dark:bg-white/10'
+                    : 'text-slate-600 dark:text-[#E8EAED] hover:bg-slate-100 dark:hover:bg-white/10'
+                }`}
+                title={isHebrew ? 'עדיפות גבוהה' : 'High priority'}
+              >
+                <Star className={`w-5 h-5 ${taskStarred ? 'fill-current' : ''}`} />
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              disabled={!canSave}
+              className={`px-3 py-2 text-sm font-semibold rounded-lg transition ${
+                canSave
+                  ? 'text-indigo-600 dark:text-[#8AB4F8] hover:bg-indigo-50 dark:hover:bg-white/10'
+                  : 'text-slate-400 dark:text-[#6E7278] cursor-not-allowed'
+              }`}
+            >
+              {isHebrew ? 'שמירה' : 'Save'}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-5 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4">
+    <div
+      onClick={closeModal}
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-5 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
+      >
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
             <Plus className="w-4 h-4" />
-            {quickCaptureMode === 'task'
-              ? 'New Task'
-              : quickCaptureMode === 'voice-agent'
+            {quickCaptureMode === 'voice-agent'
               ? 'Instant Voice to Agent'
               : 'Quick Text to Agent'}
           </span>
@@ -317,60 +496,6 @@ export const QuickCaptureModal: React.FC = () => {
             <X className="w-4 h-4" />
           </button>
         </div>
-
-        {quickCaptureMode === 'task' && (
-          <form onSubmit={handleQuickAddTask} className="space-y-3">
-            <input
-              type="text"
-              autoFocus
-              dir={detectTextDirection(taskTitle)}
-              value={taskTitle}
-              onChange={(e) => setTaskTitle(e.target.value)}
-              placeholder="Task name..."
-              className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              <select
-                value={taskProjectId}
-                onChange={(e) => setTaskProjectId(e.target.value)}
-                className="w-full min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 truncate"
-              >
-                <option value="">No Project</option>
-                {state.projects
-                  .filter((p) => !p.isDeleted)
-                  .map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-              </select>
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="date"
-                  value={taskDueDate}
-                  onChange={(e) => setTaskDueDate(e.target.value)}
-                  className="w-full min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                />
-                <select
-                  value={taskPriority}
-                  onChange={(e) => setTaskPriority(e.target.value as PriorityLevel)}
-                  className="w-full min-w-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                >
-                  <option value="none">No Priority</option>
-                  <option value="low">Low</option>
-                  <option value="medium">Medium</option>
-                  <option value="high">High</option>
-                </select>
-              </div>
-            </div>
-            <button
-              type="submit"
-              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm transition"
-            >
-              Save Task
-            </button>
-          </form>
-        )}
 
         {quickCaptureMode === 'text-agent' && (
           <div className="space-y-3">

@@ -420,15 +420,29 @@ export function resolvePageConflict(localPage: PageDocument, remotePage: PageDoc
     });
   }
 
+  const localTime = new Date(localPage.updatedAt || 0).getTime();
+  const remoteTime = new Date(remotePage.updatedAt || 0).getTime();
+  const remoteIsNewer = remoteTime > localTime;
+  const metaSource = remoteIsNewer ? remotePage : localPage;
+  const resolvedIsDeleted = Boolean(metaSource.isDeleted);
+  const resolvedDeletedAt = resolvedIsDeleted ? metaSource.deletedAt : undefined;
+
   return {
     ...localPage,
-    title:
-      new Date(remotePage.updatedAt).getTime() > new Date(localPage.updatedAt).getTime()
-        ? remotePage.title
-        : localPage.title,
+    title: metaSource.title,
+    icon: metaSource.icon,
+    projectId: metaSource.projectId,
+    folderId: metaSource.folderId,
+    order: metaSource.order,
+    isDeleted: resolvedIsDeleted,
+    deletedAt: resolvedDeletedAt,
     blocks: mergedBlocks,
     versionHistory,
-    updatedAt: new Date().toISOString(),
+    updatedAt: hadBlockConflict
+      ? new Date().toISOString()
+      : remoteTime >= localTime
+      ? remotePage.updatedAt
+      : localPage.updatedAt,
   };
 }
 
@@ -436,24 +450,50 @@ export function resolveTaskConflict(localTask: Task, remoteTask: Task): Task {
   const merged: Task = { ...localTask };
   const localFields = localTask.fieldUpdatedAt || {};
   const remoteFields = remoteTask.fieldUpdatedAt || {};
+  const mergedFields: Record<string, string> = { ...localFields, ...remoteFields };
 
   const keys: Array<keyof Task> = [
     'title',
     'description',
     'completed',
+    'completedAt',
     'dueDate',
     'dueTime',
     'priority',
     'tagIds',
+    'projectId',
+    'folderId',
+    'taskListId',
+    'isDeleted',
+    'deletedAt',
   ];
 
   for (const key of keys) {
-    const lTime = new Date(localFields[key as string] || localTask.updatedAt).getTime();
-    const rTime = new Date(remoteFields[key as string] || remoteTask.updatedAt).getTime();
+    const k = key as string;
+    const lIso = localFields[k] || localTask.updatedAt;
+    const rIso = remoteFields[k] || remoteTask.updatedAt;
+    const lTime = new Date(lIso || 0).getTime();
+    const rTime = new Date(rIso || 0).getTime();
     if (rTime > lTime) {
-      (merged as unknown as Record<string, unknown>)[key as string] = remoteTask[key];
+      (merged as unknown as Record<string, unknown>)[k] = remoteTask[key];
+      if (rIso) mergedFields[k] = rIso;
+    } else if (lIso) {
+      mergedFields[k] = lIso;
     }
   }
+
+  if (!merged.isDeleted) {
+    merged.deletedAt = undefined;
+  }
+  if (!merged.completed) {
+    merged.completedAt = undefined;
+  }
+
+  const localTime = new Date(localTask.updatedAt || 0).getTime();
+  const remoteTime = new Date(remoteTask.updatedAt || 0).getTime();
+  merged.updatedAt = remoteTime >= localTime ? remoteTask.updatedAt : localTask.updatedAt;
+  merged.fieldUpdatedAt = mergedFields;
+
   return merged;
 }
 

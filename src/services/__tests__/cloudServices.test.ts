@@ -11,7 +11,12 @@ import { hydrateFromFirestore, sanitizePayloadForFirestore } from '../firestoreS
 import { buildGmailAllowlistQuery } from '../googleWorkspaceService';
 import { AGENT_TOOL_DEFINITIONS, buildAllowedWorkspaceContext } from '../aiAgentService';
 import { createInitialWorkspaceState } from '../seedData';
-import { stripLegacySeedPlaceholders } from '../syncEngine';
+import {
+  resolvePageConflict,
+  resolveTaskConflict,
+  stripLegacySeedPlaceholders,
+} from '../syncEngine';
+import type { PageDocument, Task } from '../../types/domain';
 
 describe('Google Authentication & Scopes', () => {
   it('includes required Drive, Calendar, and Gmail scopes according to PRD', () => {
@@ -273,5 +278,141 @@ describe('Legacy Seed Placeholder Cleanup', () => {
     expect(cleaned.tasks[0].projectId).toBe('');
     expect(cleaned.tasks[0].folderId).toBeNull();
     expect(cleaned.tasks[0].tagIds).toEqual(['tag-custom-1']);
+  });
+});
+
+describe('Cross-Device Soft-Delete & Restore Conflict Resolution', () => {
+  const makePage = (overrides: Partial<PageDocument> = {}): PageDocument => ({
+    id: 'page-sync-1',
+    projectId: 'proj-1',
+    folderId: null,
+    title: 'Meeting Notes',
+    icon: '📄',
+    blocks: [
+      {
+        id: 'blk-1',
+        type: 'paragraph',
+        content: 'Initial notes',
+        updatedAt: '2026-12-15T10:00:00.000Z',
+      },
+    ],
+    versionHistory: [],
+    isDeleted: false,
+    createdAt: '2026-12-15T10:00:00.000Z',
+    updatedAt: '2026-12-15T10:00:00.000Z',
+    ...overrides,
+  });
+
+  const makeTask = (overrides: Partial<Task> = {}): Task => ({
+    id: 'task-sync-1',
+    projectId: 'proj-1',
+    folderId: null,
+    taskListId: 'list-1',
+    title: 'Buy milk',
+    description: '',
+    completed: false,
+    priority: 'medium',
+    recurrence: { frequency: 'none' },
+    tagIds: [],
+    attachmentFileIds: [],
+    sourceType: 'user',
+    isDeleted: false,
+    createdAt: '2026-12-15T10:00:00.000Z',
+    updatedAt: '2026-12-15T10:00:00.000Z',
+    ...overrides,
+  });
+
+  it('propagates a newer remote soft-delete of a page to a local device without bumping updatedAt', () => {
+    const localPage = makePage({
+      isDeleted: false,
+      updatedAt: '2026-12-15T10:00:00.000Z',
+    });
+    const remoteDeleted = makePage({
+      isDeleted: true,
+      deletedAt: '2026-12-15T12:00:00.000Z',
+      updatedAt: '2026-12-15T12:00:00.000Z',
+    });
+
+    const merged = resolvePageConflict(localPage, remoteDeleted);
+    expect(merged.isDeleted).toBe(true);
+    expect(merged.deletedAt).toBe('2026-12-15T12:00:00.000Z');
+    expect(merged.updatedAt).toBe('2026-12-15T12:00:00.000Z');
+  });
+
+  it('preserves a newer local soft-delete against an older remote non-deleted page', () => {
+    const localDeleted = makePage({
+      isDeleted: true,
+      deletedAt: '2026-12-15T14:00:00.000Z',
+      updatedAt: '2026-12-15T14:00:00.000Z',
+    });
+    const remoteOlder = makePage({
+      isDeleted: false,
+      updatedAt: '2026-12-15T10:00:00.000Z',
+    });
+
+    const merged = resolvePageConflict(localDeleted, remoteOlder);
+    expect(merged.isDeleted).toBe(true);
+    expect(merged.deletedAt).toBe('2026-12-15T14:00:00.000Z');
+    expect(merged.updatedAt).toBe('2026-12-15T14:00:00.000Z');
+  });
+
+  it('propagates a newer remote restore and location move for a page', () => {
+    const localDeleted = makePage({
+      isDeleted: true,
+      deletedAt: '2026-12-15T12:00:00.000Z',
+      updatedAt: '2026-12-15T12:00:00.000Z',
+    });
+    const remoteRestored = makePage({
+      isDeleted: false,
+      deletedAt: undefined,
+      projectId: 'proj-2',
+      folderId: 'folder-9',
+      title: 'Restored Notes',
+      updatedAt: '2026-12-15T15:00:00.000Z',
+    });
+
+    const merged = resolvePageConflict(localDeleted, remoteRestored);
+    expect(merged.isDeleted).toBe(false);
+    expect(merged.deletedAt).toBeUndefined();
+    expect(merged.projectId).toBe('proj-2');
+    expect(merged.folderId).toBe('folder-9');
+    expect(merged.title).toBe('Restored Notes');
+    expect(merged.updatedAt).toBe('2026-12-15T15:00:00.000Z');
+  });
+
+  it('propagates remote soft-delete and restore for tasks via resolveTaskConflict', () => {
+    const localTask = makeTask({
+      isDeleted: false,
+      updatedAt: '2026-12-15T10:00:00.000Z',
+    });
+    const remoteDeleted = makeTask({
+      isDeleted: true,
+      deletedAt: '2026-12-15T12:00:00.000Z',
+      updatedAt: '2026-12-15T12:00:00.000Z',
+      fieldUpdatedAt: {
+        isDeleted: '2026-12-15T12:00:00.000Z',
+        deletedAt: '2026-12-15T12:00:00.000Z',
+      },
+    });
+
+    const deletedMerged = resolveTaskConflict(localTask, remoteDeleted);
+    expect(deletedMerged.isDeleted).toBe(true);
+    expect(deletedMerged.deletedAt).toBe('2026-12-15T12:00:00.000Z');
+    expect(deletedMerged.updatedAt).toBe('2026-12-15T12:00:00.000Z');
+
+    const remoteRestored = makeTask({
+      isDeleted: false,
+      deletedAt: undefined,
+      updatedAt: '2026-12-15T13:00:00.000Z',
+      fieldUpdatedAt: {
+        isDeleted: '2026-12-15T13:00:00.000Z',
+        deletedAt: '2026-12-15T13:00:00.000Z',
+      },
+    });
+
+    const restoredMerged = resolveTaskConflict(deletedMerged, remoteRestored);
+    expect(restoredMerged.isDeleted).toBe(false);
+    expect(restoredMerged.deletedAt).toBeUndefined();
+    expect(restoredMerged.updatedAt).toBe('2026-12-15T13:00:00.000Z');
   });
 });

@@ -283,6 +283,26 @@ export interface MeetingTaskSuggestion {
   createdTaskId?: string;
 }
 
+export interface MeetingBookmark {
+  id: string;
+  timeSec: number;
+  label: string;
+}
+
+export interface SpeakerVoiceProfile {
+  id: string;
+  name: string;
+  roleOrNotes?: string; // e.g. "Algorithms Lecturer", "Me"
+  projectIds: string[]; // Empty array = global across all projects
+  sampleAudioDataUrl?: string; // Cached locally (compact ~8-10s 16kHz mono WAV)
+  sampleAudioMimeType: string;
+  sampleDurationSec: number;
+  driveFileId?: string; // Synced to Google Drive so phone & PC share voice samples
+  sourceMeetingId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface MeetingNote {
   id: string;
   projectId: string;
@@ -293,9 +313,11 @@ export interface MeetingNote {
   durationSec: number;
   captureMode: 'mic_only' | 'mic_and_system_audio'; // FR-6.1, FR-6.2
   transcriptionStatus: 'recording' | 'queued_offline' | 'transcribing' | 'completed' | 'error'; // FR-6.5
+  transcriptionError?: string;
   transcriptionProvider: TranscriptionProviderId;
   speakerLabels: Record<string, string>; // FR-6.4: e.g., { speaker_1: 'Speaker 1', speaker_2: 'Speaker 2' }
   segments: TranscriptSegment[];
+  bookmarks?: MeetingBookmark[];
   userLiveNotes: string; // FR-6.9: User typed notes during meeting combined with transcript
   summary: string;       // FR-6.7
   keyPoints: string[];   // FR-6.7
@@ -401,17 +423,27 @@ export interface AgentTokenUsage {
   rounds?: number;
 }
 
+export interface AgentChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl?: string; // Cached locally for inline preview & multimodal AI; stripped in Firestore
+  textContent?: string; // Extracted text for plain text / code / csv / markdown files
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp: string;
+  attachments?: AgentChatAttachment[];
   modelUsed?: string;
   tokenUsage?: AgentTokenUsage;
   citations?: AgentSourceCitation[];
   editProposalIds?: string[];
   createdItems?: Array<{
-    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move' | 'email';
+    type: 'task' | 'page' | 'file' | 'canvas' | 'meeting' | 'calendar_event' | 'move' | 'email';
     id: string;
     title: string;
     projectId?: string;
@@ -557,7 +589,7 @@ export interface RoutineRunLog {
     ok: boolean;
   }>;
   createdItems?: Array<{
-    type: 'task' | 'page' | 'file' | 'canvas' | 'calendar_event' | 'move' | 'email';
+    type: 'task' | 'page' | 'file' | 'canvas' | 'meeting' | 'calendar_event' | 'move' | 'email';
     id: string;
     title: string;
     projectId?: string;
@@ -667,6 +699,7 @@ export interface WorkspaceState {
   files: WorkspaceFile[];
   canvases: CanvasBoard[];
   meetings: MeetingNote[];
+  speakerProfiles?: SpeakerVoiceProfile[];
   conversations: AgentConversation[];
   agentMemories: AgentMemoryItem[];
   editProposals: AgentEditProposal[];

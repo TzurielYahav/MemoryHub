@@ -20,6 +20,27 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes geminiAuraDrift {
+  0%, 100% {
+    transform: translateX(-8%) scaleX(1.05);
+  }
+  50% {
+    transform: translateX(8%) scaleX(1.12);
+  }
+}
+
+.gemini-live-aura {
+  animation: geminiAuraDrift 3.6s ease-in-out infinite;
+}
+
 /* Smooth custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Settings,
   Trash2,
@@ -28,21 +28,28 @@ import {
   Code,
   Bell,
   BellOff,
+  PanelLeftOpen,
+  Coins,
+  Play,
+  Square,
+  UserCheck,
+  Plus,
 } from 'lucide-react';
 import {
   LanguageCode,
   ThemeMode,
-  TranscriptionProviderId,
 } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useTranslations } from '../i18n/translations';
 import {
+  ANDROID_LOOPBACK_REDIRECT_URI,
   checkGoogleServicesHealth,
   extractGoogleOAuthCredentials,
   extractGoogleClientId,
   GoogleServicesHealth,
 } from '../services/googleAuthService';
 import { getDaysRemainingInEmailTrash } from '../services/syncEngine';
+import { blobToAudioDataUrl } from '../services/meetingRecorderService';
 
 function parsePastedFirebaseConfig(raw: string): {
   projectId?: string;
@@ -90,12 +97,21 @@ function parsePastedFirebaseConfig(raw: string): {
 
 interface SettingsAndTrashViewProps {
   mode: 'settings' | 'trash';
+  isMainSidebarCollapsed?: boolean;
+  onShowMainSidebar?: () => void;
 }
 
-export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode }) => {
+export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({
+  mode,
+  isMainSidebarCollapsed,
+  onShowMainSidebar,
+}) => {
   const {
     state,
     updateSettings,
+    resetAiTokenUsage,
+    saveSpeakerProfile,
+    deleteSpeakerProfile,
     restoreTrashItem,
     permanentlyPurgeTrashItem,
     restoreTrashedGmailMessage,
@@ -120,6 +136,7 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   } | null>(null);
   const [showGoogleHelp, setShowGoogleHelp] = useState(!state.settings.googleAccount.connected);
   const [copiedOrigin, setCopiedOrigin] = useState(false);
+  const [copiedAndroidRedirect, setCopiedAndroidRedirect] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
 
   const [isTestingDrive, setIsTestingDrive] = useState(false);
@@ -145,6 +162,257 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   );
   const [servicesHealth, setServicesHealth] = useState<GoogleServicesHealth | null>(null);
   const [isCheckingServices, setIsCheckingServices] = useState(false);
+
+  // --- Long-Term Speaker Voice Profiles Manager State ---
+  const [showNewProfileForm, setShowNewProfileForm] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileRole, setNewProfileRole] = useState('');
+  const [newProfileProjectId, setNewProfileProjectId] = useState(''); // '' = All Projects
+  const [isRecordingSample, setIsRecordingSample] = useState(false);
+  const [sampleElapsedSec, setSampleElapsedSec] = useState(0);
+  const [sampleError, setSampleError] = useState<string | null>(null);
+  const [playingProfileId, setPlayingProfileId] = useState<string | null>(null);
+  const sampleRecorderRef = React.useRef<MediaRecorder | null>(null);
+  const sampleStreamRef = React.useRef<MediaStream | null>(null);
+  const sampleTimerRef = React.useRef<number | null>(null);
+  const sampleChunksRef = React.useRef<Blob[]>([]);
+  const profileAudioRef = React.useRef<HTMLAudioElement | null>(null);
+
+  const stopPlayingProfileSample = () => {
+    if (profileAudioRef.current) {
+      profileAudioRef.current.pause();
+      profileAudioRef.current = null;
+    }
+    setPlayingProfileId(null);
+  };
+
+  const togglePlayProfileSample = (profileId: string, dataUrl?: string) => {
+    if (playingProfileId === profileId) {
+      stopPlayingProfileSample();
+      return;
+    }
+    stopPlayingProfileSample();
+    if (!dataUrl) return;
+    const audio = new Audio(dataUrl);
+    profileAudioRef.current = audio;
+    setPlayingProfileId(profileId);
+    audio.onended = () => {
+      profileAudioRef.current = null;
+      setPlayingProfileId(null);
+    };
+    audio.play().catch(() => {
+      profileAudioRef.current = null;
+      setPlayingProfileId(null);
+    });
+  };
+
+  const stopVoiceSampleRecording = () => {
+    if (sampleTimerRef.current) {
+      window.clearInterval(sampleTimerRef.current);
+      sampleTimerRef.current = null;
+    }
+    if (sampleRecorderRef.current && sampleRecorderRef.current.state !== 'inactive') {
+      try {
+        sampleRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const startVoiceSampleRecording = async () => {
+    if (!newProfileName.trim()) {
+      setSampleError('Enter the speaker name first.');
+      return;
+    }
+    setSampleError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      sampleStreamRef.current = stream;
+      sampleChunksRef.current = [];
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+      const rec = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 48000 });
+      sampleRecorderRef.current = rec;
+      const startedMs = Date.now();
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) sampleChunksRef.current.push(ev.data);
+      };
+      rec.onstop = async () => {
+        const durSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+        stream.getTracks().forEach((t) => t.stop());
+        sampleStreamRef.current = null;
+        sampleRecorderRef.current = null;
+        setIsRecordingSample(false);
+        setSampleElapsedSec(0);
+
+        const blob = new Blob(sampleChunksRef.current, { type: mimeType });
+        if (blob.size === 0) {
+          setSampleError('No audio captured.');
+          return;
+        }
+        try {
+          const dataUrl = await blobToAudioDataUrl(blob);
+          saveSpeakerProfile({
+            name: newProfileName.trim(),
+            roleOrNotes: newProfileRole.trim() || undefined,
+            projectIds: newProfileProjectId ? [newProfileProjectId] : [],
+            sampleAudioDataUrl: dataUrl,
+            sampleAudioMimeType: mimeType.split(';')[0],
+            sampleDurationSec: durSec,
+          });
+          setNewProfileName('');
+          setNewProfileRole('');
+          setNewProfileProjectId('');
+          setShowNewProfileForm(false);
+        } catch (err: any) {
+          setSampleError(err?.message || 'Failed to save voice profile.');
+        }
+      };
+
+      rec.start();
+      setIsRecordingSample(true);
+      setSampleElapsedSec(0);
+      sampleTimerRef.current = window.setInterval(() => {
+        const sec = Math.floor((Date.now() - startedMs) / 1000);
+        setSampleElapsedSec(sec);
+        if (sec >= 10) {
+          stopVoiceSampleRecording();
+        }
+      }, 250);
+    } catch (err: any) {
+      setSampleError(err?.message || 'Microphone permission denied.');
+    }
+  };
+
+  // --- AI Token Usage Aggregation (Synced Chats + Routine Logs + Stored Counters) ---
+  const todayDateKey = useMemo(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+  }, []);
+  const [selectedTokenDate, setSelectedTokenDate] = useState<string>(todayDateKey);
+
+  const dailyModelUsageMap = useMemo(() => {
+    type TokenBucket = {
+      promptTokens: number;
+      completionTokens: number;
+      thoughtsTokens: number;
+      totalTokens: number;
+      requestsCount: number;
+    };
+    const toLocalDayKey = (iso?: string): string => {
+      if (!iso) return todayDateKey;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso.slice(0, 10) || todayDateKey;
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+    };
+
+    const derived: Record<string, Record<string, TokenBucket>> = {};
+    const addToDerived = (
+      day: string,
+      rawModel: string | undefined,
+      tok: {
+        promptTokens?: number;
+        completionTokens?: number;
+        thoughtsTokens?: number;
+        totalTokens?: number;
+      }
+    ) => {
+      const total = tok.totalTokens || 0;
+      if (total <= 0) return;
+      const model = (rawModel || 'unknown').replace(/^(gemini-live|gemini|openai|claude):/i, '');
+      if (!derived[day]) derived[day] = {};
+      if (!derived[day][model]) {
+        derived[day][model] = {
+          promptTokens: 0,
+          completionTokens: 0,
+          thoughtsTokens: 0,
+          totalTokens: 0,
+          requestsCount: 0,
+        };
+      }
+      derived[day][model].promptTokens += tok.promptTokens || 0;
+      derived[day][model].completionTokens += tok.completionTokens || 0;
+      derived[day][model].thoughtsTokens += tok.thoughtsTokens || 0;
+      derived[day][model].totalTokens += total;
+      derived[day][model].requestsCount += 1;
+    };
+
+    for (const conv of state.conversations || []) {
+      for (const m of conv.messages || []) {
+        if (!m.tokenUsage || m.tokenUsage.totalTokens <= 0) continue;
+        addToDerived(toLocalDayKey(m.timestamp), m.modelUsed, m.tokenUsage);
+      }
+    }
+
+    for (const log of state.routineLogs || []) {
+      if (!log.tokenUsage || log.tokenUsage.totalTokens <= 0) continue;
+      addToDerived(toLocalDayKey(log.executedAt), log.modelUsed, log.tokenUsage);
+    }
+
+    const stored = state.aiTokenUsage?.dailyModelUsage;
+    if (!stored) return derived;
+
+    const merged: Record<string, Record<string, TokenBucket>> = {};
+    const allDays = new Set([...Object.keys(derived), ...Object.keys(stored)]);
+    for (const day of allDays) {
+      merged[day] = {};
+      const dDay = derived[day] || {};
+      const sDay = stored[day] || {};
+      const allModels = new Set([...Object.keys(dDay), ...Object.keys(sDay)]);
+      for (const model of allModels) {
+        const dB = dDay[model];
+        const sB = sDay[model];
+        if (dB && sB) {
+          merged[day][model] = dB.totalTokens >= sB.totalTokens ? { ...dB } : { ...sB };
+        } else if (dB) {
+          merged[day][model] = { ...dB };
+        } else if (sB) {
+          merged[day][model] = { ...sB };
+        }
+      }
+    }
+    return merged;
+  }, [state.aiTokenUsage?.dailyModelUsage, state.conversations, state.routineLogs, todayDateKey]);
+
+  const availableTokenDates = useMemo(() => {
+    const dates = Array.from(new Set([todayDateKey, ...Object.keys(dailyModelUsageMap)]));
+    return dates.sort((a, b) => (a < b ? 1 : -1));
+  }, [dailyModelUsageMap, todayDateKey]);
+
+  const selectedDayModelEntries = useMemo(() => {
+    const dayObj = dailyModelUsageMap[selectedTokenDate] || {};
+    return Object.entries(dayObj).sort((a, b) => b[1].totalTokens - a[1].totalTokens);
+  }, [dailyModelUsageMap, selectedTokenDate]);
+
+  const selectedDayTotalTokens = useMemo(
+    () => selectedDayModelEntries.reduce((sum, [, b]) => sum + b.totalTokens, 0),
+    [selectedDayModelEntries]
+  );
+
+  const allTimeTokenTotals = useMemo(() => {
+    let prompt = 0;
+    let completion = 0;
+    let total = 0;
+    for (const dayObj of Object.values(dailyModelUsageMap)) {
+      for (const b of Object.values(dayObj)) {
+        prompt += b.promptTokens;
+        completion += b.completionTokens;
+        total += b.totalTokens;
+      }
+    }
+    return {
+      prompt,
+      completion,
+      total: Math.max(total, state.aiTokenUsage?.totalTokens || 0),
+    };
+  }, [dailyModelUsageMap, state.aiTokenUsage?.totalTokens]);
 
   useEffect(() => {
     if (mode !== 'settings') return;
@@ -328,17 +596,36 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
   const writePct = Math.min(100, (usageStats.writesToday / usageStats.writeLimit) * 100);
 
   return (
-    <div className="space-y-7 max-w-5xl">
-      {/* Header */}
-      <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-        <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-          <Settings className="w-5 h-5 text-indigo-600" />
-          {t.nav.settings}
-        </h2>
-        <p className="text-xs text-slate-500 mt-1">
-          API keys and tokens are stored locally on this device.
-        </p>
-      </div>
+    <div className="flex flex-col w-full h-full">
+      {/* Top Settings Header Bar — matches Home & Projects headers */}
+      <header className="pt-safe md:pt-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0 sticky top-0 z-20">
+        <div className="h-14 px-4 sm:px-5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {isMainSidebarCollapsed && onShowMainSidebar && (
+              <button
+                type="button"
+                onClick={onShowMainSidebar}
+                className="hidden md:inline-flex p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0"
+                title="Show Main Navigation Sidebar"
+              >
+                <PanelLeftOpen className="w-4 h-4 text-indigo-600" />
+              </button>
+            )}
+            <Settings className="w-4 h-4 text-indigo-600 shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                {t.nav.settings}
+              </h2>
+              <p className="text-[11px] text-slate-500 truncate hidden sm:block">
+                API keys and tokens are stored locally on this device.
+              </p>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-6">
+        <div className="space-y-7 max-w-5xl">
 
       {/* =====================================================================
           1. APP SETTINGS
@@ -481,20 +768,10 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
             <div className="space-y-2.5 text-xs">
               <div>
                 <label className="block text-slate-500 mb-1">Engine</label>
-                <select
-                  value={settings.transcriptionProvider}
-                  onChange={(e) =>
-                    updateSettings({
-                      transcriptionProvider: e.target.value as TranscriptionProviderId,
-                    })
-                  }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                >
-                  <option value="groq_whisper">Groq Whisper v3 (Free)</option>
-                  <option value="gemini_audio">Gemini Audio</option>
-                  <option value="openai_whisper">OpenAI Whisper</option>
-                  <option value="elevenlabs_scribe">ElevenLabs Scribe</option>
-                </select>
+                <div className="w-full px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-200 font-semibold flex items-center justify-between gap-2">
+                  <span>Gemini Native Audio</span>
+                  <span className="text-[10px] font-medium opacity-80">HE + EN Code-Switching</span>
+                </div>
               </div>
 
               <div>
@@ -513,6 +790,167 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   <option value="90_days">Delete after 90 days</option>
                   <option value="delete_after_summary">Delete after summary</option>
                 </select>
+              </div>
+
+              {/* Saved Long-Term Speaker Voice Profiles */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+                    Speaker Voice Profiles ({(state.speakerProfiles || []).length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNewProfileForm((v) => !v);
+                      setSampleError(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition"
+                  >
+                    <Plus className="w-3 h-3" /> Add Voice
+                  </button>
+                </div>
+
+                {showNewProfileForm && (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={newProfileName}
+                        onChange={(e) => setNewProfileName(e.target.value)}
+                        placeholder="Speaker name (e.g. Me, Dani)"
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newProfileRole}
+                        onChange={(e) => setNewProfileRole(e.target.value)}
+                        placeholder="Role / note (optional)"
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                    <select
+                      value={newProfileProjectId}
+                      onChange={(e) => setNewProfileProjectId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    >
+                      <option value="">All Projects (Global)</option>
+                      {state.projects
+                        .filter((p) => !p.isDeleted)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            Only in: {p.name}
+                          </option>
+                        ))}
+                    </select>
+                    <div className="flex items-center justify-between gap-2">
+                      {isRecordingSample ? (
+                        <button
+                          type="button"
+                          onClick={stopVoiceSampleRecording}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold animate-pulse"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                          Stop ({sampleElapsedSec}s / 10s)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void startVoiceSampleRecording()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
+                        >
+                          <Mic className="w-3 h-3" />
+                          Record 8–10s Sample
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isRecordingSample) stopVoiceSampleRecording();
+                          setShowNewProfileForm(false);
+                          setSampleError(null);
+                        }}
+                        className="text-[11px] text-slate-500 hover:text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    {sampleError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400">{sampleError}</p>
+                    )}
+                  </div>
+                )}
+
+                {(state.speakerProfiles || []).length === 0 ? (
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    No saved voice profiles yet. Rename a speaker in any meeting transcript and click <strong>Save voice</strong>, or record a 10s sample here.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                    {(state.speakerProfiles || []).map((prof) => {
+                      const scopeLabel =
+                        !prof.projectIds || prof.projectIds.length === 0
+                          ? 'All Projects'
+                          : prof.projectIds
+                              .map(
+                                (pid) =>
+                                  state.projects.find((p) => p.id === pid)?.name || 'Project'
+                              )
+                              .join(', ');
+                      const isPlayingThis = playingProfileId === prof.id;
+                      return (
+                        <div
+                          key={prof.id}
+                          className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {prof.name}
+                              {prof.roleOrNotes && (
+                                <span className="font-normal text-slate-400">
+                                  {' '}
+                                  · {prof.roleOrNotes}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {prof.sampleDurationSec}s sample · {scopeLabel}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {prof.sampleAudioDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  togglePlayProfileSample(prof.id, prof.sampleAudioDataUrl)
+                                }
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition"
+                                title={isPlayingThis ? 'Stop preview' : 'Play voice sample'}
+                              >
+                                {isPlayingThis ? (
+                                  <Square className="w-3 h-3 fill-current" />
+                                ) : (
+                                  <Play className="w-3 h-3" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isPlayingThis) stopPlayingProfileSample();
+                                deleteSpeakerProfile(prof.id);
+                              }}
+                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400 hover:text-rose-600 hover:border-rose-300 dark:hover:border-rose-800 transition"
+                              title="Delete voice profile"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -603,7 +1041,104 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
       </section>
 
       {/* =====================================================================
-          2. GOOGLE CONNECT
+          2. AI TOKEN USAGE
+         ===================================================================== */}
+      <section className="space-y-3">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+          AI Token Usage
+        </h3>
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <h4 className="font-bold text-sm flex items-center gap-2 text-slate-900 dark:text-white">
+              <Coins className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              Token Usage Tracker
+            </h4>
+            <div className="flex items-center gap-2">
+              <select
+                value={selectedTokenDate}
+                onChange={(e) => setSelectedTokenDate(e.target.value)}
+                className="px-2.5 py-1 text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                title="Select day for per-model token breakdown"
+              >
+                {availableTokenDates.map((d) => (
+                  <option key={d} value={d}>
+                    {d === todayDateKey ? `Today (${d})` : d}
+                  </option>
+                ))}
+              </select>
+              {allTimeTokenTotals.total > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAiTokenUsage}
+                  className="px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
+                  title="Reset stored token usage counters"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/70 dark:border-amber-900/50">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {selectedTokenDate === todayDateKey ? 'Today Total' : selectedTokenDate}
+              </div>
+              <div className="font-mono text-base font-bold text-amber-700 dark:text-amber-300 mt-0.5">
+                {selectedDayTotalTokens.toLocaleString()}
+              </div>
+              <div className="text-[10px] text-slate-400 font-mono">
+                {selectedDayModelEntries.length} model{selectedDayModelEntries.length === 1 ? '' : 's'}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">All-Time Total</div>
+              <div className="font-mono text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                {allTimeTokenTotals.total.toLocaleString()}
+              </div>
+              <div className="text-[10px] text-slate-400 font-mono truncate">
+                {allTimeTokenTotals.prompt.toLocaleString()} in ·{' '}
+                {allTimeTokenTotals.completion.toLocaleString()} out
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {selectedDayModelEntries.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center py-2">
+                No tokens recorded for {selectedTokenDate === todayDateKey ? 'today' : selectedTokenDate}.
+              </p>
+            ) : (
+              selectedDayModelEntries.map(([modelName, bucket]) => (
+                <div
+                  key={modelName}
+                  className="px-3 py-2 rounded-xl bg-slate-50/80 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      {modelName}
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {bucket.requestsCount} turn{bucket.requestsCount === 1 ? '' : 's'} ·{' '}
+                      {bucket.promptTokens.toLocaleString()} in ·{' '}
+                      {bucket.completionTokens.toLocaleString()} out
+                      {bucket.thoughtsTokens > 0
+                        ? ` · ${bucket.thoughtsTokens.toLocaleString()} think`
+                        : ''}
+                    </div>
+                  </div>
+                  <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                    {bucket.totalTokens.toLocaleString()}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          3. GOOGLE CONNECT
          ===================================================================== */}
       <section className="space-y-3">
         <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
@@ -717,6 +1252,27 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
                   >
                     {copiedOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                     {copiedOrigin ? 'Copied' : 'Copy'}
+                  </button>
+                </li>
+                <li className="flex flex-wrap items-center gap-1.5">
+                  <span>
+                    For <strong>Android</strong> (reusing the same Web Client ID), add this{' '}
+                    <strong>Authorized redirect URI</strong> and leave <em>Android OAuth Client ID</em> blank:
+                  </span>
+                  <code className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-indigo-200 dark:border-indigo-800 font-mono text-[11px] break-all">
+                    {ANDROID_LOOPBACK_REDIRECT_URI}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(ANDROID_LOOPBACK_REDIRECT_URI);
+                      setCopiedAndroidRedirect(true);
+                      window.setTimeout(() => setCopiedAndroidRedirect(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium hover:bg-indigo-100 transition"
+                  >
+                    {copiedAndroidRedirect ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedAndroidRedirect ? 'Copied' : 'Copy'}
                   </button>
                 </li>
                 <li>
@@ -1551,6 +2107,8 @@ export const SettingsAndTrashView: React.FC<SettingsAndTrashViewProps> = ({ mode
           </div>
         </div>
       </section>
+        </div>
+      </div>
     </div>
   );
 };

@@ -30,6 +30,7 @@ import {
   PanelLeftOpen,
   Loader2,
   Pencil,
+  RefreshCw,
 } from 'lucide-react';
 import { PriorityLevel, Project } from '../types/domain';
 import { useWorkspace, ActiveProjectFile } from '../context/WorkspaceContext';
@@ -113,7 +114,35 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
     deleteFileToTrash,
     reorderProjectItems,
     navigateToItem,
+    setActiveNav,
+    connectAndSyncFirestore,
   } = useWorkspace();
+
+  const [isSyncingFirebase, setIsSyncingFirebase] = useState(false);
+  const [firebaseSyncNote, setFirebaseSyncNote] = useState<string | null>(null);
+
+  const handleSyncFirebase = async () => {
+    const cfg = state.settings.firebaseConfig;
+    if (!cfg.projectId?.trim() || !cfg.apiKey?.trim()) {
+      setIsProjectSidebarCollapsed(true);
+      setActiveNav('settings');
+      return;
+    }
+    setIsSyncingFirebase(true);
+    setFirebaseSyncNote(null);
+    try {
+      const res = await connectAndSyncFirestore();
+      if (res.success) {
+        setFirebaseSyncNote(
+          `Synced · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        );
+      } else {
+        setFirebaseSyncNote(res.error || 'Sync failed');
+      }
+    } finally {
+      setIsSyncingFirebase(false);
+    }
+  };
 
   const t = useTranslations(state.settings.language);
   const todayStr = new Date().toISOString().slice(0, 10);
@@ -1032,7 +1061,8 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
       />
 
       {/* Top Project Header Bar (promoted to uppermost app bar slot for maximum workspace height) */}
-      <header className="h-14 px-5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 sticky top-0 z-20">
+      <header className="pt-safe md:pt-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0 sticky top-0 z-20">
+        <div className="h-14 px-4 sm:px-5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           {isMainSidebarCollapsed && onShowMainSidebar && (
             <button
@@ -1123,6 +1153,7 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
+        </div>
       </header>
 
       {/* =======================================================================
@@ -1148,8 +1179,9 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
         {!isProjectSidebarCollapsed && (
           <aside
             style={{ overflowAnchor: 'none' }}
-            className="fixed inset-y-0 start-0 z-50 lg:static lg:z-auto w-72 lg:w-auto max-w-[85vw] lg:col-span-4 xl:col-span-3 bg-white dark:bg-slate-900 lg:bg-transparent lg:dark:bg-transparent border-e border-slate-200 dark:border-slate-800 lg:border-e-0 shadow-2xl lg:shadow-none pt-safe pb-safe p-3.5 lg:p-0 flex flex-col gap-3 overflow-y-auto lg:h-full lg:overflow-hidden"
+            className="fixed inset-y-0 start-0 z-50 lg:static lg:z-auto w-72 lg:w-auto max-w-[85vw] lg:col-span-4 xl:col-span-3 h-full bg-white dark:bg-slate-900 lg:bg-transparent lg:dark:bg-transparent border-e border-slate-200 dark:border-slate-800 lg:border-e-0 shadow-2xl lg:shadow-none pt-safe pb-safe flex flex-col overflow-hidden"
           >
+          <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto lg:overflow-hidden p-3.5 lg:p-0">
           {/* -------------------------------------------------------------------
               0. TOP PANEL: PROJECT SELECTION (styled like App sidebar)
              ------------------------------------------------------------------- */}
@@ -1550,6 +1582,33 @@ export const ProjectWorkspaceIdeView: React.FC<ProjectWorkspaceIdeViewProps> = (
                 💡 Right-click a folder to add items, or right-click any file to rename it.
               </p>
             </div>
+          </div>
+
+          </div>
+
+          {/* Pinned Bottom Firebase Sync Icon Button */}
+          <div className="shrink-0 px-3.5 py-2.5 lg:p-2 lg:mt-2 border-t border-slate-200 dark:border-slate-800 lg:border lg:rounded-2xl bg-white dark:bg-slate-900 lg:shadow-2xs flex items-center justify-center">
+            <button
+              type="button"
+              onClick={handleSyncFirebase}
+              disabled={isSyncingFirebase}
+              className="p-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 flex items-center justify-center transition disabled:opacity-50"
+              title={
+                firebaseSyncNote ||
+                (isSyncingFirebase
+                  ? 'Syncing Firebase...'
+                  : state.settings.firebaseConfig.projectId
+                  ? state.usageStats.lastSyncedAt
+                    ? `Sync with Firebase (Last sync: ${new Date(
+                        state.usageStats.lastSyncedAt
+                      ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                    : 'Sync with Firebase'
+                  : 'Connect Firebase')
+              }
+              aria-label="Sync with Firebase"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncingFirebase ? 'animate-spin' : ''}`} />
+            </button>
           </div>
           </aside>
         )}

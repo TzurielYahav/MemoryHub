@@ -23,6 +23,8 @@ import {
   CanvasBoard,
   CanvasConnector,
   CanvasNode,
+  MeetingBookmark,
+  MeetingNote,
   PageBlock,
   PageDocument,
   PriorityLevel,
@@ -101,6 +103,20 @@ export interface AgentToolExecutors {
     targetFolderId: string | null;
   }) => boolean;
   deleteEmail?: (emailId: string) => boolean;
+  updateMeetingNote?: (
+    meetingId: string,
+    patch: Partial<
+      Pick<MeetingNote, 'title' | 'summary' | 'keyPoints' | 'decisions' | 'userLiveNotes' | 'bookmarks'>
+    >
+  ) => MeetingNote | null;
+  renameMeetingSpeaker?: (meetingId: string, speakerId: string, newLabel: string) => boolean;
+  applyMeetingTaskSuggestion?: (
+    meetingId: string,
+    suggestionId: string,
+    decision: 'accept' | 'reject',
+    editedTitle?: string
+  ) => boolean;
+  retranscribeMeeting?: (meetingId: string) => Promise<{ success: boolean; error?: string }>;
 }
 
 export interface ToolSchemaDef {
@@ -281,13 +297,33 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
     name: 'list_meetings',
     phase: 'tool_read',
     parallelSafe: true,
-    description: 'List recorded meeting notes (titles, dates, short summaries) in allowed projects.',
+    description:
+      'List recorded meeting notes (titles, dates, durations, speakers, bookmarks count, pending tasks, and short summaries) in allowed projects. Supports filtering by projectId, keyword query, or speaker name.',
     parameters: {
       type: 'object',
       properties: {
         projectId: { type: 'string', description: 'Optional project ID filter.' },
+        query: { type: 'string', description: 'Optional keyword filter across title, summary, or transcript.' },
+        speaker: { type: 'string', description: 'Optional speaker name filter (e.g. "Dani" or "Me").' },
         limit: { type: 'number', description: 'Max meetings to return (default 20).' },
       },
+    },
+  },
+  {
+    name: 'search_meetings',
+    phase: 'tool_read',
+    parallelSafe: true,
+    description:
+      'Search inside transcripts, summaries, key points, decisions, bookmarks, and live notes across all allowed meetings. Returns exact timestamped transcript matches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keyword or phrase to search for (Hebrew or English).' },
+        speaker: { type: 'string', description: 'Optional speaker name filter.' },
+        projectId: { type: 'string', description: 'Optional allowed project ID filter.' },
+        limit: { type: 'number', description: 'Max matching snippets to return (default 20).' },
+      },
+      required: ['query'],
     },
   },
   {
@@ -340,11 +376,13 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
     phase: 'tool_read',
     parallelSafe: true,
     description:
-      'Read the full summary, key points, decisions, live notes, and transcript of an allowed meeting note.',
+      'Read full details of an allowed meeting note: metadata, speakerLabels, bookmarks, pending/accepted taskSuggestions, summary, key points, decisions, live notes, and timestamped transcript. Optionally filter transcript lines by speaker or keyword.',
     parameters: {
       type: 'object',
       properties: {
         meetingId: { type: 'string', description: 'ID of the meeting note to read.' },
+        speaker: { type: 'string', description: 'Optional speaker name or speakerId filter for transcript.' },
+        query: { type: 'string', description: 'Optional keyword filter for transcript segments.' },
       },
       required: ['meetingId'],
     },
@@ -814,6 +852,110 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
         },
       },
       required: ['canvasId', 'summaryOfChanges', 'operations'],
+    },
+  },
+  {
+    name: 'rename_meeting_speaker',
+    phase: 'tool_write',
+    parallelSafe: false,
+    description:
+      'Rename a speaker label across an entire allowed meeting transcript (e.g. rename "Speaker 1" or "speaker_1" to "Dani").',
+    parameters: {
+      type: 'object',
+      properties: {
+        meetingId: { type: 'string', description: 'ID of the meeting note.' },
+        speakerIdOrCurrentLabel: {
+          type: 'string',
+          description: 'Speaker ID (e.g. "speaker_1") OR current displayed speaker name (e.g. "Speaker 1").',
+        },
+        newName: { type: 'string', description: 'New speaker name to apply everywhere in this meeting.' },
+      },
+      required: ['meetingId', 'speakerIdOrCurrentLabel', 'newName'],
+    },
+  },
+  {
+    name: 'update_meeting_notes',
+    phase: 'tool_write',
+    parallelSafe: false,
+    description:
+      'Update fields on an allowed meeting note: title, summary, keyPoints, decisions, userLiveNotes (or appendLiveNote), or add a timestamped bookmark.',
+    parameters: {
+      type: 'object',
+      properties: {
+        meetingId: { type: 'string', description: 'ID of the meeting note to update.' },
+        title: { type: 'string', description: 'Optional new title.' },
+        summary: { type: 'string', description: 'Optional replacement executive summary.' },
+        keyPoints: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional replacement list of key points.',
+        },
+        decisions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional replacement list of decisions.',
+        },
+        userLiveNotes: { type: 'string', description: 'Optional replacement for user live notes.' },
+        appendLiveNote: {
+          type: 'string',
+          description: 'Optional text to append to existing user live notes without overwriting them.',
+        },
+        addBookmark: {
+          type: 'object',
+          description: 'Optional timestamped bookmark to add to the meeting.',
+          properties: {
+            timeSec: { type: 'number', description: 'Timestamp in seconds from recording start.' },
+            label: { type: 'string', description: 'Short label for the bookmarked moment.' },
+          },
+          required: ['timeSec', 'label'],
+        },
+      },
+      required: ['meetingId'],
+    },
+  },
+  {
+    name: 'apply_meeting_task_suggestion',
+    phase: 'tool_write',
+    parallelSafe: false,
+    description:
+      'Accept (creating a linked workspace Task) or reject suggested action items extracted from an allowed meeting note. Can apply to one suggestionId or all pending suggestions at once.',
+    parameters: {
+      type: 'object',
+      properties: {
+        meetingId: { type: 'string', description: 'ID of the meeting note.' },
+        suggestionId: {
+          type: 'string',
+          description: 'Specific taskSuggestion ID from read_meeting (omit if applyAllPending is true).',
+        },
+        applyAllPending: {
+          type: 'boolean',
+          description: 'If true, applies the decision to all currently pending task suggestions in the meeting.',
+        },
+        decision: {
+          type: 'string',
+          enum: ['accept', 'reject'],
+          description: '"accept" creates real workspace task(s); "reject" dismisses them.',
+        },
+        editedTitle: {
+          type: 'string',
+          description: 'Optional custom task title (only when applying to a single suggestionId).',
+        },
+      },
+      required: ['meetingId', 'decision'],
+    },
+  },
+  {
+    name: 'retranscribe_meeting',
+    phase: 'tool_write',
+    parallelSafe: false,
+    description:
+      'Trigger Gemini Native Audio transcription or re-transcription on an allowed meeting note that has recorded audio attached.',
+    parameters: {
+      type: 'object',
+      properties: {
+        meetingId: { type: 'string', description: 'ID of the meeting note to transcribe.' },
+      },
+      required: ['meetingId'],
     },
   },
 ];
@@ -1330,22 +1472,53 @@ export async function executeAgentToolWithGuardrails(
           args.projectId && allowedProjectIds.has(String(args.projectId))
             ? String(args.projectId)
             : null;
+        const q = args.query ? String(args.query).trim().toLowerCase() : '';
+        const speakerFilter = args.speaker ? String(args.speaker).trim().toLowerCase() : '';
 
         const meetings = state.meetings
-          .filter(
-            (m) =>
-              !m.isDeleted &&
-              allowedProjectIds.has(m.projectId) &&
-              (!projFilter || m.projectId === projFilter)
-          )
+          .filter((m) => {
+            if (m.isDeleted || !allowedProjectIds.has(m.projectId)) return false;
+            if (projFilter && m.projectId !== projFilter) return false;
+            if (speakerFilter) {
+              const labels = Object.values(m.speakerLabels || {}).map((l) => l.toLowerCase());
+              const ids = Object.keys(m.speakerLabels || {}).map((k) => k.toLowerCase());
+              if (
+                !labels.some((l) => l.includes(speakerFilter)) &&
+                !ids.some((k) => k.includes(speakerFilter))
+              ) {
+                return false;
+              }
+            }
+            if (q) {
+              const hay = [
+                m.title,
+                m.summary,
+                m.userLiveNotes,
+                ...(m.keyPoints || []),
+                ...(m.decisions || []),
+                ...m.segments.map((s) => s.text),
+              ]
+                .join(' ')
+                .toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
           .slice(0, limit)
           .map((m) => ({
             id: m.id,
             title: m.title,
             projectId: m.projectId,
+            folderId: m.folderId,
             recordedAt: m.recordedAt,
-            summaryPreview: m.summary ? m.summary.slice(0, 180) : '',
+            durationSec: m.durationSec,
+            captureMode: m.captureMode,
+            transcriptionStatus: m.transcriptionStatus,
+            speakers: Object.values(m.speakerLabels || {}),
+            bookmarksCount: (m.bookmarks || []).length,
+            pendingTasksCount: m.taskSuggestions.filter((t) => t.status === 'pending').length,
             decisionsCount: m.decisions.length,
+            summaryPreview: m.summary ? m.summary.slice(0, 220) : '',
           }));
 
         return {
@@ -1354,6 +1527,133 @@ export async function executeAgentToolWithGuardrails(
           status: 'done',
           logSummary: `Listed ${meetings.length} meeting note${meetings.length === 1 ? '' : 's'}`,
           result: { count: meetings.length, meetings },
+        };
+      }
+
+      case 'search_meetings': {
+        const q = String(args.query || '').trim().toLowerCase();
+        if (!q) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Missing search query for search_meetings',
+            result: { ok: false, error: 'query is required for search_meetings.' },
+          };
+        }
+        const limit = Math.min(40, Math.max(1, Number(args.limit) || 20));
+        const projFilter =
+          args.projectId && allowedProjectIds.has(String(args.projectId))
+            ? String(args.projectId)
+            : null;
+        const speakerFilter = args.speaker ? String(args.speaker).trim().toLowerCase() : '';
+
+        const fmtTime = (sec: number) => {
+          const s = Math.max(0, Math.floor(sec || 0));
+          return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+        };
+
+        const matches: Array<{
+          meetingId: string;
+          meetingTitle: string;
+          recordedAt: string;
+          source: 'transcript' | 'summary' | 'bookmark' | 'notes';
+          timestamp?: string;
+          speaker?: string;
+          snippet: string;
+        }> = [];
+
+        for (const m of state.meetings) {
+          if (m.isDeleted || !allowedProjectIds.has(m.projectId)) continue;
+          if (projFilter && m.projectId !== projFilter) continue;
+
+          for (const seg of m.segments) {
+            if (matches.length >= limit) break;
+            const spkName = m.speakerLabels[seg.speakerId] || seg.speakerId;
+            if (
+              speakerFilter &&
+              !spkName.toLowerCase().includes(speakerFilter) &&
+              !seg.speakerId.toLowerCase().includes(speakerFilter)
+            ) {
+              continue;
+            }
+            if (seg.text.toLowerCase().includes(q) || spkName.toLowerCase().includes(q)) {
+              matches.push({
+                meetingId: m.id,
+                meetingTitle: m.title,
+                recordedAt: m.recordedAt,
+                source: 'transcript',
+                timestamp: fmtTime(seg.startTimeSec),
+                speaker: spkName,
+                snippet: seg.text.slice(0, 260),
+              });
+            }
+          }
+
+          if (!speakerFilter && matches.length < limit) {
+            for (const bm of m.bookmarks || []) {
+              if (matches.length >= limit) break;
+              if (bm.label.toLowerCase().includes(q)) {
+                matches.push({
+                  meetingId: m.id,
+                  meetingTitle: m.title,
+                  recordedAt: m.recordedAt,
+                  source: 'bookmark',
+                  timestamp: fmtTime(bm.timeSec),
+                  snippet: bm.label,
+                });
+              }
+            }
+
+            if (matches.length < limit && m.summary && m.summary.toLowerCase().includes(q)) {
+              matches.push({
+                meetingId: m.id,
+                meetingTitle: m.title,
+                recordedAt: m.recordedAt,
+                source: 'summary',
+                snippet: m.summary.slice(0, 260),
+              });
+            }
+
+            if (
+              matches.length < limit &&
+              m.userLiveNotes &&
+              m.userLiveNotes.toLowerCase().includes(q)
+            ) {
+              matches.push({
+                meetingId: m.id,
+                meetingTitle: m.title,
+                recordedAt: m.recordedAt,
+                source: 'notes',
+                snippet: m.userLiveNotes.slice(0, 260),
+              });
+            }
+          }
+        }
+
+        const citedMeetings = new Set<string>();
+        for (const hit of matches) {
+          if (!citedMeetings.has(hit.meetingId)) {
+            citedMeetings.add(hit.meetingId);
+            const mtg = state.meetings.find((x) => x.id === hit.meetingId);
+            if (mtg) {
+              pushCitation({
+                itemType: 'meeting',
+                itemId: mtg.id,
+                projectId: mtg.projectId,
+                title: mtg.title,
+                snippet: hit.snippet.slice(0, 160),
+              });
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          phase: 'tool_read',
+          status: 'done',
+          logSummary: `Found ${matches.length} meeting match${matches.length === 1 ? '' : 'es'} for "${args.query}"`,
+          result: { count: matches.length, matches },
         };
       }
 
@@ -1554,6 +1854,29 @@ export async function executeAgentToolWithGuardrails(
             },
           };
         }
+
+        const fmtTime = (sec: number) => {
+          const s = Math.max(0, Math.floor(sec || 0));
+          return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+        };
+        const speakerFilter = args.speaker ? String(args.speaker).trim().toLowerCase() : '';
+        const queryFilter = args.query ? String(args.query).trim().toLowerCase() : '';
+
+        const filteredSegs = meeting.segments.filter((s) => {
+          const spk = (meeting.speakerLabels[s.speakerId] || s.speakerId).toLowerCase();
+          if (
+            speakerFilter &&
+            !spk.includes(speakerFilter) &&
+            !s.speakerId.toLowerCase().includes(speakerFilter)
+          ) {
+            return false;
+          }
+          if (queryFilter && !s.text.toLowerCase().includes(queryFilter)) {
+            return false;
+          }
+          return true;
+        });
+
         pushCitation({
           itemType: 'meeting',
           itemId: meeting.id,
@@ -1569,15 +1892,42 @@ export async function executeAgentToolWithGuardrails(
           result: {
             id: meeting.id,
             title: meeting.title,
+            projectId: meeting.projectId,
             recordedAt: meeting.recordedAt,
+            durationSec: meeting.durationSec,
+            captureMode: meeting.captureMode,
+            transcriptionStatus: meeting.transcriptionStatus,
+            hasAudio: Boolean(meeting.audioDataUrl),
+            speakerLabels: meeting.speakerLabels,
+            bookmarks: (meeting.bookmarks || []).map((bm) => ({
+              id: bm.id,
+              timeSec: bm.timeSec,
+              timestamp: fmtTime(bm.timeSec),
+              label: bm.label,
+            })),
+            taskSuggestions: meeting.taskSuggestions.map((ts) => ({
+              id: ts.id,
+              title: ts.title,
+              description: ts.description,
+              priority: ts.priority,
+              dueDate: ts.dueDate,
+              status: ts.status,
+              createdTaskId: ts.createdTaskId,
+            })),
             summary: meeting.summary,
             keyPoints: meeting.keyPoints,
             decisions: meeting.decisions,
             userLiveNotes: meeting.userLiveNotes,
-            transcript: meeting.segments
-              .map((s) => `${meeting.speakerLabels[s.speakerId] || s.speakerId}: ${s.text}`)
+            segmentsCount: filteredSegs.length,
+            transcript: filteredSegs
+              .map(
+                (s) =>
+                  `[${fmtTime(s.startTimeSec)}] ${meeting.speakerLabels[s.speakerId] || s.speakerId} (${
+                    s.speakerId
+                  }): ${s.text}`
+              )
               .join('\n')
-              .slice(0, 6000),
+              .slice(0, 16000),
           },
         };
       }
@@ -3098,6 +3448,370 @@ export async function executeAgentToolWithGuardrails(
             canvasTitle: canvas.title,
             changesCount: changeSummary.length,
             note: 'Visual Before/After Diff Review card shown to user. Changes will apply and back up the previous state to Canvas Version History once approved.',
+          },
+        };
+      }
+
+      case 'rename_meeting_speaker': {
+        const meeting = state.meetings.find(
+          (m) =>
+            !m.isDeleted && m.id === String(args.meetingId) && allowedProjectIds.has(m.projectId)
+        );
+        if (!meeting) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Meeting not found (${args.meetingId})`,
+            result: {
+              ok: false,
+              error: `Meeting "${args.meetingId}" was not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_meetings first to find valid meetingIds.',
+            },
+          };
+        }
+        const needle = String(args.speakerIdOrCurrentLabel || '').trim();
+        const newName = String(args.newName || '').trim();
+        if (!needle || !newName) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Missing speaker or newName',
+            result: { ok: false, error: 'Both speakerIdOrCurrentLabel and newName are required.' },
+          };
+        }
+
+        const allIds = Array.from(
+          new Set([
+            ...Object.keys(meeting.speakerLabels || {}),
+            ...meeting.segments.map((s) => s.speakerId),
+          ])
+        );
+        const needleLower = needle.toLowerCase();
+        const matchedId =
+          allIds.find((id) => id.toLowerCase() === needleLower) ||
+          allIds.find(
+            (id) => (meeting.speakerLabels[id] || '').toLowerCase() === needleLower
+          ) ||
+          allIds.find(
+            (id) => (meeting.speakerLabels[id] || '').toLowerCase().includes(needleLower)
+          );
+
+        if (!matchedId) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Speaker "${needle}" not found in "${meeting.title}"`,
+            result: {
+              ok: false,
+              error: `Speaker "${needle}" not found in meeting "${meeting.title}".`,
+              availableSpeakers: meeting.speakerLabels,
+            },
+          };
+        }
+
+        const prevLabel = meeting.speakerLabels[matchedId] || matchedId;
+        const ok = executors.renameMeetingSpeaker
+          ? executors.renameMeetingSpeaker(meeting.id, matchedId, newName)
+          : false;
+        if (!ok) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Speaker rename unavailable',
+            result: { ok: false, error: 'renameMeetingSpeaker executor is unavailable.' },
+          };
+        }
+        meeting.speakerLabels = { ...meeting.speakerLabels, [matchedId]: newName };
+        createdItems.push({
+          type: 'meeting',
+          id: meeting.id,
+          title: meeting.title,
+          projectId: meeting.projectId,
+          action: 'edited',
+        });
+        pushCitation({
+          itemType: 'meeting',
+          itemId: meeting.id,
+          projectId: meeting.projectId,
+          title: meeting.title,
+          snippet: `Renamed ${prevLabel} → ${newName}`,
+        });
+        return {
+          ok: true,
+          phase: 'tool_write',
+          status: 'done',
+          logSummary: `Renamed "${prevLabel}" to "${newName}" in "${meeting.title}"`,
+          result: {
+            ok: true,
+            meetingId: meeting.id,
+            speakerId: matchedId,
+            previousName: prevLabel,
+            newName,
+          },
+        };
+      }
+
+      case 'update_meeting_notes': {
+        const meeting = state.meetings.find(
+          (m) =>
+            !m.isDeleted && m.id === String(args.meetingId) && allowedProjectIds.has(m.projectId)
+        );
+        if (!meeting) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Meeting not found (${args.meetingId})`,
+            result: {
+              ok: false,
+              error: `Meeting "${args.meetingId}" was not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_meetings first to find valid meetingIds.',
+            },
+          };
+        }
+
+        const patch: Partial<
+          Pick<MeetingNote, 'title' | 'summary' | 'keyPoints' | 'decisions' | 'userLiveNotes' | 'bookmarks'>
+        > = {};
+        const changedFields: string[] = [];
+
+        if (typeof args.title === 'string' && args.title.trim()) {
+          patch.title = args.title.trim();
+          changedFields.push('title');
+        }
+        if (typeof args.summary === 'string') {
+          patch.summary = args.summary.trim();
+          changedFields.push('summary');
+        }
+        if (Array.isArray(args.keyPoints)) {
+          patch.keyPoints = args.keyPoints.map((x: any) => String(x).trim()).filter(Boolean);
+          changedFields.push('keyPoints');
+        }
+        if (Array.isArray(args.decisions)) {
+          patch.decisions = args.decisions.map((x: any) => String(x).trim()).filter(Boolean);
+          changedFields.push('decisions');
+        }
+        if (typeof args.userLiveNotes === 'string') {
+          patch.userLiveNotes = args.userLiveNotes;
+          changedFields.push('userLiveNotes');
+        } else if (typeof args.appendLiveNote === 'string' && args.appendLiveNote.trim()) {
+          const existing = meeting.userLiveNotes.trim();
+          patch.userLiveNotes = existing
+            ? `${existing}\n${args.appendLiveNote.trim()}`
+            : args.appendLiveNote.trim();
+          changedFields.push('userLiveNotes');
+        }
+        if (args.addBookmark && typeof args.addBookmark === 'object') {
+          const timeSec = Math.max(0, Math.round(Number(args.addBookmark.timeSec) || 0));
+          const label = String(args.addBookmark.label || '').trim() || `Bookmark at ${timeSec}s`;
+          const newBm: MeetingBookmark = {
+            id: `bm-agent-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timeSec,
+            label,
+          };
+          patch.bookmarks = [...(meeting.bookmarks || []), newBm];
+          changedFields.push('bookmarks');
+        }
+
+        if (changedFields.length === 0) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'No meeting fields provided to update',
+            result: { ok: false, error: 'Provide at least one field to update on the meeting.' },
+          };
+        }
+
+        const updated = executors.updateMeetingNote
+          ? executors.updateMeetingNote(meeting.id, patch)
+          : null;
+        if (!updated) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Meeting update unavailable',
+            result: { ok: false, error: 'updateMeetingNote executor is unavailable.' },
+          };
+        }
+
+        Object.assign(meeting, patch);
+        createdItems.push({
+          type: 'meeting',
+          id: meeting.id,
+          title: updated.title,
+          projectId: meeting.projectId,
+          action: 'edited',
+        });
+        pushCitation({
+          itemType: 'meeting',
+          itemId: meeting.id,
+          projectId: meeting.projectId,
+          title: updated.title,
+          snippet: `Updated ${changedFields.join(', ')}`,
+        });
+
+        return {
+          ok: true,
+          phase: 'tool_write',
+          status: 'done',
+          logSummary: `Updated meeting "${updated.title}" (${changedFields.join(', ')})`,
+          result: {
+            ok: true,
+            meetingId: meeting.id,
+            title: updated.title,
+            updatedFields: changedFields,
+          },
+        };
+      }
+
+      case 'apply_meeting_task_suggestion': {
+        const meeting = state.meetings.find(
+          (m) =>
+            !m.isDeleted && m.id === String(args.meetingId) && allowedProjectIds.has(m.projectId)
+        );
+        if (!meeting) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Meeting not found (${args.meetingId})`,
+            result: {
+              ok: false,
+              error: `Meeting "${args.meetingId}" was not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_meetings first to find valid meetingIds.',
+            },
+          };
+        }
+
+        const decision: 'accept' | 'reject' =
+          args.decision === 'reject' ? 'reject' : 'accept';
+        const targets = args.applyAllPending
+          ? meeting.taskSuggestions.filter((ts) => ts.status === 'pending')
+          : meeting.taskSuggestions.filter((ts) => ts.id === String(args.suggestionId || ''));
+
+        if (targets.length === 0) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'No matching meeting task suggestions found',
+            result: {
+              ok: false,
+              error: args.applyAllPending
+                ? 'There are no pending task suggestions left in this meeting.'
+                : `Task suggestion "${args.suggestionId}" not found in "${meeting.title}".`,
+              recoveryHint: 'Call read_meeting to inspect current taskSuggestions IDs and statuses.',
+            },
+          };
+        }
+
+        const appliedTitles: string[] = [];
+        for (const ts of targets) {
+          const ok = executors.applyMeetingTaskSuggestion
+            ? executors.applyMeetingTaskSuggestion(
+                meeting.id,
+                ts.id,
+                decision,
+                !args.applyAllPending && typeof args.editedTitle === 'string'
+                  ? args.editedTitle
+                  : undefined
+              )
+            : false;
+          if (ok) {
+            ts.status = decision === 'accept' ? 'accepted' : 'rejected';
+            const finalTitle =
+              !args.applyAllPending && typeof args.editedTitle === 'string' && args.editedTitle.trim()
+                ? args.editedTitle.trim()
+                : ts.title;
+            appliedTitles.push(finalTitle);
+          }
+        }
+
+        pushCitation({
+          itemType: 'meeting',
+          itemId: meeting.id,
+          projectId: meeting.projectId,
+          title: meeting.title,
+          snippet: `${decision === 'accept' ? 'Accepted' : 'Dismissed'} ${appliedTitles.length} action item(s)`,
+        });
+
+        return {
+          ok: true,
+          phase: 'tool_write',
+          status: 'done',
+          logSummary: `${decision === 'accept' ? 'Added' : 'Dismissed'} ${appliedTitles.length} task${
+            appliedTitles.length === 1 ? '' : 's'
+          } from "${meeting.title}"`,
+          result: {
+            ok: true,
+            meetingId: meeting.id,
+            decision,
+            appliedCount: appliedTitles.length,
+            titles: appliedTitles,
+          },
+        };
+      }
+
+      case 'retranscribe_meeting': {
+        const meeting = state.meetings.find(
+          (m) =>
+            !m.isDeleted && m.id === String(args.meetingId) && allowedProjectIds.has(m.projectId)
+        );
+        if (!meeting) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Meeting not found (${args.meetingId})`,
+            result: {
+              ok: false,
+              error: `Meeting "${args.meetingId}" was not found or belongs to an excluded project.`,
+              recoveryHint: 'Call list_meetings first to find valid meetingIds.',
+            },
+          };
+        }
+        if (!executors.retranscribeMeeting) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: 'Meeting transcription unavailable',
+            result: { ok: false, error: 'retranscribeMeeting executor is unavailable.' },
+          };
+        }
+        const res = await executors.retranscribeMeeting(meeting.id);
+        if (!res.success) {
+          return {
+            ok: false,
+            phase: 'reflect',
+            status: 'error',
+            logSummary: `Transcription failed for "${meeting.title}"`,
+            result: { ok: false, error: res.error || 'Meeting transcription failed.' },
+          };
+        }
+        pushCitation({
+          itemType: 'meeting',
+          itemId: meeting.id,
+          projectId: meeting.projectId,
+          title: meeting.title,
+          snippet: 'Transcribed with Gemini Native Audio',
+        });
+        return {
+          ok: true,
+          phase: 'tool_write',
+          status: 'done',
+          logSummary: `Transcribed meeting "${meeting.title}" with Gemini Native Audio`,
+          result: {
+            ok: true,
+            meetingId: meeting.id,
+            title: meeting.title,
+            note: 'Transcription completed. Call read_meeting to inspect the new transcript, summary, and task suggestions.',
           },
         };
       }

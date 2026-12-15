@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  AgentChatAttachment,
   AgentConversation,
   AgentEditProposal,
   AgentMemoryCategory,
@@ -21,6 +22,8 @@ import {
   CanvasNode,
   CanvasVersionSnapshot,
   CalendarEvent,
+  GmailMessage,
+  MeetingBookmark,
   MeetingNote,
   PageBlock,
   PageDocument,
@@ -30,6 +33,7 @@ import {
   Routine,
   RoutineClaim,
   RoutineRunLog,
+  SpeakerVoiceProfile,
   Subfolder,
   Task,
   TaskList,
@@ -41,6 +45,7 @@ import {
 } from '../types/domain';
 import {
   FirestoreRestSyncBackend,
+  LEGACY_SEED_PLACEHOLDER_IDS,
   loadWorkspaceFromLocalDb,
   saveWorkspaceToLocalDb,
   SyncMutation,
@@ -53,7 +58,11 @@ import {
 import { createEmptyWorkspaceState } from '../services/seedData';
 import { AgentToolExecutors, LiveAgentProgress, runAgentTurn } from '../services/aiAgentService';
 import { maybeSummarizeConversationHistory } from '../services/agentMemoryService';
-import { transcribeAndSummarizeMeetingAudio } from '../services/mediaAiService';
+import {
+  MeetingTranscriptionProgress,
+  transcribeMeetingWithGemini,
+} from '../services/meetingTranscriptionService';
+import { selectVoiceProfilesForProject } from '../services/speakerProfileService';
 import { isEmailAllowedByPolicy } from '../services/searchEngine';
 import {
   extractGoogleClientId,
@@ -137,6 +146,7 @@ interface WorkspaceContextValue {
   isLoaded: boolean;
   activeNav: ActiveNavSection;
   setActiveNav: (nav: ActiveNavSection) => void;
+  goBackNav: () => void;
   selectedProjectId: string | null;
   setSelectedProjectId: (id: string | null) => void;
   selectedFolderId: string | null;
@@ -252,6 +262,7 @@ interface WorkspaceContextValue {
   deleteCanvasToTrash: (id: string) => void;
 
   // Meeting actions
+  meetingTranscriptionProgress: Record<string, MeetingTranscriptionProgress>;
   createMeetingNote: (input: {
     projectId: string;
     folderId: string | null;
@@ -259,10 +270,11 @@ interface WorkspaceContextValue {
     captureMode: 'mic_only' | 'mic_and_system_audio';
     durationSec: number;
     userLiveNotes: string;
+    bookmarks?: MeetingBookmark[];
     audioDataUrl?: string;
     audioMimeType?: string;
-    liveSegments?: MeetingNote['segments'];
   }) => Promise<MeetingNote>;
+  retranscribeMeeting: (meetingId: string) => Promise<{ success: boolean; error?: string }>;
   updateMeetingNote: (id: string, patch: Partial<MeetingNote>) => void;
   renameMeetingSpeaker: (meetingId: string, speakerId: string, newLabel: string) => void;
   deleteMeetingOriginalAudio: (meetingId: string) => void;
@@ -273,6 +285,16 @@ interface WorkspaceContextValue {
     editedTitle?: string
   ) => void;
   deleteMeetingToTrash: (id: string) => void;
+  saveSpeakerProfile: (input: {
+    name: string;
+    roleOrNotes?: string;
+    projectIds?: string[];
+    sampleAudioDataUrl: string;
+    sampleAudioMimeType?: string;
+    sampleDurationSec: number;
+    sourceMeetingId?: string;
+  }) => SpeakerVoiceProfile;
+  deleteSpeakerProfile: (profileId: string) => void;
 
   // AI Agent, Live Telemetry, Memory & Diff Review actions
   liveAgentRunState: {
@@ -286,7 +308,12 @@ interface WorkspaceContextValue {
     streamingText?: string;
     tokenUsage?: AgentTokenUsage;
   } | null;
-  sendAgentPrompt: (prompt: string, conversationId: string, scopeProjectId: string | null) => Promise<string | null>;
+  sendAgentPrompt: (
+    prompt: string,
+    conversationId: string,
+    scopeProjectId: string | null,
+    attachments?: AgentChatAttachment[]
+  ) => Promise<string | null>;
   cancelAgentRun: () => void;
   resetAiTokenUsage: () => void;
   createNewConversation: (scopeProjectId: string | null) => AgentConversation;
@@ -354,11 +381,23 @@ interface WorkspaceContextValue {
     accessToken?: string;
     allowedLabels?: string[];
     allowedSenders?: string[];
-  }) => Promise<{ success: boolean; count: number; availableLabels: string[]; error?: string }>;
+  }) => Promise<{
+    success: boolean;
+    count: number;
+    availableLabels: string[];
+    messages?: GmailMessage[];
+    error?: string;
+  }>;
   syncGoogleCalendarEvents: (options?: {
     accessToken?: string;
     centerDate?: Date;
-  }) => Promise<{ success: boolean; count: number; calendarsCount: number; error?: string }>;
+  }) => Promise<{
+    success: boolean;
+    count: number;
+    calendarsCount: number;
+    events?: CalendarEvent[];
+    error?: string;
+  }>;
   createCalendarEvent: (input: {
     title: string;
     date: string;
@@ -429,9 +468,11 @@ function mergeItemsById<T extends { id: string; updatedAt?: string }>(
     if (!loc) {
       map.set(rem.id, rem);
     } else {
+      const remTime = rem.updatedAt ? new Date(rem.updatedAt).getTime() : 0;
+      const locTime = loc.updatedAt ? new Date(loc.updatedAt).getTime() : 0;
       const winner =
         rem.updatedAt && loc.updatedAt
-          ? rem.updatedAt > loc.updatedAt
+          ? remTime > locTime
             ? rem
             : loc
           : rem;
@@ -487,6 +528,14 @@ function mergeWorkspaceWithRemote(
       ...winner,
       audioDataUrl: winner.audioDataUrl || loc.audioDataUrl,
     })),
+    speakerProfiles: mergeItemsById(
+      prev.speakerProfiles || [],
+      remote.speakerProfiles,
+      (winner, loc) => ({
+        ...winner,
+        sampleAudioDataUrl: winner.sampleAudioDataUrl || loc.sampleAudioDataUrl,
+      })
+    ),
     routines: mergeItemsById(prev.routines, remote.routines),
     routineClaims: remote.routineClaims
       ? Array.from(
@@ -506,6 +555,56 @@ function mergeWorkspaceWithRemote(
         )
       : prev.editProposals,
     agentMemories: mergeItemsById(prev.agentMemories || [], remote.agentMemories),
+    conversations: remote.conversations
+      ? (() => {
+          const map = new Map<string, AgentConversation>();
+          for (const loc of prev.conversations || []) {
+            map.set(loc.id, loc);
+          }
+          for (const rem of remote.conversations) {
+            const loc = map.get(rem.id);
+            if (!loc) {
+              map.set(rem.id, rem);
+            } else {
+              const locTime = loc.updatedAt ? new Date(loc.updatedAt).getTime() : 0;
+              const remTime = rem.updatedAt ? new Date(rem.updatedAt).getTime() : 0;
+              const winner =
+                remTime > locTime || (remTime === locTime && rem.messages.length > loc.messages.length)
+                  ? rem
+                  : loc;
+              // Preserve local attachment thumbnails if winner came from Firestore
+              const locAttById = new Map<string, string>();
+              for (const m of loc.messages) {
+                for (const att of m.attachments || []) {
+                  if (att.dataUrl) locAttById.set(att.id, att.dataUrl);
+                }
+              }
+              const hydratedWinner: AgentConversation =
+                winner === rem && locAttById.size > 0
+                  ? {
+                      ...winner,
+                      messages: winner.messages.map((m) =>
+                        m.attachments
+                          ? {
+                              ...m,
+                              attachments: m.attachments.map((att) =>
+                                !att.dataUrl && locAttById.has(att.id)
+                                  ? { ...att, dataUrl: locAttById.get(att.id) }
+                                  : att
+                              ),
+                            }
+                          : m
+                      ),
+                    }
+                  : winner;
+              map.set(rem.id, hydratedWinner);
+            }
+          }
+          return Array.from(map.values()).sort((a, b) =>
+            (b.updatedAt || '').localeCompare(a.updatedAt || '')
+          );
+        })()
+      : prev.conversations,
   };
 }
 
@@ -530,7 +629,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [state, setState] = useState<WorkspaceState>(() => createEmptyWorkspaceState());
   const [isLoaded, setIsLoaded] = useState(false);
 
-  const [activeNav, setActiveNav] = useState<ActiveNavSection>('home');
+  const [activeNav, setActiveNavState] = useState<ActiveNavSection>('home');
+  const navHistoryRef = useRef<ActiveNavSection[]>([]);
+  const setActiveNav = useCallback((next: ActiveNavSection) => {
+    setActiveNavState((curr) => {
+      if (curr !== next) {
+        navHistoryRef.current = [...navHistoryRef.current.slice(-9), curr];
+      }
+      return next;
+    });
+  }, []);
+  const goBackNav = useCallback(() => {
+    setActiveNavState((curr) => {
+      while (navHistoryRef.current.length > 0) {
+        const prev = navHistoryRef.current.pop()!;
+        if (prev !== curr) return prev;
+      }
+      return 'home';
+    });
+  }, []);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>('overview');
@@ -579,25 +696,192 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const pendingMutationsRef = useRef<SyncMutation[]>([]);
   const debounceTimerRef = useRef<number | null>(null);
+  const isFlushingCloudRef = useRef(false);
   const localSaveTimerRef = useRef<number | null>(null);
-  const didInitialCloudPullRef = useRef(false);
   const stateRef = useRef<WorkspaceState>(state);
   stateRef.current = state;
 
   const [runningRoutineIds, setRunningRoutineIds] = useState<string[]>([]);
+  const [meetingTranscriptionProgress, setMeetingTranscriptionProgress] = useState<
+    Record<string, MeetingTranscriptionProgress>
+  >({});
   const runningRoutineIdsRef = useRef<Set<string>>(new Set());
   const inFlightRoutineSlotsRef = useRef<Set<string>>(new Set());
+  const retranscribeMeetingRef = useRef<
+    (meetingId: string) => Promise<{ success: boolean; error?: string }>
+  >(async () => ({ success: false, error: 'Not ready' }));
   const deleteGmailMessageRef = useRef<(emailId: string, trashedBy?: 'user' | 'agent') => boolean>(
     () => false
   );
+  const syncGmailMessagesRef = useRef<
+    WorkspaceContextValue['syncGmailMessages']
+  >(async () => ({ success: false, count: 0, availableLabels: [], error: 'Not ready' }));
+  const syncGoogleCalendarEventsRef = useRef<
+    WorkspaceContextValue['syncGoogleCalendarEvents']
+  >(async () => ({ success: false, count: 0, calendarsCount: 0, error: 'Not ready' }));
 
   // Load initial state from IndexedDB & handle URL query params for Android Widget quick-entry overlays (FR-12.3 - FR-12.6)
   useEffect(() => {
     let mounted = true;
-    loadWorkspaceFromLocalDb().then((loaded) => {
+
+    type WidgetPendingTaskPayload = {
+      id?: string;
+      title?: string;
+      description?: string;
+      dueDate?: string;
+      dueTime?: string;
+      priority?: PriorityLevel;
+      projectId?: string;
+      createdAt?: string;
+    };
+
+    const readNativeWidgetQueues = async (): Promise<{
+      pendingTasks: WidgetPendingTaskPayload[];
+      completedIds: string[];
+    }> => {
+      if (!Capacitor.isNativePlatform()) {
+        return { pendingTasks: [], completedIds: [] };
+      }
+      let pendingTasks: WidgetPendingTaskPayload[] = [];
+      let completedIds: string[] = [];
+      try {
+        const { value: pendingRaw } = await Preferences.get({
+          key: 'memoryhub_widget_pending_tasks',
+        });
+        if (pendingRaw) {
+          const parsed = JSON.parse(pendingRaw);
+          if (Array.isArray(parsed)) pendingTasks = parsed;
+        }
+      } catch {
+        // Ignore malformed preference
+      }
+      try {
+        const { value: completedRaw } = await Preferences.get({
+          key: 'memoryhub_widget_completed_ids',
+        });
+        if (completedRaw) {
+          const parsed = JSON.parse(completedRaw);
+          if (Array.isArray(parsed)) completedIds = parsed;
+        }
+      } catch {
+        // Ignore malformed preference
+      }
+      return { pendingTasks, completedIds };
+    };
+
+    const applyNativeWidgetQueuesToState = (
+      prev: WorkspaceState,
+      pendingTasks: WidgetPendingTaskPayload[],
+      completedIds: string[]
+    ): { next: WorkspaceState; changed: boolean } => {
+      if (pendingTasks.length === 0 && completedIds.length === 0) {
+        return { next: prev, changed: false };
+      }
+      const nowIso = new Date().toISOString();
+      let changed = false;
+      const existingIds = new Set(prev.tasks.map((t) => t.id));
+      const selectedWidgetListId = prev.settings.androidWidgetSettings.selectedTaskListIds[0];
+      const defaultWidgetList =
+        (selectedWidgetListId && prev.taskLists.find((l) => l.id === selectedWidgetListId)) ||
+        prev.taskLists.find((l) => l.showInAndroidWidget) ||
+        prev.taskLists[0];
+      const addedTasks: Task[] = [];
+
+      for (const item of pendingTasks) {
+        const title = (item?.title || '').trim();
+        if (!title) continue;
+        const id =
+          item.id && item.id.trim()
+            ? item.id.trim()
+            : `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        if (existingIds.has(id)) continue;
+        existingIds.add(id);
+        const createdAt = item.createdAt || nowIso;
+        const priority: PriorityLevel =
+          item.priority === 'high' ||
+          item.priority === 'medium' ||
+          item.priority === 'low' ||
+          item.priority === 'none'
+            ? item.priority
+            : 'none';
+        const newTask: Task = {
+          id,
+          projectId: item.projectId || '',
+          folderId: null,
+          taskListId: defaultWidgetList?.id || 'list-main-product',
+          title,
+          description: item.description || '',
+          completed: false,
+          dueDate: item.dueDate || undefined,
+          dueTime: item.dueTime || undefined,
+          priority,
+          reminderMinutesBefore: null,
+          recurrence: { frequency: 'none' },
+          tagIds: [],
+          attachmentFileIds: [],
+          syncToGoogleCalendar: false,
+          sourceType: 'user',
+          isDeleted: false,
+          createdAt,
+          updatedAt: createdAt,
+          fieldUpdatedAt: { title: createdAt, completed: createdAt, priority: createdAt },
+        };
+        addedTasks.unshift(newTask);
+        queueSyncMutation('tasks', newTask.id, 'upsert', newTask);
+        changed = true;
+      }
+
+      const idSet = new Set(completedIds);
+      const combinedTasks = addedTasks.length > 0 ? [...addedTasks, ...prev.tasks] : prev.tasks;
+      const nextTasks =
+        idSet.size > 0
+          ? combinedTasks.map((task) => {
+              if (!idSet.has(task.id) || task.completed) return task;
+              changed = true;
+              const updated = {
+                ...task,
+                completed: true,
+                completedAt: nowIso,
+                updatedAt: nowIso,
+              };
+              queueSyncMutation('tasks', task.id, 'upsert', updated);
+              return updated;
+            })
+          : combinedTasks;
+
+      return changed
+        ? { next: { ...prev, tasks: nextTasks }, changed: true }
+        : { next: prev, changed: false };
+    };
+
+    const clearNativeWidgetQueues = async (hasPending: boolean, hasCompleted: boolean) => {
+      if (!Capacitor.isNativePlatform()) return;
+      try {
+        if (hasPending) {
+          await Preferences.remove({ key: 'memoryhub_widget_pending_tasks' });
+        }
+        if (hasCompleted) {
+          await Preferences.remove({ key: 'memoryhub_widget_completed_ids' });
+        }
+      } catch {
+        // Ignore preference cleanup error
+      }
+    };
+
+    const syncWidgetChangesIntoLiveState = async () => {
+      const { pendingTasks, completedIds } = await readNativeWidgetQueues();
+      if (pendingTasks.length === 0 && completedIds.length === 0) return;
+      setState((prev) => applyNativeWidgetQueuesToState(prev, pendingTasks, completedIds).next);
+      await clearNativeWidgetQueues(pendingTasks.length > 0, completedIds.length > 0);
+    };
+
+    loadWorkspaceFromLocalDb().then(async (loaded) => {
+      const { pendingTasks, completedIds } = await readNativeWidgetQueues();
       if (!mounted) return;
-      setState(loaded);
+      const { next } = applyNativeWidgetQueuesToState(loaded, pendingTasks, completedIds);
+      setState(next);
       setIsLoaded(true);
+      await clearNativeWidgetQueues(pendingTasks.length > 0, completedIds.length > 0);
 
       const params = new URLSearchParams(window.location.search);
       const mode = params.get('mode');
@@ -614,43 +898,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     });
 
-    // Reconcile any tasks checked off directly in the native Android home-screen widget
-    const syncWidgetCompletedTasks = async () => {
-      if (!Capacitor.isNativePlatform()) return;
-      try {
-        const { value } = await Preferences.get({ key: 'memoryhub_widget_completed_ids' });
-        if (!value) return;
-        const ids = JSON.parse(value) as string[];
-        if (!Array.isArray(ids) || ids.length === 0) return;
-        const idSet = new Set(ids);
-        const nowIso = new Date().toISOString();
-        setState((prev) => {
-          let changed = false;
-          const nextTasks = prev.tasks.map((task) => {
-            if (!idSet.has(task.id) || task.completed) return task;
-            changed = true;
-            const updated = {
-              ...task,
-              completed: true,
-              completedAt: nowIso,
-              updatedAt: nowIso,
-            };
-            queueSyncMutation('tasks', task.id, 'upsert', updated);
-            return updated;
-          });
-          return changed ? { ...prev, tasks: nextTasks } : prev;
-        });
-        await Preferences.remove({ key: 'memoryhub_widget_completed_ids' });
-      } catch {
-        // Ignore malformed preference
-      }
-    };
-
-    void syncWidgetCompletedTasks();
     let widgetSyncHandle: { remove: () => Promise<void> } | null = null;
     if (Capacitor.isNativePlatform()) {
       CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-        if (isActive) void syncWidgetCompletedTasks();
+        if (isActive) void syncWidgetChangesIntoLiveState();
       })
         .then((h) => {
           widgetSyncHandle = h;
@@ -694,9 +945,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [state.settings.language, state.settings.theme]);
 
+  const isFirestoreSyncActive = (fbConfig?: AppSettings['firebaseConfig']) =>
+    Boolean(
+      fbConfig &&
+        fbConfig.projectId?.trim() &&
+        fbConfig.apiKey?.trim() &&
+        (fbConfig.enabled || fbConfig.connected)
+    );
+
+  const flushPendingCloudMutationsRef = useRef<
+    (overrideConfig?: AppSettings['firebaseConfig']) => Promise<{ success: boolean; writesCount: number }>
+  >(async () => ({ success: true, writesCount: 0 }));
+
   // Debounced Local Persistence + Firestore Spark Free-Tier Batch Sync (Section 6.4)
   const queueSyncMutation = useCallback(
-    (collection: string, docId: string, operation: 'upsert' | 'delete', payload: unknown) => {
+    (
+      collection: string,
+      docId: string,
+      operation: 'upsert' | 'delete',
+      payload: unknown,
+      options?: { immediate?: boolean }
+    ) => {
       pendingMutationsRef.current.push({
         collection,
         docId,
@@ -704,9 +973,102 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         payload,
         timestamp: new Date().toISOString(),
       });
+
+      const delayMs = options?.immediate ? 250 : 1200;
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        void flushPendingCloudMutationsRef.current();
+      }, delayMs);
     },
     []
   );
+
+  const flushPendingCloudMutations = useCallback(
+    async (overrideConfig?: AppSettings['firebaseConfig']) => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (pendingMutationsRef.current.length === 0) {
+        return { success: true, writesCount: 0 };
+      }
+      if (isFlushingCloudRef.current) {
+        // Another flush is already in flight; schedule a quick follow-up so newly queued items flush right after
+        debounceTimerRef.current = window.setTimeout(() => {
+          debounceTimerRef.current = null;
+          void flushPendingCloudMutationsRef.current(overrideConfig);
+        }, 300);
+        return { success: true, writesCount: 0 };
+      }
+
+      isFlushingCloudRef.current = true;
+      const batch = [...pendingMutationsRef.current];
+      pendingMutationsRef.current = [];
+
+      const dedupedCount = new Set(batch.map((b) => `${b.collection}:${b.docId}`)).size;
+      const fbConfig = overrideConfig || stateRef.current.settings.firebaseConfig;
+      let pushSucceeded = false;
+
+      try {
+        if (isFirestoreSyncActive(fbConfig)) {
+          const res = await pushBatchMutationsToFirestore(fbConfig, batch);
+          if (res.success) {
+            pushSucceeded = true;
+          } else {
+            // Fallback to REST backend
+            try {
+              const backend = new FirestoreRestSyncBackend(fbConfig.projectId, fbConfig.apiKey);
+              const restRes = await backend.pushBatchedMutations(batch);
+              pushSucceeded = restRes.writesCount > 0;
+            } catch {
+              pushSucceeded = false;
+            }
+          }
+
+          if (!pushSucceeded) {
+            // Keep failed mutations queued so they retry on next sync or reconnect
+            pendingMutationsRef.current = [...batch, ...pendingMutationsRef.current];
+          }
+        }
+      } finally {
+        isFlushingCloudRef.current = false;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        usageStats: {
+          ...prev.usageStats,
+          writesToday: pushSucceeded
+            ? prev.usageStats.writesToday + Math.max(1, dedupedCount)
+            : prev.usageStats.writesToday,
+          pendingBatchWrites: pendingMutationsRef.current.length,
+          lastSyncedAt: pushSucceeded ? new Date().toISOString() : prev.usageStats.lastSyncedAt,
+          syncState: !navigator.onLine
+            ? 'offline'
+            : isFirestoreSyncActive(fbConfig)
+            ? pushSucceeded
+              ? 'synced'
+              : 'offline'
+            : prev.usageStats.syncState,
+        },
+      }));
+
+      // If more mutations were queued while this batch was in flight, flush them right away
+      if (pushSucceeded && pendingMutationsRef.current.length > 0 && !debounceTimerRef.current) {
+        debounceTimerRef.current = window.setTimeout(() => {
+          debounceTimerRef.current = null;
+          void flushPendingCloudMutationsRef.current();
+        }, 250);
+      }
+
+      return { success: pushSucceeded, writesCount: pushSucceeded ? dedupedCount : 0 };
+    },
+    []
+  );
+  flushPendingCloudMutationsRef.current = flushPendingCloudMutations;
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -731,104 +1093,287 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
       });
     }, 600);
-
-    // Debounce cloud sync writes by 5 seconds (Section 6.4: no write per keystroke)
-    if (debounceTimerRef.current) {
-      window.clearTimeout(debounceTimerRef.current);
-    }
-
-    if (pendingMutationsRef.current.length > 0) {
-      debounceTimerRef.current = window.setTimeout(async () => {
-        const batch = [...pendingMutationsRef.current];
-        pendingMutationsRef.current = [];
-
-        const dedupedCount = new Set(batch.map((b) => `${b.collection}:${b.docId}`)).size;
-        const fbConfig = stateRef.current.settings.firebaseConfig;
-        let pushSucceeded = false;
-
-        if (fbConfig.enabled && fbConfig.projectId && fbConfig.apiKey) {
-          const res = await pushBatchMutationsToFirestore(fbConfig, batch);
-          if (res.success) {
-            pushSucceeded = true;
-          } else {
-            // Fallback to REST backend
-            try {
-              const backend = new FirestoreRestSyncBackend(fbConfig.projectId, fbConfig.apiKey);
-              const restRes = await backend.pushBatchedMutations(batch);
-              pushSucceeded = restRes.writesCount > 0;
-            } catch {
-              pushSucceeded = false;
-            }
-          }
-        }
-
-        setState((prev) => ({
-          ...prev,
-          usageStats: {
-            ...prev.usageStats,
-            writesToday: pushSucceeded
-              ? prev.usageStats.writesToday + Math.max(1, dedupedCount)
-              : prev.usageStats.writesToday,
-            pendingBatchWrites: 0,
-            lastSyncedAt: pushSucceeded ? new Date().toISOString() : prev.usageStats.lastSyncedAt,
-            syncState: !navigator.onLine
-              ? 'offline'
-              : fbConfig.enabled && fbConfig.projectId && fbConfig.apiKey
-              ? pushSucceeded
-                ? 'synced'
-                : 'offline'
-              : prev.usageStats.syncState,
-          },
-        }));
-      }, 5000);
-    }
   }, [state, isLoaded]);
 
-  // Flush pending local IndexedDB save immediately on tab close or backgrounding
+  // Flush pending local IndexedDB save & queued Firestore mutations immediately on close, backgrounding, or reconnect
   useEffect(() => {
     if (!isLoaded) return;
-    const flushLocalSave = () => {
+    const flushLocalAndCloud = () => {
       if (localSaveTimerRef.current) {
         window.clearTimeout(localSaveTimerRef.current);
         localSaveTimerRef.current = null;
         void saveWorkspaceToLocalDb(stateRef.current);
       }
+      if (pendingMutationsRef.current.length > 0) {
+        void flushPendingCloudMutations();
+      }
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flushLocalSave();
+      if (document.visibilityState === 'hidden') {
+        flushLocalAndCloud();
+      } else if (document.visibilityState === 'visible' && pendingMutationsRef.current.length > 0) {
+        void flushPendingCloudMutations();
+      }
     };
-    window.addEventListener('beforeunload', flushLocalSave);
-    window.addEventListener('pagehide', flushLocalSave);
+    const onOnline = () => {
+      if (pendingMutationsRef.current.length > 0) {
+        void flushPendingCloudMutations();
+      }
+    };
+    window.addEventListener('beforeunload', flushLocalAndCloud);
+    window.addEventListener('pagehide', flushLocalAndCloud);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.removeEventListener('beforeunload', flushLocalSave);
-      window.removeEventListener('pagehide', flushLocalSave);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [isLoaded]);
 
-  // Initial cloud pull on startup when Firestore sync is already enabled & connected
-  useEffect(() => {
-    if (!isLoaded || didInitialCloudPullRef.current) return;
-    const fbConfig = state.settings.firebaseConfig;
-    if (!fbConfig.enabled || !fbConfig.connected || !fbConfig.projectId || !fbConfig.apiKey) {
-      return;
+    let capHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (!isActive) {
+          flushLocalAndCloud();
+        } else if (pendingMutationsRef.current.length > 0) {
+          void flushPendingCloudMutations();
+        }
+      })
+        .then((h) => {
+          capHandle = h;
+        })
+        .catch(() => {});
     }
-    didInitialCloudPullRef.current = true;
-    pullAllWorkspaceFromFirestore(fbConfig).then((res) => {
-      if (res.success && res.data) {
-        setState((prev) => ({
-          ...mergeWorkspaceWithRemote(prev, res.data!),
+
+    return () => {
+      window.removeEventListener('beforeunload', flushLocalAndCloud);
+      window.removeEventListener('pagehide', flushLocalAndCloud);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      capHandle?.remove().catch(() => {});
+    };
+  }, [isLoaded, flushPendingCloudMutations]);
+
+  // Real-time bidirectional Firestore sync listener across devices (onSnapshot)
+  useEffect(() => {
+    if (!isLoaded) return;
+    const fbConfig = state.settings.firebaseConfig;
+    if (!isFirestoreSyncActive(fbConfig)) return;
+
+    const SYNC_COLLECTIONS = [
+      'projects',
+      'subfolders',
+      'tasks',
+      'pages',
+      'files',
+      'canvases',
+      'meetings',
+      'routines',
+      'routine_claims',
+      'routine_logs',
+      'edit_proposals',
+      'agent_memories',
+      'conversations',
+      'speaker_profiles',
+    ] as const;
+
+    type SyncColName = (typeof SYNC_COLLECTIONS)[number];
+    const upsertsByCol = new Map<SyncColName, Map<string, any>>();
+    const removalsByCol = new Map<SyncColName, Set<string>>();
+    let bufferedReads = 0;
+    let flushTimer: number | null = null;
+
+    const applyBufferedRemoteChanges = () => {
+      flushTimer = null;
+      if (upsertsByCol.size === 0 && removalsByCol.size === 0) return;
+
+      const patch: Partial<WorkspaceState> = {};
+      const dummyProj = LEGACY_SEED_PLACEHOLDER_IDS.projects;
+      const dummyFolder = LEGACY_SEED_PLACEHOLDER_IDS.subfolders;
+
+      const takeDocs = (col: SyncColName) => {
+        const m = upsertsByCol.get(col);
+        return m ? Array.from(m.values()) : [];
+      };
+
+      const projDocs = takeDocs('projects');
+      if (projDocs.length > 0) {
+        patch.projects = (projDocs as Project[]).filter((p) => !dummyProj.has(p.id));
+      }
+      const subDocs = takeDocs('subfolders');
+      if (subDocs.length > 0) {
+        patch.subfolders = (subDocs as Subfolder[]).filter(
+          (f) => !dummyFolder.has(f.id) && !dummyProj.has(f.projectId)
+        );
+      }
+      const taskDocs = takeDocs('tasks');
+      if (taskDocs.length > 0) {
+        patch.tasks = (taskDocs as Task[]).filter(
+          (t) => !LEGACY_SEED_PLACEHOLDER_IDS.tasks.has(t.id)
+        );
+      }
+      const pageDocs = takeDocs('pages');
+      if (pageDocs.length > 0) {
+        patch.pages = (pageDocs as PageDocument[]).filter(
+          (p) => !LEGACY_SEED_PLACEHOLDER_IDS.pages.has(p.id)
+        );
+      }
+      const fileDocs = takeDocs('files');
+      if (fileDocs.length > 0) {
+        patch.files = (fileDocs as WorkspaceFile[]).filter(
+          (f) => !LEGACY_SEED_PLACEHOLDER_IDS.files.has(f.id)
+        );
+      }
+      const canvasDocs = takeDocs('canvases');
+      if (canvasDocs.length > 0) {
+        patch.canvases = (canvasDocs as CanvasBoard[]).filter(
+          (c) => !LEGACY_SEED_PLACEHOLDER_IDS.canvases.has(c.id)
+        );
+      }
+      const meetingDocs = takeDocs('meetings');
+      if (meetingDocs.length > 0) {
+        patch.meetings = (meetingDocs as MeetingNote[]).filter(
+          (m) => !LEGACY_SEED_PLACEHOLDER_IDS.meetings.has(m.id)
+        );
+      }
+      const routineDocs = takeDocs('routines');
+      if (routineDocs.length > 0) {
+        patch.routines = (routineDocs as Routine[]).filter(
+          (r) => !LEGACY_SEED_PLACEHOLDER_IDS.routines.has(r.id)
+        );
+      }
+      const claimDocs = takeDocs('routine_claims');
+      if (claimDocs.length > 0) {
+        patch.routineClaims = claimDocs as RoutineClaim[];
+      }
+      const logDocs = takeDocs('routine_logs');
+      if (logDocs.length > 0) {
+        patch.routineLogs = (logDocs as RoutineRunLog[]).filter(
+          (l) => !LEGACY_SEED_PLACEHOLDER_IDS.routineLogs.has(l.id)
+        );
+      }
+      const propDocs = takeDocs('edit_proposals');
+      if (propDocs.length > 0) {
+        patch.editProposals = (propDocs as AgentEditProposal[]).filter(
+          (p) => !LEGACY_SEED_PLACEHOLDER_IDS.editProposals.has(p.id)
+        );
+      }
+      const memDocs = takeDocs('agent_memories');
+      if (memDocs.length > 0) {
+        patch.agentMemories = memDocs as AgentMemoryItem[];
+      }
+      const convDocs = takeDocs('conversations');
+      if (convDocs.length > 0) {
+        patch.conversations = (convDocs as AgentConversation[]).filter(
+          (c) => c && typeof c.id === 'string'
+        );
+      }
+      const profileDocs = takeDocs('speaker_profiles');
+      if (profileDocs.length > 0) {
+        patch.speakerProfiles = (profileDocs as SpeakerVoiceProfile[]).filter(
+          (p) => p && typeof p.id === 'string' && typeof p.name === 'string'
+        );
+      }
+
+      const removalsSnapshot = new Map<SyncColName, Set<string>>();
+      removalsByCol.forEach((set, col) => {
+        if (set.size > 0) removalsSnapshot.set(col, new Set(set));
+      });
+      const readsToAdd = bufferedReads;
+
+      upsertsByCol.clear();
+      removalsByCol.clear();
+      bufferedReads = 0;
+
+      const pendingUpsertKeys = new Set(
+        pendingMutationsRef.current
+          .filter((m) => m.operation === 'upsert')
+          .map((m) => `${m.collection}:${m.docId}`)
+      );
+
+      setState((prev) => {
+        let next = mergeWorkspaceWithRemote(prev, patch);
+
+        const removeIds = <T extends { id: string }>(arr: T[], col: SyncColName): T[] => {
+          const remSet = removalsSnapshot.get(col);
+          if (!remSet || remSet.size === 0) return arr;
+          return arr.filter((item) => !remSet.has(item.id) || pendingUpsertKeys.has(`${col}:${item.id}`));
+        };
+
+        if (removalsSnapshot.size > 0) {
+          next = {
+            ...next,
+            projects: removeIds(next.projects, 'projects'),
+            subfolders: removeIds(next.subfolders, 'subfolders'),
+            tasks: removeIds(next.tasks, 'tasks'),
+            pages: removeIds(next.pages, 'pages'),
+            files: removeIds(next.files, 'files'),
+            canvases: removeIds(next.canvases, 'canvases'),
+            meetings: removeIds(next.meetings, 'meetings'),
+            routines: removeIds(next.routines, 'routines'),
+            routineLogs: removeIds(next.routineLogs, 'routine_logs'),
+            editProposals: removeIds(next.editProposals, 'edit_proposals'),
+            agentMemories: removeIds(next.agentMemories || [], 'agent_memories'),
+            conversations: removeIds(next.conversations || [], 'conversations'),
+            speakerProfiles: removeIds(next.speakerProfiles || [], 'speaker_profiles'),
+          };
+        }
+
+        return {
+          ...next,
           usageStats: {
-            ...prev.usageStats,
-            readsToday: prev.usageStats.readsToday + res.readsCount,
+            ...next.usageStats,
+            readsToday: next.usageStats.readsToday + readsToAdd,
             lastSyncedAt: new Date().toISOString(),
             syncState: 'synced',
           },
-        }));
+        };
+      });
+    };
+
+    const scheduleApply = () => {
+      if (flushTimer) window.clearTimeout(flushTimer);
+      flushTimer = window.setTimeout(applyBufferedRemoteChanges, 150);
+    };
+
+    const unsubscribers: Array<() => void> = [];
+    for (const colName of SYNC_COLLECTIONS) {
+      const unsub = subscribeToFirestoreSync(
+        fbConfig,
+        colName,
+        (docId, data, changeType) => {
+          bufferedReads += 1;
+          if (changeType === 'removed') {
+            upsertsByCol.get(colName)?.delete(docId);
+            if (!removalsByCol.has(colName)) removalsByCol.set(colName, new Set());
+            removalsByCol.get(colName)!.add(docId);
+          } else if (data && typeof data === 'object') {
+            removalsByCol.get(colName)?.delete(docId);
+            if (!upsertsByCol.has(colName)) upsertsByCol.set(colName, new Map());
+            const withId = colName === 'routine_claims' ? data : { ...data, id: data.id || docId };
+            upsertsByCol.get(colName)!.set(docId, withId);
+          }
+          scheduleApply();
+        },
+        (err) => {
+          console.warn(`Firestore live listener error on "${colName}":`, err?.message || err);
+        }
+      );
+      if (unsub) unsubscribers.push(unsub);
+    }
+
+    return () => {
+      if (flushTimer) window.clearTimeout(flushTimer);
+      for (const unsub of unsubscribers) {
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup error
+        }
       }
-    });
-  }, [isLoaded, state.settings.firebaseConfig]);
+    };
+  }, [
+    isLoaded,
+    state.settings.firebaseConfig.projectId,
+    state.settings.firebaseConfig.apiKey,
+    state.settings.firebaseConfig.enabled,
+    state.settings.firebaseConfig.connected,
+  ]);
 
   // Global keyboard shortcuts inside the window as well (`Ctrl+Shift+Space` -> Quick Task, `Ctrl+Shift+A` -> AI Agent, `Ctrl+K` -> Search)
   useEffect(() => {
@@ -848,44 +1393,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // FR-6.5: Automatically transcribe offline-queued meetings when internet connection returns
+  // FR-6.5: Automatically transcribe offline-queued meetings with Gemini Native Audio when internet returns
   useEffect(() => {
     const processOfflineMeetings = async () => {
       if (!navigator.onLine) return;
-      const queued = state.meetings.filter(
-        (m) => !m.isDeleted && m.transcriptionStatus === 'queued_offline'
+      const queued = stateRef.current.meetings.filter(
+        (m) => !m.isDeleted && m.transcriptionStatus === 'queued_offline' && Boolean(m.audioDataUrl)
       );
       for (const m of queued) {
-        const result = await transcribeAndSummarizeMeetingAudio(
-          m.audioDataUrl,
-          m.audioMimeType || 'audio/webm',
-          m.userLiveNotes,
-          m.title,
-          state.settings
-        );
-        setState((prev) => ({
-          ...prev,
-          meetings: prev.meetings.map((item) =>
-            item.id === m.id
-              ? {
-                  ...item,
-                  transcriptionStatus: 'completed',
-                  speakerLabels: result.speakerLabels,
-                  segments: result.segments,
-                  summary: result.summary,
-                  keyPoints: result.keyPoints,
-                  decisions: result.decisions,
-                  taskSuggestions: result.taskSuggestions,
-                  updatedAt: new Date().toISOString(),
-                }
-              : item
-          ),
-        }));
+        await retranscribeMeetingRef.current(m.id);
       }
     };
     window.addEventListener('online', processOfflineMeetings);
     return () => window.removeEventListener('online', processOfflineMeetings);
-  }, [state.meetings, state.settings]);
+  }, []);
 
   // FR-2.4: Task Reminder Local Notification Checker (Windows & Android)
   useEffect(() => {
@@ -968,12 +1489,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const updateProject = useCallback(
     (id: string, patch: Partial<Project>) => {
       const now = new Date().toISOString();
-      queueSyncMutation('projects', id, 'upsert', patch);
       setState((prev) => ({
         ...prev,
-        projects: prev.projects.map((p) =>
-          p.id === id ? { ...p, ...patch, updatedAt: now } : p
-        ),
+        projects: prev.projects.map((p) => {
+          if (p.id !== id) return p;
+          const updated = { ...p, ...patch, updatedAt: now };
+          queueSyncMutation('projects', id, 'upsert', updated);
+          return updated;
+        }),
       }));
     },
     [queueSyncMutation]
@@ -1016,15 +1539,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               isDeleted: true,
               deletedAt: now,
               ...(item.updatedAt !== undefined ? { updatedAt: now } : {}),
+              ...(collectionName === 'tasks'
+                ? {
+                    fieldUpdatedAt: {
+                      ...((item as unknown as Task).fieldUpdatedAt || {}),
+                      isDeleted: now,
+                      deletedAt: now,
+                    },
+                  }
+                : {}),
             };
-            queueSyncMutation(collectionName, item.id, 'upsert', deletedItem);
+            queueSyncMutation(collectionName, item.id, 'upsert', deletedItem, { immediate: true });
             return deletedItem;
           });
 
         const nextProjects = prev.projects.map((p) => {
           if (p.id !== id) return p;
           const deletedProj = { ...p, isDeleted: true, deletedAt: now, updatedAt: now };
-          queueSyncMutation('projects', id, 'upsert', deletedProj);
+          queueSyncMutation('projects', id, 'upsert', deletedProj, { immediate: true });
           return deletedProj;
         });
 
@@ -1073,12 +1605,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteSubfolderToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('subfolders', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        subfolders: prev.subfolders.map((f) =>
-          f.id === id ? { ...f, isDeleted: true, deletedAt: now, updatedAt: now } : f
-        ),
+        subfolders: prev.subfolders.map((f) => {
+          if (f.id !== id) return f;
+          const deleted = { ...f, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('subfolders', id, 'upsert', deleted, { immediate: true });
+          return deleted;
+        }),
       }));
       if (selectedFolderId === id) setSelectedFolderId(null);
     },
@@ -1094,66 +1628,81 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       targetFolderId: string | null
     ) => {
       const now = new Date().toISOString();
-      queueSyncMutation(itemType, itemId, 'upsert', { targetProjectId, targetFolderId });
       setState((prev) => {
         if (itemType === 'task') {
           return {
             ...prev,
-            tasks: prev.tasks.map((t) =>
-              t.id === itemId
-                ? { ...t, projectId: targetProjectId, folderId: null, updatedAt: now }
-                : t
-            ),
+            tasks: prev.tasks.map((t) => {
+              if (t.id !== itemId) return t;
+              const updated: Task = {
+                ...t,
+                projectId: targetProjectId,
+                folderId: null,
+                updatedAt: now,
+                fieldUpdatedAt: {
+                  ...(t.fieldUpdatedAt || {}),
+                  projectId: now,
+                  folderId: now,
+                },
+              };
+              queueSyncMutation('tasks', itemId, 'upsert', updated);
+              return updated;
+            }),
           };
         }
         if (itemType === 'page') {
           return {
             ...prev,
-            pages: prev.pages.map((p) =>
-              p.id === itemId
-                ? { ...p, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now }
-                : p
-            ),
+            pages: prev.pages.map((p) => {
+              if (p.id !== itemId) return p;
+              const updated = { ...p, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now };
+              queueSyncMutation('pages', itemId, 'upsert', updated);
+              return updated;
+            }),
           };
         }
         if (itemType === 'file') {
           return {
             ...prev,
-            files: prev.files.map((f) =>
-              f.id === itemId
-                ? { ...f, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now }
-                : f
-            ),
+            files: prev.files.map((f) => {
+              if (f.id !== itemId) return f;
+              const updated = { ...f, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now };
+              queueSyncMutation('files', itemId, 'upsert', { ...updated, dataUrl: undefined });
+              return updated;
+            }),
           };
         }
         if (itemType === 'canvas') {
           return {
             ...prev,
-            canvases: prev.canvases.map((c) =>
-              c.id === itemId
-                ? { ...c, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now }
-                : c
-            ),
+            canvases: prev.canvases.map((c) => {
+              if (c.id !== itemId) return c;
+              const updated = { ...c, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now };
+              queueSyncMutation('canvases', itemId, 'upsert', updated);
+              return updated;
+            }),
           };
         }
         if (itemType === 'meeting') {
           return {
             ...prev,
-            meetings: prev.meetings.map((m) =>
-              m.id === itemId
-                ? { ...m, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now }
-                : m
-            ),
+            meetings: prev.meetings.map((m) => {
+              if (m.id !== itemId) return m;
+              const updated = { ...m, projectId: targetProjectId, folderId: targetFolderId, updatedAt: now };
+              queueSyncMutation('meetings', itemId, 'upsert', { ...updated, audioDataUrl: undefined });
+              return updated;
+            }),
           };
         }
         if (itemType === 'subfolder') {
           return {
             ...prev,
-            subfolders: prev.subfolders.map((sf) =>
-              sf.id === itemId && targetFolderId !== itemId
-                ? { ...sf, projectId: targetProjectId, parentId: targetFolderId, updatedAt: now }
-                : sf
-            ),
+            subfolders: prev.subfolders.map((sf) => {
+              if (sf.id !== itemId || targetFolderId === itemId) return sf;
+              const updated = { ...sf, projectId: targetProjectId, parentId: targetFolderId, updatedAt: now };
+              queueSyncMutation('subfolders', itemId, 'upsert', updated);
+              return updated;
+            }),
           };
         }
         return prev;
@@ -1181,43 +1730,44 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           folderId: it.folderId,
           order: it.order,
         });
-        queueSyncMutation(it.itemType, it.itemId, 'upsert', {
-          folderId: it.folderId,
-          order: it.order,
-        });
       });
 
       setState((prev) => ({
         ...prev,
         pages: prev.pages.map((p) => {
           const hit = mapByTypeAndId.get(`page:${p.id}`);
-          return hit
-            ? { ...p, folderId: hit.folderId, order: hit.order, updatedAt: now }
-            : p;
+          if (!hit) return p;
+          const updated = { ...p, folderId: hit.folderId, order: hit.order, updatedAt: now };
+          queueSyncMutation('pages', p.id, 'upsert', updated);
+          return updated;
         }),
         canvases: prev.canvases.map((c) => {
           const hit = mapByTypeAndId.get(`canvas:${c.id}`);
-          return hit
-            ? { ...c, folderId: hit.folderId, order: hit.order, updatedAt: now }
-            : c;
+          if (!hit) return c;
+          const updated = { ...c, folderId: hit.folderId, order: hit.order, updatedAt: now };
+          queueSyncMutation('canvases', c.id, 'upsert', updated);
+          return updated;
         }),
         meetings: prev.meetings.map((m) => {
           const hit = mapByTypeAndId.get(`meeting:${m.id}`);
-          return hit
-            ? { ...m, folderId: hit.folderId, order: hit.order, updatedAt: now }
-            : m;
+          if (!hit) return m;
+          const updated = { ...m, folderId: hit.folderId, order: hit.order, updatedAt: now };
+          queueSyncMutation('meetings', m.id, 'upsert', { ...updated, audioDataUrl: undefined });
+          return updated;
         }),
         files: prev.files.map((f) => {
           const hit = mapByTypeAndId.get(`file:${f.id}`);
-          return hit
-            ? { ...f, folderId: hit.folderId, order: hit.order, updatedAt: now }
-            : f;
+          if (!hit) return f;
+          const updated = { ...f, folderId: hit.folderId, order: hit.order, updatedAt: now };
+          queueSyncMutation('files', f.id, 'upsert', { ...updated, dataUrl: undefined });
+          return updated;
         }),
         subfolders: prev.subfolders.map((sf) => {
           const hit = mapByTypeAndId.get(`subfolder:${sf.id}`);
-          return hit && hit.folderId !== sf.id
-            ? { ...sf, parentId: hit.folderId, order: hit.order, updatedAt: now }
-            : sf;
+          if (!hit || hit.folderId === sf.id) return sf;
+          const updated = { ...sf, parentId: hit.folderId, order: hit.order, updatedAt: now };
+          queueSyncMutation('subfolders', sf.id, 'upsert', updated);
+          return updated;
         }),
       }));
     },
@@ -1290,7 +1840,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const updateTask = useCallback(
     (id: string, patch: Partial<Task>) => {
       const now = new Date().toISOString();
-      queueSyncMutation('tasks', id, 'upsert', patch);
       setState((prev) => ({
         ...prev,
         tasks: prev.tasks.map((t) => {
@@ -1299,7 +1848,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           Object.keys(patch).forEach((k) => {
             fieldTimes[k] = now;
           });
-          return { ...t, ...patch, updatedAt: now, fieldUpdatedAt: fieldTimes };
+          const updated: Task = { ...t, ...patch, updatedAt: now, fieldUpdatedAt: fieldTimes };
+          queueSyncMutation('tasks', id, 'upsert', updated);
+          return updated;
         }),
       }));
     },
@@ -1310,22 +1861,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const toggleTaskCompletion = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('tasks', id, 'upsert', { toggleComplete: true, timestamp: now });
 
       setState((prev) => {
         const target = prev.tasks.find((t) => t.id === id);
         if (!target) return prev;
         const becomingCompleted = !target.completed;
-        const nextTasks = prev.tasks.map((t) =>
-          t.id === id
-            ? {
-                ...t,
-                completed: becomingCompleted,
-                completedAt: becomingCompleted ? now : undefined,
-                updatedAt: now,
-              }
-            : t
-        );
+        const nextTasks = prev.tasks.map((t) => {
+          if (t.id !== id) return t;
+          const updated: Task = {
+            ...t,
+            completed: becomingCompleted,
+            completedAt: becomingCompleted ? now : undefined,
+            updatedAt: now,
+            fieldUpdatedAt: {
+              ...(t.fieldUpdatedAt || {}),
+              completed: now,
+              completedAt: now,
+            },
+          };
+          queueSyncMutation('tasks', id, 'upsert', updated, { immediate: true });
+          return updated;
+        });
 
         if (becomingCompleted && target.recurrence && target.recurrence.frequency !== 'none') {
           const nextDueDate = computeNextRecurrenceDate(target.dueDate, target.recurrence);
@@ -1338,7 +1894,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             reminderNotified: false,
             createdAt: now,
             updatedAt: now,
+            fieldUpdatedAt: { title: now, completed: now, dueDate: now },
           };
+          queueSyncMutation('tasks', nextOccurrence.id, 'upsert', nextOccurrence, { immediate: true });
           nextTasks.unshift(nextOccurrence);
         }
 
@@ -1362,12 +1920,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ev.googleEventId === targetTask.googleCalendarEventId)
       );
 
-      queueSyncMutation('tasks', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        tasks: prev.tasks.map((t) =>
-          t.id === id ? { ...t, isDeleted: true, deletedAt: now, updatedAt: now } : t
-        ),
+        tasks: prev.tasks.map((t) => {
+          if (t.id !== id) return t;
+          const deleted: Task = {
+            ...t,
+            isDeleted: true,
+            deletedAt: now,
+            updatedAt: now,
+            fieldUpdatedAt: {
+              ...(t.fieldUpdatedAt || {}),
+              isDeleted: now,
+              deletedAt: now,
+            },
+          };
+          queueSyncMutation('tasks', id, 'upsert', deleted, { immediate: true });
+          return deleted;
+        }),
         calendarEvents: prev.calendarEvents.filter(
           (ev) =>
             ev.linkedTaskId !== id &&
@@ -1388,16 +1958,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ? targetTask.googleCalendarEventId
           : undefined);
 
-      if (
-        realGcalId &&
-        state.settings.googleAccount.connected &&
-        state.settings.googleAccount.accessToken
-      ) {
-        deleteGoogleCalendarEvent({
-          accessToken: state.settings.googleAccount.accessToken,
-          googleEventId: realGcalId,
-          calendarId: linkedCalEvent?.calendarId || 'primary',
-        }).catch((err) => console.warn('Failed to delete linked Google Calendar event:', err));
+      if (realGcalId && stateRef.current.settings.googleAccount.connected) {
+        (async () => {
+          let token = await ensureFreshGoogleAccessTokenRef.current();
+          if (!token) token = await ensureFreshGoogleAccessTokenRef.current(true);
+          if (!token) return;
+          let gRes = await deleteGoogleCalendarEvent({
+            accessToken: token,
+            googleEventId: realGcalId,
+            calendarId: linkedCalEvent?.calendarId || 'primary',
+          });
+          if (!gRes.success && /401|unauth|expired|invalid/i.test(gRes.error || '')) {
+            const fresh = await ensureFreshGoogleAccessTokenRef.current(true);
+            if (fresh) {
+              gRes = await deleteGoogleCalendarEvent({
+                accessToken: fresh,
+                googleEventId: realGcalId,
+                calendarId: linkedCalEvent?.calendarId || 'primary',
+              });
+            }
+          }
+        })().catch((err) => console.warn('Failed to delete linked Google Calendar event:', err));
       }
     },
     [state.tasks, state.calendarEvents, state.settings.googleAccount, queueSyncMutation]
@@ -1633,12 +2214,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deletePageToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('pages', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        pages: prev.pages.map((p) =>
-          p.id === id ? { ...p, isDeleted: true, deletedAt: now, updatedAt: now } : p
-        ),
+        pages: prev.pages.map((p) => {
+          if (p.id !== id) return p;
+          const deleted = { ...p, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('pages', id, 'upsert', deleted, { immediate: true });
+          return deleted;
+        }),
       }));
     },
     [queueSyncMutation]
@@ -1870,12 +2453,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const now = new Date().toISOString();
       const targetFile = state.files.find((f) => f.id === id);
 
-      queueSyncMutation('files', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        files: prev.files.map((f) =>
-          f.id === id ? { ...f, isDeleted: true, deletedAt: now, updatedAt: now } : f
-        ),
+        files: prev.files.map((f) => {
+          if (f.id !== id) return f;
+          const deleted = { ...f, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('files', id, 'upsert', { ...deleted, dataUrl: undefined }, { immediate: true });
+          return deleted;
+        }),
       }));
 
       // Also move the file to Google Drive Trash so it disappears from /MemoryHub immediately
@@ -2004,18 +2589,229 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteCanvasToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('canvases', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        canvases: prev.canvases.map((c) =>
-          c.id === id ? { ...c, isDeleted: true, deletedAt: now, updatedAt: now } : c
-        ),
+        canvases: prev.canvases.map((c) => {
+          if (c.id !== id) return c;
+          const deleted = { ...c, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('canvases', id, 'upsert', deleted, { immediate: true });
+          return deleted;
+        }),
       }));
     },
     [queueSyncMutation]
   );
 
-  // FR-6.1 - FR-6.10: Create meeting note, handle offline queueing, transcribe & separate speakers
+  // Transcribe or re-transcribe a saved meeting using Gemini Native Audio
+  const retranscribeMeeting = useCallback(
+    async (meetingId: string): Promise<{ success: boolean; error?: string }> => {
+      const target = stateRef.current.meetings.find((m) => m.id === meetingId && !m.isDeleted);
+      if (!target) {
+        return { success: false, error: 'Meeting not found.' };
+      }
+      if (!target.audioDataUrl) {
+        return {
+          success: false,
+          error: 'No audio recording is attached to this meeting note.',
+        };
+      }
+      if (!navigator.onLine) {
+        const now = new Date().toISOString();
+        setState((prev) => ({
+          ...prev,
+          meetings: prev.meetings.map((m) =>
+            m.id === meetingId
+              ? {
+                  ...m,
+                  transcriptionStatus: 'queued_offline',
+                  transcriptionError: undefined,
+                  updatedAt: now,
+                }
+              : m
+          ),
+        }));
+        return {
+          success: false,
+          error: 'Offline — queued to transcribe automatically when internet returns.',
+        };
+      }
+
+      const startIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        meetings: prev.meetings.map((m) =>
+          m.id === meetingId
+            ? {
+                ...m,
+                transcriptionStatus: 'transcribing',
+                transcriptionError: undefined,
+                transcriptionProvider: 'gemini_audio',
+                updatedAt: startIso,
+              }
+            : m
+        ),
+      }));
+
+      try {
+        // Select up to 6 relevant saved speaker voice profiles for this project & hydrate any Drive-only clips
+        const candidateProfiles = selectVoiceProfilesForProject(
+          stateRef.current.speakerProfiles,
+          target.projectId,
+          6
+        );
+        const readyProfiles: SpeakerVoiceProfile[] = [];
+        for (const prof of candidateProfiles) {
+          if (prof.sampleAudioDataUrl) {
+            readyProfiles.push(prof);
+          } else if (
+            prof.driveFileId &&
+            stateRef.current.settings.googleAccount.connected
+          ) {
+            try {
+              const token = await ensureFreshGoogleAccessTokenRef.current();
+              if (token) {
+                const dl = await downloadFileFromDrive(token, prof.driveFileId);
+                const hydrated: SpeakerVoiceProfile = {
+                  ...prof,
+                  sampleAudioDataUrl: dl.dataUrl,
+                  sampleAudioMimeType: prof.sampleAudioMimeType || dl.mimeType,
+                };
+                readyProfiles.push(hydrated);
+                setState((prev) => ({
+                  ...prev,
+                  speakerProfiles: (prev.speakerProfiles || []).map((p) =>
+                    p.id === prof.id ? hydrated : p
+                  ),
+                }));
+              }
+            } catch {
+              // Skip if Drive download fails
+            }
+          }
+        }
+
+        // Collect previously used non-generic speaker names from other meetings in this project
+        const genericSpeakerRe = /^(speaker\s*\d+|me|דובר\s*\d+)$/i;
+        const knownSpeakerNames = Array.from(
+          new Set(
+            stateRef.current.meetings
+              .filter((m) => !m.isDeleted && m.projectId === target.projectId && m.id !== meetingId)
+              .flatMap((m) => Object.values(m.speakerLabels || {}))
+              .map((n) => n.trim())
+              .filter((n) => n && !genericSpeakerRe.test(n))
+          )
+        );
+
+        const result = await transcribeMeetingWithGemini({
+          audioDataUrl: target.audioDataUrl,
+          audioMimeType: target.audioMimeType || 'audio/webm',
+          durationSec: target.durationSec,
+          captureMode: target.captureMode,
+          title: target.title,
+          userLiveNotes: target.userLiveNotes,
+          bookmarks: target.bookmarks,
+          speakerProfiles: readyProfiles,
+          knownSpeakerNames,
+          settings: stateRef.current.settings,
+          onProgress: (progress) => {
+            setMeetingTranscriptionProgress((prev) => ({
+              ...prev,
+              [meetingId]: progress,
+            }));
+          },
+        });
+
+        const doneIso = new Date().toISOString();
+        const deleteAudioAfterSummary =
+          stateRef.current.settings.audioRetention === 'delete_after_summary';
+
+        setState((prev) => {
+          let syncedMeeting: MeetingNote | null = null;
+          const nextMeetings = prev.meetings.map((m) => {
+            if (m.id !== meetingId) return m;
+            const updated: MeetingNote = {
+              ...m,
+              transcriptionStatus: 'completed',
+              transcriptionError: undefined,
+              transcriptionProvider: 'gemini_audio',
+              speakerLabels: result.speakerLabels,
+              segments: result.segments,
+              summary: result.summary,
+              keyPoints: result.keyPoints,
+              decisions: result.decisions,
+              taskSuggestions: result.taskSuggestions,
+              audioDataUrl: deleteAudioAfterSummary ? undefined : m.audioDataUrl,
+              audioDeleted: deleteAudioAfterSummary ? true : m.audioDeleted,
+              updatedAt: doneIso,
+            };
+            syncedMeeting = updated;
+            return updated;
+          });
+
+          if (syncedMeeting) {
+            queueSyncMutation(
+              'meetings',
+              meetingId,
+              'upsert',
+              { ...(syncedMeeting as MeetingNote), audioDataUrl: undefined },
+              { immediate: true }
+            );
+          }
+
+          return {
+            ...prev,
+            meetings: nextMeetings,
+            aiTokenUsage: accumulateTokenUsageState(
+              prev.aiTokenUsage,
+              result.tokenUsage,
+              result.modelUsed
+            ),
+          };
+        });
+
+        setMeetingTranscriptionProgress((prev) => {
+          const next = { ...prev };
+          delete next[meetingId];
+          return next;
+        });
+
+        return { success: true };
+      } catch (err: any) {
+        const errMsg = err?.message || 'Gemini meeting transcription failed.';
+        const failIso = new Date().toISOString();
+        setState((prev) => ({
+          ...prev,
+          meetings: prev.meetings.map((m) => {
+            if (m.id !== meetingId) return m;
+            const failed: MeetingNote = {
+              ...m,
+              transcriptionStatus: 'error',
+              transcriptionError: errMsg,
+              updatedAt: failIso,
+            };
+            queueSyncMutation(
+              'meetings',
+              meetingId,
+              'upsert',
+              { ...failed, audioDataUrl: undefined },
+              { immediate: true }
+            );
+            return failed;
+          }),
+        }));
+        setMeetingTranscriptionProgress((prev) => {
+          const next = { ...prev };
+          delete next[meetingId];
+          return next;
+        });
+        return { success: false, error: errMsg };
+      }
+    },
+    [queueSyncMutation]
+  );
+  retranscribeMeetingRef.current = retranscribeMeeting;
+
+  // Create meeting note: save audio immediately (crash/offline safe), upload to Drive, & transcribe with Gemini Native Audio
   const createMeetingNote = useCallback(
     async (input: {
       projectId: string;
@@ -2024,46 +2820,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       captureMode: 'mic_only' | 'mic_and_system_audio';
       durationSec: number;
       userLiveNotes: string;
+      bookmarks?: MeetingBookmark[];
       audioDataUrl?: string;
       audioMimeType?: string;
-      liveSegments?: MeetingNote['segments'];
     }): Promise<MeetingNote> => {
       const now = new Date().toISOString();
       const isOnline = navigator.onLine;
       const meetingId = `meeting-${Date.now()}`;
+      const mimeType = input.audioMimeType || 'audio/webm';
+      const hasAudio = Boolean(input.audioDataUrl);
 
-      let speakerLabels: Record<string, string> = {
-        speaker_1: 'Speaker 1',
-        speaker_2: 'Speaker 2',
-      };
-      let segments: MeetingNote['segments'] = input.liveSegments || [];
-      let summary = '';
-      let keyPoints: string[] = [];
-      let decisions: string[] = [];
-      let taskSuggestions: MeetingNote['taskSuggestions'] = [];
-      let status: MeetingNote['transcriptionStatus'] = isOnline ? 'completed' : 'queued_offline';
-
-      if (isOnline) {
-        const result = await transcribeAndSummarizeMeetingAudio(
-          input.audioDataUrl,
-          input.audioMimeType || 'audio/webm',
-          input.userLiveNotes,
-          input.title,
-          state.settings,
-          input.liveSegments
-        );
-        speakerLabels = result.speakerLabels;
-        segments = result.segments;
-        summary = result.summary;
-        keyPoints = result.keyPoints;
-        decisions = result.decisions;
-        taskSuggestions = result.taskSuggestions;
-      } else {
-        summary =
-          'Recorded while offline. Audio is saved on this device and will be transcribed automatically when internet returns.';
-      }
-
-      const meeting: MeetingNote = {
+      const initialMeeting: MeetingNote = {
         id: meetingId,
         projectId: input.projectId,
         folderId: input.folderId,
@@ -2071,80 +2838,130 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         recordedAt: now,
         durationSec: input.durationSec,
         captureMode: input.captureMode,
-        transcriptionStatus: status,
-        transcriptionProvider: state.settings.transcriptionProvider,
-        speakerLabels,
-        segments,
+        transcriptionStatus: !hasAudio
+          ? 'completed'
+          : isOnline
+          ? 'transcribing'
+          : 'queued_offline',
+        transcriptionProvider: 'gemini_audio',
+        speakerLabels:
+          input.captureMode === 'mic_and_system_audio'
+            ? { speaker_me: 'Me', speaker_1: 'Speaker 1' }
+            : { speaker_1: 'Speaker 1' },
+        segments: [],
+        bookmarks: input.bookmarks || [],
         userLiveNotes: input.userLiveNotes,
-        summary,
-        keyPoints,
-        decisions,
-        taskSuggestions,
+        summary: !hasAudio
+          ? input.userLiveNotes.trim() || 'Meeting note saved.'
+          : isOnline
+          ? 'Transcribing recording with Gemini Native Audio...'
+          : 'Recorded while offline. Audio is saved on this device and will transcribe automatically when internet returns.',
+        keyPoints: [],
+        decisions: [],
+        taskSuggestions: [],
         audioDataUrl: input.audioDataUrl,
-        audioMimeType: input.audioMimeType,
-        audioDeleted: state.settings.audioRetention === 'delete_after_summary',
-        driveAudioFileId: `drive-audio-${meetingId}`,
+        audioMimeType: mimeType,
+        audioDeleted: !hasAudio,
         isDeleted: false,
         createdAt: now,
         updatedAt: now,
       };
 
-      queueSyncMutation('meetings', meeting.id, 'upsert', { ...meeting, audioDataUrl: undefined });
+      // Save immediately to state & ref so audio is never lost even if transcription fails
+      stateRef.current = {
+        ...stateRef.current,
+        meetings: [initialMeeting, ...stateRef.current.meetings],
+      };
       setState((prev) => ({
         ...prev,
-        meetings: [meeting, ...prev.meetings],
+        meetings: [initialMeeting, ...prev.meetings],
       }));
-      setSelectedMeetingId(meeting.id);
+      queueSyncMutation(
+        'meetings',
+        meetingId,
+        'upsert',
+        { ...initialMeeting, audioDataUrl: undefined },
+        { immediate: true }
+      );
+      setSelectedMeetingId(meetingId);
 
-      // FR-6.6: Upload meeting audio to Google Drive in the background when connected
-      if (
-        input.audioDataUrl &&
-        state.settings.googleAccount.connected &&
-        state.settings.googleAccount.accessToken
-      ) {
+      // Upload meeting audio to Google Drive in the background using a fresh OAuth token
+      if (input.audioDataUrl && stateRef.current.settings.googleAccount.connected) {
         (async () => {
           try {
+            const token = await ensureFreshGoogleAccessTokenRef.current();
+            if (!token) return;
             const folderId =
-              state.settings.googleAccount.driveFolderId ||
+              stateRef.current.settings.googleAccount.driveFolderId ||
               (await getOrCreateDriveFolder(
-                state.settings.googleAccount.accessToken,
-                state.settings.googleAccount.driveFolderName || 'MemoryHub'
+                token,
+                stateRef.current.settings.googleAccount.driveFolderName || 'MemoryHub'
               ));
+            const ext = mimeType.includes('mp4') || mimeType.includes('m4a')
+              ? 'm4a'
+              : mimeType.includes('wav')
+              ? 'wav'
+              : mimeType.includes('mpeg') || mimeType.includes('mp3')
+              ? 'mp3'
+              : 'webm';
             const upRes = await uploadFileToDrive({
-              accessToken: state.settings.googleAccount.accessToken,
+              accessToken: token,
               folderId,
-              fileName: `meeting-${meetingId}-audio.webm`,
-              mimeType: input.audioMimeType || 'audio/webm',
+              fileName: `meeting-${meetingId}-audio.${ext}`,
+              mimeType,
               blobOrDataUrl: input.audioDataUrl!,
             });
             if (upRes.success && upRes.driveFileId) {
+              const syncedIso = new Date().toISOString();
               setState((prev) => ({
                 ...prev,
-                meetings: prev.meetings.map((m) =>
-                  m.id === meetingId ? { ...m, driveAudioFileId: upRes.driveFileId } : m
-                ),
+                meetings: prev.meetings.map((m) => {
+                  if (m.id !== meetingId) return m;
+                  const updated = { ...m, driveAudioFileId: upRes.driveFileId, updatedAt: syncedIso };
+                  queueSyncMutation(
+                    'meetings',
+                    meetingId,
+                    'upsert',
+                    { ...updated, audioDataUrl: undefined },
+                    { immediate: true }
+                  );
+                  return updated;
+                }),
               }));
             }
           } catch {
-            // Keep local audio
+            // Keep local audio safely cached
           }
         })();
       }
 
-      return meeting;
+      // Run Gemini Native Audio transcription when online
+      if (hasAudio && isOnline) {
+        void retranscribeMeeting(meetingId);
+      }
+
+      return initialMeeting;
     },
-    [state.settings, queueSyncMutation]
+    [queueSyncMutation, retranscribeMeeting]
   );
 
   const updateMeetingNote = useCallback(
     (id: string, patch: Partial<MeetingNote>) => {
       const now = new Date().toISOString();
-      queueSyncMutation('meetings', id, 'upsert', patch);
       setState((prev) => ({
         ...prev,
-        meetings: prev.meetings.map((m) =>
-          m.id === id ? { ...m, ...patch, updatedAt: now } : m
-        ),
+        meetings: prev.meetings.map((m) => {
+          if (m.id !== id) return m;
+          const updated = { ...m, ...patch, updatedAt: now };
+          queueSyncMutation(
+            'meetings',
+            id,
+            'upsert',
+            { ...updated, audioDataUrl: undefined },
+            { immediate: true }
+          );
+          return updated;
+        }),
       }));
     },
     [queueSyncMutation]
@@ -2158,41 +2975,58 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const now = new Date().toISOString();
       setState((prev) => ({
         ...prev,
-        meetings: prev.meetings.map((m) =>
-          m.id === meetingId
-            ? {
-                ...m,
-                speakerLabels: {
-                  ...m.speakerLabels,
-                  [speakerId]: trimmed,
-                },
-                updatedAt: now,
-              }
-            : m
-        ),
+        meetings: prev.meetings.map((m) => {
+          if (m.id !== meetingId) return m;
+          const updated: MeetingNote = {
+            ...m,
+            speakerLabels: {
+              ...m.speakerLabels,
+              [speakerId]: trimmed,
+            },
+            updatedAt: now,
+          };
+          queueSyncMutation(
+            'meetings',
+            meetingId,
+            'upsert',
+            { ...updated, audioDataUrl: undefined },
+            { immediate: true }
+          );
+          return updated;
+        }),
       }));
     },
-    []
+    [queueSyncMutation]
   );
 
   // FR-6.6: Delete original audio while keeping the transcript intact
-  const deleteMeetingOriginalAudio = useCallback((meetingId: string) => {
-    const now = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      meetings: prev.meetings.map((m) =>
-        m.id === meetingId
-          ? {
-              ...m,
-              audioDataUrl: undefined,
-              driveAudioFileId: undefined,
-              audioDeleted: true,
-              updatedAt: now,
-            }
-          : m
-      ),
-    }));
-  }, []);
+  const deleteMeetingOriginalAudio = useCallback(
+    (meetingId: string) => {
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        meetings: prev.meetings.map((m) => {
+          if (m.id !== meetingId) return m;
+          const updated: MeetingNote = {
+            ...m,
+            audioDataUrl: undefined,
+            driveAudioFileId: undefined,
+            audioDeleted: true,
+            updatedAt: now,
+          };
+          queueSyncMutation(
+            'meetings',
+            meetingId,
+            'upsert',
+            { ...updated, audioDataUrl: undefined },
+            { immediate: true }
+          );
+          return updated;
+        }),
+      }));
+    },
+    [queueSyncMutation]
+  );
 
   // FR-6.8 & FR-2.9: Accept, edit, or reject suggested tasks from a meeting, linking back to the meeting
   const handleMeetingTaskSuggestion = useCallback(
@@ -2202,7 +3036,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       decision: 'accept' | 'reject',
       editedTitle?: string
     ) => {
-      const meeting = state.meetings.find((m) => m.id === meetingId);
+      const meeting = stateRef.current.meetings.find((m) => m.id === meetingId);
       if (!meeting) return;
       const suggestion = meeting.taskSuggestions.find((s) => s.id === suggestionId);
       if (!suggestion) return;
@@ -2223,40 +3057,177 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         createdTaskId = created.id;
       }
 
+      const now = new Date().toISOString();
       setState((prev) => ({
         ...prev,
-        meetings: prev.meetings.map((m) =>
-          m.id === meetingId
-            ? {
-                ...m,
-                taskSuggestions: m.taskSuggestions.map((s) =>
-                  s.id === suggestionId
-                    ? {
-                        ...s,
-                        title: editedTitle ?? s.title,
-                        status: decision === 'accept' ? 'accepted' : 'rejected',
-                        createdTaskId,
-                      }
-                    : s
-                ),
-              }
-            : m
-        ),
+        meetings: prev.meetings.map((m) => {
+          if (m.id !== meetingId) return m;
+          const updated: MeetingNote = {
+            ...m,
+            taskSuggestions: m.taskSuggestions.map((s) =>
+              s.id === suggestionId
+                ? {
+                    ...s,
+                    title: editedTitle ?? s.title,
+                    status: decision === 'accept' ? 'accepted' : 'rejected',
+                    createdTaskId,
+                  }
+                : s
+            ),
+            updatedAt: now,
+          };
+          queueSyncMutation(
+            'meetings',
+            meetingId,
+            'upsert',
+            { ...updated, audioDataUrl: undefined },
+            { immediate: true }
+          );
+          return updated;
+        }),
       }));
     },
-    [state.meetings, createTask]
+    [createTask, queueSyncMutation]
   );
 
   const deleteMeetingToTrash = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      queueSyncMutation('meetings', id, 'delete', { isDeleted: true });
       setState((prev) => ({
         ...prev,
-        meetings: prev.meetings.map((m) =>
-          m.id === id ? { ...m, isDeleted: true, deletedAt: now, updatedAt: now } : m
-        ),
+        meetings: prev.meetings.map((m) => {
+          if (m.id !== id) return m;
+          const deleted = { ...m, isDeleted: true, deletedAt: now, updatedAt: now };
+          queueSyncMutation('meetings', id, 'upsert', { ...deleted, audioDataUrl: undefined }, { immediate: true });
+          return deleted;
+        }),
       }));
+    },
+    [queueSyncMutation]
+  );
+
+  // Long-Term Speaker Voice Profiles (synced via Firestore metadata + Google Drive .wav voice clip)
+  const saveSpeakerProfile = useCallback(
+    (input: {
+      name: string;
+      roleOrNotes?: string;
+      projectIds?: string[];
+      sampleAudioDataUrl: string;
+      sampleAudioMimeType?: string;
+      sampleDurationSec: number;
+      sourceMeetingId?: string;
+    }): SpeakerVoiceProfile => {
+      const now = new Date().toISOString();
+      const cleanName = input.name.trim() || 'Unknown Speaker';
+      const existing = (stateRef.current.speakerProfiles || []).find(
+        (p) => p.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      const id = existing?.id || `spkprof-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const mergedProjectIds =
+        input.projectIds !== undefined
+          ? Array.from(new Set([...(existing?.projectIds || []), ...input.projectIds]))
+          : existing?.projectIds || [];
+      const mimeType = input.sampleAudioMimeType || 'audio/wav';
+
+      const profile: SpeakerVoiceProfile = {
+        id,
+        name: cleanName,
+        roleOrNotes: input.roleOrNotes?.trim() || existing?.roleOrNotes,
+        projectIds: input.projectIds && input.projectIds.length === 0 ? [] : mergedProjectIds,
+        sampleAudioDataUrl: input.sampleAudioDataUrl,
+        sampleAudioMimeType: mimeType,
+        sampleDurationSec: Math.max(1, Math.round(input.sampleDurationSec)),
+        driveFileId: existing?.driveFileId,
+        sourceMeetingId: input.sourceMeetingId || existing?.sourceMeetingId,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+
+      setState((prev) => {
+        const list = prev.speakerProfiles || [];
+        const nextList = existing
+          ? list.map((p) => (p.id === id ? profile : p))
+          : [profile, ...list];
+        return { ...prev, speakerProfiles: nextList };
+      });
+
+      queueSyncMutation(
+        'speaker_profiles',
+        id,
+        'upsert',
+        { ...profile, sampleAudioDataUrl: undefined },
+        { immediate: true }
+      );
+
+      // Upload compact voice clip to Google Drive in the background so other devices auto-download it
+      if (stateRef.current.settings.googleAccount.connected) {
+        (async () => {
+          try {
+            const token = await ensureFreshGoogleAccessTokenRef.current();
+            if (!token) return;
+            const folderId =
+              stateRef.current.settings.googleAccount.driveFolderId ||
+              (await getOrCreateDriveFolder(
+                token,
+                stateRef.current.settings.googleAccount.driveFolderName || 'MemoryHub'
+              ));
+            const upRes = await uploadFileToDrive({
+              accessToken: token,
+              folderId,
+              fileName: `voice-profile-${id}.wav`,
+              mimeType,
+              blobOrDataUrl: input.sampleAudioDataUrl,
+            });
+            if (upRes.success && upRes.driveFileId) {
+              const syncedAt = new Date().toISOString();
+              setState((prev) => ({
+                ...prev,
+                speakerProfiles: (prev.speakerProfiles || []).map((p) => {
+                  if (p.id !== id) return p;
+                  const updated = { ...p, driveFileId: upRes.driveFileId, updatedAt: syncedAt };
+                  queueSyncMutation(
+                    'speaker_profiles',
+                    id,
+                    'upsert',
+                    { ...updated, sampleAudioDataUrl: undefined },
+                    { immediate: true }
+                  );
+                  return updated;
+                }),
+              }));
+            }
+          } catch {
+            // Keep local voice clip safely cached
+          }
+        })();
+      }
+
+      return profile;
+    },
+    [queueSyncMutation]
+  );
+
+  const deleteSpeakerProfile = useCallback(
+    (profileId: string) => {
+      const target = (stateRef.current.speakerProfiles || []).find((p) => p.id === profileId);
+      setState((prev) => ({
+        ...prev,
+        speakerProfiles: (prev.speakerProfiles || []).filter((p) => p.id !== profileId),
+      }));
+      queueSyncMutation('speaker_profiles', profileId, 'delete', { id: profileId }, { immediate: true });
+
+      if (target?.driveFileId && stateRef.current.settings.googleAccount.connected) {
+        (async () => {
+          try {
+            const token = await ensureFreshGoogleAccessTokenRef.current();
+            if (token) {
+              await deleteFilePermanentlyFromDrive(token, target.driveFileId!);
+            }
+          } catch {
+            // Best-effort Drive cleanup
+          }
+        })();
+      }
     },
     [queueSyncMutation]
   );
@@ -2290,6 +3261,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         getGoogleEventColorHex(colorId) || getGoogleEventColorHex(DEFAULT_EVENT_COLOR_ID);
       const localId = `local-evt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
 
+      const currentGoogleAccount = stateRef.current.settings.googleAccount;
       const newEvent: CalendarEvent = {
         id: localId,
         googleEventId: localId,
@@ -2301,7 +3273,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         color: colorHex,
         colorId,
         calendarId: 'primary',
-        calendarName: state.settings.googleAccount.email || 'Primary',
+        calendarName: currentGoogleAccount.email || 'Primary',
         createdInApp: true,
         source: 'google_calendar',
       };
@@ -2311,9 +3283,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         calendarEvents: [...prev.calendarEvents, newEvent],
       }));
 
-      if (state.settings.googleAccount.connected && state.settings.googleAccount.accessToken) {
-        const gRes = await createGoogleCalendarEvent({
-          accessToken: state.settings.googleAccount.accessToken,
+      if (currentGoogleAccount.connected) {
+        let token = await ensureFreshGoogleAccessTokenRef.current();
+        if (!token) {
+          token = await ensureFreshGoogleAccessTokenRef.current(true);
+        }
+        if (!token) {
+          return {
+            success: false,
+            event: newEvent,
+            error:
+              'Google Calendar session expired and could not be refreshed automatically. Please reconnect Google in Settings.',
+          };
+        }
+
+        let gRes = await createGoogleCalendarEvent({
+          accessToken: token,
           title: cleanTitle,
           description: input.description || 'Created in Memory Hub',
           startIso,
@@ -2321,6 +3306,21 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           allDay: false,
           colorId,
         });
+
+        if (!gRes.success && /401|unauth|expired|invalid/i.test(gRes.error || '')) {
+          const fresh = await ensureFreshGoogleAccessTokenRef.current(true);
+          if (fresh) {
+            gRes = await createGoogleCalendarEvent({
+              accessToken: fresh,
+              title: cleanTitle,
+              description: input.description || 'Created in Memory Hub',
+              startIso,
+              endIso,
+              allDay: false,
+              colorId,
+            });
+          }
+        }
 
         if (gRes.success && gRes.googleEventId) {
           const syncedEvent: CalendarEvent = {
@@ -2342,7 +3342,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { success: true, event: newEvent };
     },
-    [state.settings.googleAccount]
+    []
   );
 
   const updateCalendarEvent = useCallback(
@@ -2355,7 +3355,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       colorId?: string;
       description?: string;
     }): Promise<{ success: boolean; event?: CalendarEvent; error?: string }> => {
-      const target = state.calendarEvents.find(
+      const target = stateRef.current.calendarEvents.find(
         (ev) => ev.id === input.eventId || ev.googleEventId === input.eventId
       );
       if (!target) {
@@ -2399,11 +3399,23 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         target.googleEventId &&
         !target.googleEventId.startsWith('gcal-') &&
         !target.googleEventId.startsWith('local-evt-') &&
-        state.settings.googleAccount.connected &&
-        state.settings.googleAccount.accessToken
+        stateRef.current.settings.googleAccount.connected
       ) {
-        const gRes = await updateGoogleCalendarEvent({
-          accessToken: state.settings.googleAccount.accessToken,
+        let token = await ensureFreshGoogleAccessTokenRef.current();
+        if (!token) {
+          token = await ensureFreshGoogleAccessTokenRef.current(true);
+        }
+        if (!token) {
+          return {
+            success: false,
+            event: updatedEvent,
+            error:
+              'Google Calendar session expired and could not be refreshed automatically. Please reconnect Google in Settings.',
+          };
+        }
+
+        let gRes = await updateGoogleCalendarEvent({
+          accessToken: token,
           googleEventId: target.googleEventId,
           calendarId: target.calendarId || 'primary',
           title: updatedEvent.title,
@@ -2413,6 +3425,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           allDay: updatedEvent.allDay,
           colorId: updatedEvent.colorId,
         });
+
+        if (!gRes.success && /401|unauth|expired|invalid/i.test(gRes.error || '')) {
+          const fresh = await ensureFreshGoogleAccessTokenRef.current(true);
+          if (fresh) {
+            gRes = await updateGoogleCalendarEvent({
+              accessToken: fresh,
+              googleEventId: target.googleEventId,
+              calendarId: target.calendarId || 'primary',
+              title: updatedEvent.title,
+              description: updatedEvent.description,
+              startIso: updatedEvent.startIso,
+              endIso: updatedEvent.endIso,
+              allDay: updatedEvent.allDay,
+              colorId: updatedEvent.colorId,
+            });
+          }
+        }
+
         if (!gRes.success) {
           return { success: false, event: updatedEvent, error: gRes.error };
         }
@@ -2420,7 +3450,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { success: true, event: updatedEvent };
     },
-    [state.calendarEvents, state.settings.googleAccount]
+    []
   );
 
   // --- Persistent Agent Memory CRUD (Synced to Firestore `agent_memories`) ---
@@ -2495,7 +3525,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const maybeAutoTitle = (currentTitle: string, promptText: string): string => {
-    const isGeneric = /^(Conversation\s+\d+|New Conversation|Main Workspace Agent)$/i.test(
+    const isGeneric = /^(Conversation\s+\d+|New Conversation|New Chat|Voice Chat|Main Workspace Agent)$/i.test(
       currentTitle.trim()
     );
     if (!isGeneric) return currentTitle;
@@ -2564,36 +3594,56 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (
       prompt: string,
       conversationId: string,
-      scopeProjectId: string | null
+      scopeProjectId: string | null,
+      attachments?: AgentChatAttachment[]
     ): Promise<string | null> => {
       const trimmed = prompt.trim();
-      if (!trimmed) return null;
+      const validAttachments = attachments && attachments.length > 0 ? attachments : undefined;
+      if (!trimmed && !validAttachments) return null;
+      const effectivePrompt =
+        trimmed ||
+        (validAttachments
+          ? `Please analyze the attached file${validAttachments.length > 1 ? 's' : ''}: ${validAttachments
+              .map((a) => a.name)
+              .join(', ')}`
+          : '');
       const now = new Date().toISOString();
 
       const existingConv = stateRef.current.conversations.find((c) => c.id === conversationId);
 
-      const userMessage = {
+      const userMessage: AgentMessage = {
         id: `msg-user-${Date.now()}`,
         role: 'user' as const,
-        content: trimmed,
+        content: effectivePrompt,
         timestamp: now,
+        attachments: validAttachments,
       };
 
-      setAgentSelectedConvId(conversationId);
-      setState((prev) => {
-        const hasConv = prev.conversations.some((c) => c.id === conversationId);
-        if (!hasConv) {
-          const createdConv: AgentConversation = {
+      const updatedUserConv: AgentConversation = existingConv
+        ? {
+            ...existingConv,
+            title: maybeAutoTitle(existingConv.title, effectivePrompt),
+            scopeProjectId,
+            messages: [...existingConv.messages, userMessage],
+            updatedAt: now,
+          }
+        : {
             id: conversationId,
-            title: maybeAutoTitle('New Chat', trimmed),
+            title: maybeAutoTitle('New Chat', effectivePrompt),
             scopeProjectId,
             messages: [userMessage],
             createdAt: now,
             updatedAt: now,
           };
+
+      queueSyncMutation('conversations', updatedUserConv.id, 'upsert', updatedUserConv);
+      setAgentSelectedConvId(conversationId);
+      setState((prev) => {
+        const hasConv = prev.conversations.some((c) => c.id === conversationId);
+        if (!hasConv) {
           return {
             ...prev,
-            conversations: [createdConv, ...prev.conversations],
+            conversations: [updatedUserConv, ...prev.conversations],
           };
         }
         return {
@@ -2602,7 +3652,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             c.id === conversationId
               ? {
                   ...c,
-                  title: maybeAutoTitle(c.title, trimmed),
+                  title: maybeAutoTitle(c.title, effectivePrompt),
                   scopeProjectId,
                   messages: [...c.messages, userMessage],
                   updatedAt: now,
@@ -2618,7 +3668,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       setLiveAgentRunState({
         isRunning: true,
-        currentLabel: /[\u0590-\u05FF]/.test(trimmed)
+        currentLabel: /[\u0590-\u05FF]/.test(effectivePrompt)
           ? 'מנתח בקשה ובוחר כלים...'
           : 'Analyzing request & selecting tools...',
         diagnosticStatus: `Connecting to ${state.settings.selectedModelId}...`,
@@ -2630,7 +3680,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const turnResult = await runAgentTurn(
           state,
-          trimmed,
+          effectivePrompt,
           scopeProjectId,
           {
             createTask: (input) =>
@@ -2717,15 +3767,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               tokenUsage: progress.tokenUsage,
             });
           },
-          abortController.signal
+          abortController.signal,
+          validAttachments
         );
 
-        const updatedConvForSummary: AgentConversation | null = existingConv
-          ? {
-              ...existingConv,
-              messages: [...existingConv.messages, userMessage, turnResult.assistantMessage],
-            }
-          : null;
+        const assistantTimestamp = new Date().toISOString();
+        const updatedConvForSummary: AgentConversation = {
+          ...updatedUserConv,
+          messages: [...updatedUserConv.messages, turnResult.assistantMessage],
+          updatedAt: assistantTimestamp,
+        };
+
+        queueSyncMutation('conversations', conversationId, 'upsert', updatedConvForSummary);
 
         const turnTokens = turnResult.assistantMessage.tokenUsage;
 
@@ -2742,7 +3795,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ? {
                   ...c,
                   messages: [...c.messages, turnResult.assistantMessage],
-                  updatedAt: new Date().toISOString(),
+                  updatedAt: assistantTimestamp,
                 }
               : c
           ),
@@ -2760,6 +3813,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           })
             .then((summaryRes) => {
               if (!summaryRes) return;
+              const summarizedConv: AgentConversation = {
+                ...updatedConvForSummary,
+                rollingSummary: summaryRes.rollingSummary,
+                summarizedUpToIndex: summaryRes.summarizedUpToIndex,
+              };
+              queueSyncMutation('conversations', conversationId, 'upsert', summarizedConv);
               setState((prev) => ({
                 ...prev,
                 conversations: prev.conversations.map((c) =>
@@ -2819,21 +3878,26 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         createdAt: now,
         updatedAt: now,
       };
+      queueSyncMutation('conversations', conv.id, 'upsert', conv);
       setState((prev) => ({
         ...prev,
         conversations: [conv, ...prev.conversations],
       }));
       return conv;
     },
-    [state.conversations]
+    [state.conversations, queueSyncMutation]
   );
 
-  const deleteConversation = useCallback((conversationId: string) => {
-    setState((prev) => ({
-      ...prev,
-      conversations: prev.conversations.filter((c) => c.id !== conversationId),
-    }));
-  }, []);
+  const deleteConversation = useCallback(
+    (conversationId: string) => {
+      queueSyncMutation('conversations', conversationId, 'delete', { id: conversationId });
+      setState((prev) => ({
+        ...prev,
+        conversations: prev.conversations.filter((c) => c.id !== conversationId),
+      }));
+    },
+    [queueSyncMutation]
+  );
 
   const getAgentToolExecutors = useCallback((): AgentToolExecutors => {
     return {
@@ -2906,6 +3970,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return true;
       },
       deleteEmail: (emailId) => deleteGmailMessageRef.current(emailId, 'agent'),
+      updateMeetingNote: (meetingId, patch) => {
+        const found = stateRef.current.meetings.find((m) => !m.isDeleted && m.id === meetingId);
+        if (!found) return null;
+        updateMeetingNote(meetingId, patch);
+        return { ...found, ...patch };
+      },
+      renameMeetingSpeaker: (meetingId, speakerId, newLabel) => {
+        const exists = stateRef.current.meetings.some((m) => !m.isDeleted && m.id === meetingId);
+        if (!exists) return false;
+        renameMeetingSpeaker(meetingId, speakerId, newLabel);
+        return true;
+      },
+      applyMeetingTaskSuggestion: (meetingId, suggestionId, decision, editedTitle) => {
+        const found = stateRef.current.meetings.find((m) => !m.isDeleted && m.id === meetingId);
+        if (!found || !found.taskSuggestions.some((s) => s.id === suggestionId)) return false;
+        handleMeetingTaskSuggestion(meetingId, suggestionId, decision, editedTitle);
+        return true;
+      },
+      retranscribeMeeting: (meetingId) => retranscribeMeeting(meetingId),
     };
   }, [
     state.tasks,
@@ -2922,6 +4005,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     createSubfolder,
     createCanvas,
     moveItemToLocation,
+    updateMeetingNote,
+    renameMeetingSpeaker,
+    handleMeetingTaskSuggestion,
+    retranscribeMeeting,
   ]);
 
   const appendLiveVoiceTurn = useCallback(
@@ -2978,28 +4065,33 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setAgentSelectedConvId(conversationId);
       setState((prev) => {
         const hasConv = prev.conversations.some((c) => c.id === conversationId);
+        let syncedConv: AgentConversation | null = null;
         const nextConversations = hasConv
-          ? prev.conversations.map((c) =>
-              c.id === conversationId
-                ? {
-                    ...c,
-                    title: turn.userText ? maybeAutoTitle(c.title, turn.userText) : c.title,
-                    messages: [...c.messages, ...newMessages],
-                    updatedAt: now,
-                  }
-                : c
-            )
-          : [
-              {
+          ? prev.conversations.map((c) => {
+              if (c.id !== conversationId) return c;
+              syncedConv = {
+                ...c,
+                title: turn.userText ? maybeAutoTitle(c.title, turn.userText) : c.title,
+                messages: [...c.messages, ...newMessages],
+                updatedAt: now,
+              };
+              return syncedConv;
+            })
+          : (() => {
+              syncedConv = {
                 id: conversationId,
                 title: turn.userText ? maybeAutoTitle('New Chat', turn.userText) : 'Voice Chat',
                 scopeProjectId: null,
                 messages: newMessages,
                 createdAt: now,
                 updatedAt: now,
-              },
-              ...prev.conversations,
-            ];
+              };
+              return [syncedConv, ...prev.conversations];
+            })();
+
+        if (syncedConv) {
+          queueSyncMutation('conversations', syncedConv.id, 'upsert', syncedConv);
+        }
 
         return {
           ...prev,
@@ -3016,25 +4108,30 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       });
     },
-    []
+    [queueSyncMutation]
   );
 
-  const clearConversationMessages = useCallback((conversationId: string) => {
-    setState((prev) => ({
-      ...prev,
-      conversations: prev.conversations.map((c) =>
-        c.id === conversationId
-          ? {
-              ...c,
-              messages: [],
-              rollingSummary: undefined,
-              summarizedUpToIndex: undefined,
-              updatedAt: new Date().toISOString(),
-            }
-          : c
-      ),
-    }));
-  }, []);
+  const clearConversationMessages = useCallback(
+    (conversationId: string) => {
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        conversations: prev.conversations.map((c) => {
+          if (c.id !== conversationId) return c;
+          const cleared: AgentConversation = {
+            ...c,
+            messages: [],
+            rollingSummary: undefined,
+            summarizedUpToIndex: undefined,
+            updatedAt: now,
+          };
+          queueSyncMutation('conversations', conversationId, 'upsert', cleared);
+          return cleared;
+        }),
+      }));
+    },
+    [queueSyncMutation]
+  );
 
   const resetAiTokenUsage = useCallback(() => {
     setState((prev) => ({
@@ -3638,17 +4735,101 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const startedMs = Date.now();
 
       try {
-        const latestState = stateRef.current;
-        const effectiveState: WorkspaceState =
-          routine.modelId && routine.modelId.trim()
-            ? {
-                ...latestState,
-                settings: {
-                  ...latestState.settings,
-                  selectedModelId: routine.modelId.trim(),
-                },
+        // Reconnect / refresh Google OAuth token & pull fresh Gmail + Calendar data BEFORE running
+        // so background / tray / catch-up routines never run with expired credentials or stale inbox/calendar.
+        let syncedGmailMessages: GmailMessage[] | undefined;
+        let syncedCalendarEvents: CalendarEvent[] | undefined;
+        let refreshedGoogleToken: string | null = null;
+
+        if (stateRef.current.settings.googleAccount.connected) {
+          try {
+            refreshedGoogleToken = await ensureFreshGoogleAccessTokenRef.current();
+            if (!refreshedGoogleToken) {
+              refreshedGoogleToken = await ensureFreshGoogleAccessTokenRef.current(true);
+            }
+            if (refreshedGoogleToken) {
+              const [gmailSyncRes, calSyncRes] = await Promise.all([
+                syncGmailMessagesRef
+                  .current({ accessToken: refreshedGoogleToken })
+                  .catch(() => ({
+                    success: false,
+                    count: 0,
+                    availableLabels: [] as string[],
+                    messages: undefined as GmailMessage[] | undefined,
+                    error: 'Gmail sync failed',
+                  })),
+                syncGoogleCalendarEventsRef
+                  .current({ accessToken: refreshedGoogleToken })
+                  .catch(() => ({
+                    success: false,
+                    count: 0,
+                    calendarsCount: 0,
+                    events: undefined as CalendarEvent[] | undefined,
+                    error: 'Calendar sync failed',
+                  })),
+              ]);
+
+              const authFailedOnSync =
+                (!gmailSyncRes.success &&
+                  /401|unauth|expired|invalid/i.test(gmailSyncRes.error || '')) ||
+                (!calSyncRes.success &&
+                  /401|unauth|expired|invalid/i.test(calSyncRes.error || ''));
+
+              if (authFailedOnSync) {
+                const retryToken = await ensureFreshGoogleAccessTokenRef.current(true);
+                if (retryToken) {
+                  refreshedGoogleToken = retryToken;
+                  const [retryGmail, retryCal] = await Promise.all([
+                    !gmailSyncRes.success
+                      ? syncGmailMessagesRef
+                          .current({ accessToken: retryToken })
+                          .catch(() => gmailSyncRes)
+                      : Promise.resolve(gmailSyncRes),
+                    !calSyncRes.success
+                      ? syncGoogleCalendarEventsRef
+                          .current({ accessToken: retryToken })
+                          .catch(() => calSyncRes)
+                      : Promise.resolve(calSyncRes),
+                  ]);
+                  if (retryGmail.success && retryGmail.messages) {
+                    syncedGmailMessages = retryGmail.messages;
+                  }
+                  if (retryCal.success && retryCal.events) {
+                    syncedCalendarEvents = retryCal.events;
+                  }
+                }
+              } else {
+                if (gmailSyncRes.success && gmailSyncRes.messages) {
+                  syncedGmailMessages = gmailSyncRes.messages;
+                }
+                if (calSyncRes.success && calSyncRes.events) {
+                  syncedCalendarEvents = calSyncRes.events;
+                }
               }
-            : latestState;
+            }
+          } catch (err) {
+            console.warn('Pre-routine Google reconnect/sync warning:', err);
+          }
+        }
+
+        const latestState = stateRef.current;
+        const effectiveState: WorkspaceState = {
+          ...latestState,
+          gmailMessages: syncedGmailMessages ?? latestState.gmailMessages,
+          calendarEvents: syncedCalendarEvents ?? latestState.calendarEvents,
+          settings: {
+            ...latestState.settings,
+            googleAccount: refreshedGoogleToken
+              ? {
+                  ...latestState.settings.googleAccount,
+                  accessToken: refreshedGoogleToken,
+                }
+              : latestState.settings.googleAccount,
+            ...(routine.modelId && routine.modelId.trim()
+              ? { selectedModelId: routine.modelId.trim() }
+              : {}),
+          },
+        };
 
         const routinePrompt = buildRoutineExecutionPrompt(routine, {
           scheduledFor,
@@ -3727,6 +4908,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return true;
           },
           deleteEmail: (emailId) => deleteGmailMessageRef.current(emailId, 'agent'),
+          updateMeetingNote: (meetingId, patch) => {
+            const found = stateRef.current.meetings.find((m) => !m.isDeleted && m.id === meetingId);
+            if (!found) return null;
+            updateMeetingNote(meetingId, patch);
+            return { ...found, ...patch };
+          },
+          renameMeetingSpeaker: (meetingId, speakerId, newLabel) => {
+            const exists = stateRef.current.meetings.some((m) => !m.isDeleted && m.id === meetingId);
+            if (!exists) return false;
+            renameMeetingSpeaker(meetingId, speakerId, newLabel);
+            return true;
+          },
+          applyMeetingTaskSuggestion: (meetingId, suggestionId, decision, editedTitle) => {
+            const found = stateRef.current.meetings.find((m) => !m.isDeleted && m.id === meetingId);
+            if (!found || !found.taskSuggestions.some((s) => s.id === suggestionId)) return false;
+            handleMeetingTaskSuggestion(meetingId, suggestionId, decision, editedTitle);
+            return true;
+          },
+          retranscribeMeeting: (meetingId) => retranscribeMeeting(meetingId),
         };
 
         const turnResult = await runAgentTurn(
@@ -3909,6 +5109,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       createSubfolder,
       createCanvas,
       moveItemToLocation,
+      updateMeetingNote,
+      renameMeetingSpeaker,
+      handleMeetingTaskSuggestion,
+      retranscribeMeeting,
       queueSyncMutation,
     ]
   );
@@ -4059,33 +5263,54 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       itemType: 'project' | 'subfolder' | 'task' | 'page' | 'file' | 'canvas' | 'meeting',
       id: string
     ) => {
+      const now = new Date().toISOString();
       if (itemType === 'file') {
         const targetFile = state.files.find((f) => f.id === id);
-        if (targetFile) {
-          queueSyncMutation('files', id, 'upsert', {
-            ...targetFile,
-            dataUrl: undefined,
-            isDeleted: false,
-            deletedAt: undefined,
-            updatedAt: new Date().toISOString(),
-          });
-          if (
-            targetFile.driveFileId &&
-            state.settings.googleAccount.connected &&
-            state.settings.googleAccount.accessToken
-          ) {
-            untrashFileInDrive(
-              state.settings.googleAccount.accessToken,
-              targetFile.driveFileId
-            ).catch((err) => console.warn('Failed to restore file in Google Drive:', err));
-          }
+        if (
+          targetFile?.driveFileId &&
+          state.settings.googleAccount.connected &&
+          state.settings.googleAccount.accessToken
+        ) {
+          untrashFileInDrive(
+            state.settings.googleAccount.accessToken,
+            targetFile.driveFileId
+          ).catch((err) => console.warn('Failed to restore file in Google Drive:', err));
         }
       }
 
       setState((prev) => {
-        const restore = <T extends { id: string; isDeleted: boolean; deletedAt?: string }>(
-          arr: T[]
-        ) => arr.map((x) => (x.id === id ? { ...x, isDeleted: false, deletedAt: undefined } : x));
+        const restoreSingle = <
+          T extends { id: string; isDeleted: boolean; deletedAt?: string; updatedAt?: string }
+        >(
+          arr: T[],
+          collectionName: string
+        ): T[] =>
+          arr.map((x) => {
+            if (x.id !== id) return x;
+            const restored: T = {
+              ...x,
+              isDeleted: false,
+              deletedAt: undefined,
+              ...(x.updatedAt !== undefined ? { updatedAt: now } : {}),
+              ...(collectionName === 'tasks'
+                ? {
+                    fieldUpdatedAt: {
+                      ...((x as unknown as Task).fieldUpdatedAt || {}),
+                      isDeleted: now,
+                      deletedAt: now,
+                    },
+                  }
+                : {}),
+            };
+            const syncPayload =
+              collectionName === 'files'
+                ? { ...restored, dataUrl: undefined }
+                : collectionName === 'meetings'
+                ? { ...restored, audioDataUrl: undefined }
+                : restored;
+            queueSyncMutation(collectionName, id, 'upsert', syncPayload, { immediate: true });
+            return restored;
+          });
 
         if (itemType === 'project') {
           const targetProj = prev.projects.find((p) => p.id === id);
@@ -4110,13 +5335,28 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ) {
                 return item;
               }
-              const restored = {
+              const restored: T = {
                 ...item,
                 isDeleted: false,
                 deletedAt: undefined,
-                ...(item.updatedAt !== undefined ? { updatedAt: new Date().toISOString() } : {}),
+                ...(item.updatedAt !== undefined ? { updatedAt: now } : {}),
+                ...(collectionName === 'tasks'
+                  ? {
+                      fieldUpdatedAt: {
+                        ...((item as unknown as Task).fieldUpdatedAt || {}),
+                        isDeleted: now,
+                        deletedAt: now,
+                      },
+                    }
+                  : {}),
               };
-              queueSyncMutation(collectionName, item.id, 'upsert', restored);
+              const syncPayload =
+                collectionName === 'files'
+                  ? { ...restored, dataUrl: undefined }
+                  : collectionName === 'meetings'
+                  ? { ...restored, audioDataUrl: undefined }
+                  : restored;
+              queueSyncMutation(collectionName, item.id, 'upsert', syncPayload, { immediate: true });
               return restored;
             });
 
@@ -4142,7 +5382,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
           return {
             ...prev,
-            projects: restore(prev.projects),
+            projects: restoreSingle(prev.projects, 'projects'),
             subfolders: restoreCascade(prev.subfolders, 'subfolders'),
             tasks: restoreCascade(prev.tasks, 'tasks'),
             pages: restoreCascade(prev.pages, 'pages'),
@@ -4151,12 +5391,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             meetings: restoreCascade(prev.meetings, 'meetings'),
           };
         }
-        if (itemType === 'subfolder') return { ...prev, subfolders: restore(prev.subfolders) };
-        if (itemType === 'task') return { ...prev, tasks: restore(prev.tasks) };
-        if (itemType === 'page') return { ...prev, pages: restore(prev.pages) };
-        if (itemType === 'file') return { ...prev, files: restore(prev.files) };
-        if (itemType === 'canvas') return { ...prev, canvases: restore(prev.canvases) };
-        if (itemType === 'meeting') return { ...prev, meetings: restore(prev.meetings) };
+        if (itemType === 'subfolder')
+          return { ...prev, subfolders: restoreSingle(prev.subfolders, 'subfolders') };
+        if (itemType === 'task') return { ...prev, tasks: restoreSingle(prev.tasks, 'tasks') };
+        if (itemType === 'page') return { ...prev, pages: restoreSingle(prev.pages, 'pages') };
+        if (itemType === 'file') return { ...prev, files: restoreSingle(prev.files, 'files') };
+        if (itemType === 'canvas')
+          return { ...prev, canvases: restoreSingle(prev.canvases, 'canvases') };
+        if (itemType === 'meeting')
+          return { ...prev, meetings: restoreSingle(prev.meetings, 'meetings') };
         return prev;
       });
     },
@@ -4249,19 +5492,34 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             meetings: prev.meetings.filter((x) => x.projectId !== id),
           };
         }
-        if (itemType === 'subfolder')
+        if (itemType === 'subfolder') {
+          queueSyncMutation('subfolders', id, 'delete', { id }, { immediate: true });
           return { ...prev, subfolders: prev.subfolders.filter((x) => x.id !== id) };
-        if (itemType === 'task') return { ...prev, tasks: prev.tasks.filter((x) => x.id !== id) };
-        if (itemType === 'page') return { ...prev, pages: prev.pages.filter((x) => x.id !== id) };
-        if (itemType === 'file') return { ...prev, files: prev.files.filter((x) => x.id !== id) };
-        if (itemType === 'canvas')
+        }
+        if (itemType === 'task') {
+          queueSyncMutation('tasks', id, 'delete', { id }, { immediate: true });
+          return { ...prev, tasks: prev.tasks.filter((x) => x.id !== id) };
+        }
+        if (itemType === 'page') {
+          queueSyncMutation('pages', id, 'delete', { id }, { immediate: true });
+          return { ...prev, pages: prev.pages.filter((x) => x.id !== id) };
+        }
+        if (itemType === 'file') {
+          queueSyncMutation('files', id, 'delete', { id }, { immediate: true });
+          return { ...prev, files: prev.files.filter((x) => x.id !== id) };
+        }
+        if (itemType === 'canvas') {
+          queueSyncMutation('canvases', id, 'delete', { id }, { immediate: true });
           return { ...prev, canvases: prev.canvases.filter((x) => x.id !== id) };
-        if (itemType === 'meeting')
+        }
+        if (itemType === 'meeting') {
+          queueSyncMutation('meetings', id, 'delete', { id }, { immediate: true });
           return { ...prev, meetings: prev.meetings.filter((x) => x.id !== id) };
+        }
         return prev;
       });
     },
-    [state.files, state.meetings, state.settings.googleAccount]
+    [state.files, state.meetings, state.settings.googleAccount, queueSyncMutation]
   );
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -4493,15 +5751,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         if (res.success && res.accessToken) {
           const latestAcct = stateRef.current.settings.googleAccount;
-          updateSettings({
-            googleAccount: {
-              ...latestAcct,
-              connected: true,
-              accessToken: res.accessToken,
-              refreshToken: res.refreshToken || latestAcct.refreshToken,
-              tokenExpiresAt: res.tokenExpiresAt,
-              scopes: res.scopes || latestAcct.scopes,
+          const nextGoogleAccount = {
+            ...latestAcct,
+            connected: true,
+            accessToken: res.accessToken,
+            refreshToken: res.refreshToken || latestAcct.refreshToken,
+            tokenExpiresAt: res.tokenExpiresAt,
+            scopes: res.scopes || latestAcct.scopes,
+          };
+          // Update ref synchronously so back-to-back calls inside routines/syncs see the fresh token immediately
+          stateRef.current = {
+            ...stateRef.current,
+            settings: {
+              ...stateRef.current.settings,
+              googleAccount: nextGoogleAccount,
             },
+          };
+          updateSettings({
+            googleAccount: nextGoogleAccount,
           });
           return res.accessToken;
         }
@@ -4546,6 +5813,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? Math.max(5_000, expiresAt - Date.now() - 5 * 60 * 1000)
         : 50 * 60 * 1000;
     const timer = window.setTimeout(maybeRefresh, Math.min(delayMs, 55 * 60 * 1000));
+    // Periodic check every 5 minutes catches system sleep/hibernate while minimized in Windows tray
+    const intervalTimer = window.setInterval(maybeRefresh, 5 * 60 * 1000);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') maybeRefresh();
@@ -4567,6 +5836,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(intervalTimer);
       window.removeEventListener('focus', maybeRefresh);
       window.removeEventListener('online', maybeRefresh);
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -4826,7 +6096,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       accessToken?: string;
       allowedLabels?: string[];
       allowedSenders?: string[];
-    }): Promise<{ success: boolean; count: number; availableLabels: string[]; error?: string }> => {
+    }): Promise<{
+      success: boolean;
+      count: number;
+      availableLabels: string[];
+      messages?: GmailMessage[];
+      error?: string;
+    }> => {
       const token = override?.accessToken || (await ensureFreshGoogleAccessToken());
       if (!token) {
         return {
@@ -4837,9 +6113,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       }
 
-      const allowedLabels = override?.allowedLabels ?? state.settings.gmailAllowlist.allowedLabels;
-      const allowedSenders = override?.allowedSenders ?? state.settings.gmailAllowlist.allowedSenders;
-      const dismissedIds = state.settings.gmailAllowlist.dismissedGmailIds || [];
+      const allowlist = stateRef.current.settings.gmailAllowlist;
+      const allowedLabels = override?.allowedLabels ?? allowlist.allowedLabels;
+      const allowedSenders = override?.allowedSenders ?? allowlist.allowedSenders;
+      const dismissedIds = allowlist.dismissedGmailIds || [];
 
       let res = await fetchAllowedGmailMessages({
         accessToken: token,
@@ -4860,6 +6137,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       if (res.success) {
+        stateRef.current = {
+          ...stateRef.current,
+          gmailMessages: res.messages,
+        };
         setState((prev) => ({
           ...prev,
           gmailMessages: res.messages,
@@ -4870,17 +6151,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         success: res.success,
         count: res.messages.length,
         availableLabels: res.availableLabels,
+        messages: res.success ? res.messages : undefined,
         error: res.error,
       };
     },
-    [state.settings.googleAccount.accessToken, state.settings.gmailAllowlist]
+    [ensureFreshGoogleAccessToken]
   );
+  syncGmailMessagesRef.current = syncGmailMessages;
 
   const syncGoogleCalendarEvents = useCallback(
     async (options?: {
       accessToken?: string;
       centerDate?: Date;
-    }): Promise<{ success: boolean; count: number; calendarsCount: number; error?: string }> => {
+    }): Promise<{
+      success: boolean;
+      count: number;
+      calendarsCount: number;
+      events?: CalendarEvent[];
+      error?: string;
+    }> => {
       const token = options?.accessToken || (await ensureFreshGoogleAccessToken());
       if (!token) {
         return {
@@ -4911,19 +6200,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
+      let mergedEvents: CalendarEvent[] | undefined;
       if (res.success) {
-        setState((prev) => {
-          const fetchedGcalIds = new Set(
-            res.events.map((ev) => ev.googleEventId).filter(Boolean)
-          );
-          const fetchedSignatures = new Set(
-            res.events.map(
-              (ev) => `${ev.title.trim().toLowerCase()}|${ev.startIso.slice(0, 16)}`
-            )
-          );
+        const fetchedGcalIds = new Set(
+          res.events.map((ev) => ev.googleEventId).filter(Boolean)
+        );
+        const fetchedSignatures = new Set(
+          res.events.map(
+            (ev) => `${ev.title.trim().toLowerCase()}|${ev.startIso.slice(0, 16)}`
+          )
+        );
 
-          // Preserve offline-created app events that have not been pushed to Google Calendar yet
-          const localPendingAppEvents = prev.calendarEvents.filter((ev) => {
+        const mergeWithLocal = (existing: CalendarEvent[]) => {
+          const localPendingAppEvents = existing.filter((ev) => {
             if (!ev.createdInApp) return false;
             if (ev.googleEventId && !ev.googleEventId.startsWith('local-evt-')) return false;
             if (ev.googleEventId && fetchedGcalIds.has(ev.googleEventId)) return false;
@@ -4931,27 +6220,35 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (fetchedSignatures.has(sig)) return false;
             return true;
           });
+          return [...res.events, ...localPendingAppEvents];
+        };
 
-          return {
-            ...prev,
-            calendarEvents: [...res.events, ...localPendingAppEvents],
-          };
-        });
+        mergedEvents = mergeWithLocal(stateRef.current.calendarEvents);
+        stateRef.current = {
+          ...stateRef.current,
+          calendarEvents: mergedEvents,
+        };
+        setState((prev) => ({
+          ...prev,
+          calendarEvents: mergeWithLocal(prev.calendarEvents),
+        }));
       }
 
       return {
         success: res.success,
         count: res.events.length,
         calendarsCount: res.calendarsCount,
+        events: mergedEvents,
         error: res.error,
       };
     },
-    [state.settings.googleAccount.accessToken]
+    [ensureFreshGoogleAccessToken]
   );
+  syncGoogleCalendarEventsRef.current = syncGoogleCalendarEvents;
 
   const deleteCalendarEvent = useCallback(
     async (eventId: string): Promise<{ success: boolean; error?: string }> => {
-      const target = state.calendarEvents.find((ev) => ev.id === eventId);
+      const target = stateRef.current.calendarEvents.find((ev) => ev.id === eventId);
       if (!target) return { success: false, error: 'Event not found.' };
       if (!target.createdInApp) {
         return {
@@ -4969,20 +6266,37 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         target.googleEventId &&
         !target.googleEventId.startsWith('gcal-') &&
         !target.googleEventId.startsWith('local-evt-') &&
-        state.settings.googleAccount.connected &&
-        state.settings.googleAccount.accessToken
+        stateRef.current.settings.googleAccount.connected
       ) {
-        const res = await deleteGoogleCalendarEvent({
-          accessToken: state.settings.googleAccount.accessToken,
+        let token = await ensureFreshGoogleAccessTokenRef.current();
+        if (!token) token = await ensureFreshGoogleAccessTokenRef.current(true);
+        if (!token) {
+          return {
+            success: false,
+            error: 'Google Calendar session expired. Please reconnect Google in Settings.',
+          };
+        }
+        let res = await deleteGoogleCalendarEvent({
+          accessToken: token,
           googleEventId: target.googleEventId,
           calendarId: target.calendarId || 'primary',
         });
+        if (!res.success && /401|unauth|expired|invalid/i.test(res.error || '')) {
+          const fresh = await ensureFreshGoogleAccessTokenRef.current(true);
+          if (fresh) {
+            res = await deleteGoogleCalendarEvent({
+              accessToken: fresh,
+              googleEventId: target.googleEventId,
+              calendarId: target.calendarId || 'primary',
+            });
+          }
+        }
         return res;
       }
 
       return { success: true };
     },
-    [state.calendarEvents, state.settings.googleAccount]
+    []
   );
 
   const signOutGoogle = useCallback(async () => {
@@ -5040,6 +6354,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateSettings({
         firebaseConfig: {
           ...state.settings.firebaseConfig,
+          enabled: true,
           connected: true,
           lastTestedAt: new Date().toISOString(),
         },
@@ -5056,10 +6371,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [state.settings.firebaseConfig, updateSettings]);
 
   const pushWorkspaceToFirestore = useCallback(async () => {
-    if (!state.settings.firebaseConfig.projectId || !state.settings.firebaseConfig.apiKey) {
+    const curr = stateRef.current;
+    if (!curr.settings.firebaseConfig.projectId || !curr.settings.firebaseConfig.apiKey) {
       return { success: false, writesCount: 0, error: 'Firebase Firestore is not configured.' };
     }
-    const res = await pushFullWorkspaceToFirestore(state.settings.firebaseConfig, state);
+    await flushPendingCloudMutations(curr.settings.firebaseConfig);
+    const res = await pushFullWorkspaceToFirestore(curr.settings.firebaseConfig, stateRef.current);
     if (res.success) {
       setState((prev) => ({
         ...prev,
@@ -5072,13 +6389,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }));
     }
     return res;
-  }, [state, state.settings.firebaseConfig]);
+  }, [flushPendingCloudMutations]);
 
   const pullWorkspaceFromFirestore = useCallback(async () => {
-    if (!state.settings.firebaseConfig.projectId || !state.settings.firebaseConfig.apiKey) {
+    const curr = stateRef.current;
+    if (!curr.settings.firebaseConfig.projectId || !curr.settings.firebaseConfig.apiKey) {
       return { success: false, readsCount: 0, error: 'Firebase Firestore is not configured.' };
     }
-    const res = await pullAllWorkspaceFromFirestore(state.settings.firebaseConfig);
+    await flushPendingCloudMutations(curr.settings.firebaseConfig);
+    const res = await pullAllWorkspaceFromFirestore(curr.settings.firebaseConfig);
     if (res.success && res.data) {
       setState((prev) => ({
         ...mergeWorkspaceWithRemote(prev, res.data!),
@@ -5091,12 +6410,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }));
     }
     return { success: res.success, readsCount: res.readsCount, error: res.error };
-  }, [state.settings.firebaseConfig]);
+  }, [flushPendingCloudMutations]);
 
   const connectAndSyncFirestore = useCallback(
     async (overrideConfig?: Partial<AppSettings['firebaseConfig']>) => {
       const targetConfig = {
-        ...state.settings.firebaseConfig,
+        ...stateRef.current.settings.firebaseConfig,
         ...overrideConfig,
       };
       if (!targetConfig.projectId?.trim() || !targetConfig.apiKey?.trim()) {
@@ -5131,12 +6450,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         lastTestedAt: new Date().toISOString(),
       };
 
+      // 0. Flush any pending local deletes/edits first so purges or recent deletes reach Firestore before pulling
+      await flushPendingCloudMutations(connectedConfig);
+
       // 1. Pull & merge any existing cloud data first
       const pullRes = await pullAllWorkspaceFromFirestore(connectedConfig);
+      const latestLocal = stateRef.current;
       const mergedState =
         pullRes.success && pullRes.data
-          ? mergeWorkspaceWithRemote(state, pullRes.data)
-          : state;
+          ? mergeWorkspaceWithRemote(latestLocal, pullRes.data)
+          : latestLocal;
 
       // 2. Push the merged workspace so local data is immediately saved in Firestore
       const pushRes = await pushFullWorkspaceToFirestore(connectedConfig, mergedState);
@@ -5156,7 +6479,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...nextMerged.usageStats,
             readsToday: nextMerged.usageStats.readsToday + pullRes.readsCount,
             writesToday: nextMerged.usageStats.writesToday + pushRes.writesCount,
-            pendingBatchWrites: 0,
+            pendingBatchWrites: pendingMutationsRef.current.length,
             lastSyncedAt: pushRes.success ? new Date().toISOString() : nextMerged.usageStats.lastSyncedAt,
             syncState: pushRes.success ? 'synced' : 'offline',
           },
@@ -5171,7 +6494,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         error: pushRes.error || pullRes.error,
       };
     },
-    [state, updateSettings]
+    [updateSettings, flushPendingCloudMutations]
   );
 
   const navigateToItem = useCallback(
@@ -5241,6 +6564,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       isLoaded,
       activeNav,
       setActiveNav,
+      goBackNav,
       selectedProjectId,
       setSelectedProjectId,
       selectedFolderId,
@@ -5298,12 +6622,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateCanvas,
       restoreCanvasVersion,
       deleteCanvasToTrash,
+      meetingTranscriptionProgress,
       createMeetingNote,
+      retranscribeMeeting,
       updateMeetingNote,
       renameMeetingSpeaker,
       deleteMeetingOriginalAudio,
       handleMeetingTaskSuggestion,
       deleteMeetingToTrash,
+      saveSpeakerProfile,
+      deleteSpeakerProfile,
       liveAgentRunState,
       sendAgentPrompt,
       cancelAgentRun,
@@ -5353,6 +6681,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       state,
       isLoaded,
       activeNav,
+      setActiveNav,
+      goBackNav,
       selectedProjectId,
       selectedFolderId,
       projectSubTab,
@@ -5395,12 +6725,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateCanvas,
       restoreCanvasVersion,
       deleteCanvasToTrash,
+      meetingTranscriptionProgress,
       createMeetingNote,
+      retranscribeMeeting,
       updateMeetingNote,
       renameMeetingSpeaker,
       deleteMeetingOriginalAudio,
       handleMeetingTaskSuggestion,
       deleteMeetingToTrash,
+      saveSpeakerProfile,
+      deleteSpeakerProfile,
       liveAgentRunState,
       sendAgentPrompt,
       cancelAgentRun,

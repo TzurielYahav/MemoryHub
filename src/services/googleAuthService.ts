@@ -24,6 +24,17 @@ export const GOOGLE_SCOPES = [
 ] as const;
 
 export const ANDROID_OAUTH_REDIRECT_URI = 'com.personal.memoryhub:/oauth2redirect';
+export const ANDROID_LOOPBACK_PORT = 42813;
+export const ANDROID_LOOPBACK_REDIRECT_URI = `http://127.0.0.1:${ANDROID_LOOPBACK_PORT}/oauth2redirect`;
+export const ANDROID_PACKAGE_NAME = 'com.personal.memoryhub';
+export const ANDROID_DEBUG_SHA1 = '23:CE:85:7E:35:45:9A:86:E7:D9:DD:1D:82:4B:73:BB:62:C5:FB:04';
+
+export function isValidGoogleClientId(value: string | undefined | null): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  return /^[0-9]+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com$/.test(trimmed);
+}
 
 export interface GoogleUserProfile {
   email: string;
@@ -316,19 +327,47 @@ export async function exchangeGoogleAuthCodeForTokens(params: {
 
 /**
  * Native Android (Capacitor) sign-in using OAuth 2.0 Authorization Code + PKCE in Chrome Custom Tabs.
+ * - When using a Web OAuth Client ID (recommended & easiest): starts a temporary 127.0.0.1:42813
+ *   loopback receiver in MainActivity so Google accepts the redirect URI without needing SHA-1/Android client setup.
+ * - When using a dedicated Android OAuth Client ID: uses com.personal.memoryhub:/oauth2redirect directly.
  * Returns a real permanent refresh_token so Android never disconnects after 1 hour.
  */
 async function signInWithGoogleNativeAndroid(options: {
   clientId: string;
   clientSecret?: string;
+  useLoopbackRedirect: boolean;
   scopes: string[];
 }): Promise<GoogleSignInResult> {
   const { verifier, challenge } = await generatePkcePair();
   const stateToken = base64UrlEncode(crypto.getRandomValues(new Uint8Array(16)));
 
+  const androidBridge = (window as unknown as {
+    MemoryHubAndroidBridge?: {
+      startOAuthLoopbackServer?: (port: number) => boolean;
+      stopOAuthLoopbackServer?: () => void;
+    };
+  }).MemoryHubAndroidBridge;
+
+  let redirectUri = ANDROID_OAUTH_REDIRECT_URI;
+  let loopbackStarted = false;
+
+  if (options.useLoopbackRedirect) {
+    if (androidBridge?.startOAuthLoopbackServer) {
+      loopbackStarted = Boolean(androidBridge.startOAuthLoopbackServer(ANDROID_LOOPBACK_PORT));
+    }
+    if (!loopbackStarted) {
+      return {
+        success: false,
+        error:
+          'Could not start local OAuth redirect server on Android. Rebuild/reinstall the latest APK or enter a dedicated Android OAuth Client ID.',
+      };
+    }
+    redirectUri = ANDROID_LOOPBACK_REDIRECT_URI;
+  }
+
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authUrl.searchParams.set('client_id', options.clientId);
-  authUrl.searchParams.set('redirect_uri', ANDROID_OAUTH_REDIRECT_URI);
+  authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('scope', options.scopes.join(' '));
   authUrl.searchParams.set('access_type', 'offline');
@@ -339,12 +378,28 @@ async function signInWithGoogleNativeAndroid(options: {
 
   return new Promise<GoogleSignInResult>((resolve) => {
     let settled = false;
+    let handlingCallback = false;
     let urlHandle: { remove: () => Promise<void> } | null = null;
     let browserHandle: { remove: () => Promise<void> } | null = null;
+
+    const onWindowCallback = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ url?: string }>).detail;
+      if (detail?.url) {
+        void handleCallbackUrl(detail.url);
+      }
+    };
 
     const cleanup = () => {
       urlHandle?.remove().catch(() => {});
       browserHandle?.remove().catch(() => {});
+      window.removeEventListener('memoryhub-oauth-callback', onWindowCallback);
+      if (loopbackStarted) {
+        try {
+          androidBridge?.stopOAuthLoopbackServer?.();
+        } catch {
+          // ignore
+        }
+      }
     };
 
     const finish = (result: GoogleSignInResult) => {
@@ -354,48 +409,60 @@ async function signInWithGoogleNativeAndroid(options: {
       resolve(result);
     };
 
-    Promise.all([
-      CapacitorApp.addListener('appUrlOpen', async (event) => {
-        if (!event.url || !event.url.startsWith(ANDROID_OAUTH_REDIRECT_URI)) return;
-        try {
-          await Browser.close();
-        } catch {
-          // Ignore close errors
+    const handleCallbackUrl = async (rawUrl: string) => {
+      if (settled || handlingCallback) return;
+      if (!rawUrl || !rawUrl.startsWith(ANDROID_OAUTH_REDIRECT_URI)) return;
+      handlingCallback = true;
+      try {
+        await Browser.close();
+      } catch {
+        // Ignore close errors
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        const error = parsed.searchParams.get('error');
+        if (error) {
+          finish({ success: false, error: `Google sign-in denied: ${error}` });
+          return;
         }
-        try {
-          const parsed = new URL(event.url);
-          const error = parsed.searchParams.get('error');
-          if (error) {
-            finish({ success: false, error: `Google sign-in denied: ${error}` });
-            return;
-          }
-          const returnedState = parsed.searchParams.get('state');
-          if (returnedState && returnedState !== stateToken) {
-            finish({ success: false, error: 'OAuth state mismatch. Please try again.' });
-            return;
-          }
-          const code = parsed.searchParams.get('code');
-          if (!code) {
-            finish({ success: false, error: 'Missing authorization code from Google.' });
-            return;
-          }
-          const tokenRes = await exchangeGoogleAuthCodeForTokens({
-            code,
-            clientId: options.clientId,
-            clientSecret: options.clientSecret,
-            redirectUri: ANDROID_OAUTH_REDIRECT_URI,
-            codeVerifier: verifier,
-          });
-          finish(tokenRes);
-        } catch (err: any) {
-          finish({ success: false, error: err?.message || 'Failed to parse OAuth callback.' });
+        const returnedState = parsed.searchParams.get('state');
+        if (returnedState && returnedState !== stateToken) {
+          finish({ success: false, error: 'OAuth state mismatch. Please try again.' });
+          return;
+        }
+        const code = parsed.searchParams.get('code');
+        if (!code) {
+          finish({ success: false, error: 'Missing authorization code from Google.' });
+          return;
+        }
+        const tokenRes = await exchangeGoogleAuthCodeForTokens({
+          code,
+          clientId: options.clientId,
+          clientSecret: options.clientSecret,
+          redirectUri,
+          codeVerifier: verifier,
+        });
+        finish(tokenRes);
+      } catch (err: any) {
+        finish({ success: false, error: err?.message || 'Failed to parse OAuth callback.' });
+      }
+    };
+
+    window.addEventListener('memoryhub-oauth-callback', onWindowCallback);
+
+    Promise.all([
+      CapacitorApp.addListener('appUrlOpen', (event) => {
+        if (event.url) {
+          void handleCallbackUrl(event.url);
         }
       }),
       Browser.addListener('browserFinished', () => {
-        // Give appUrlOpen a brief moment to deliver the redirect before assuming cancellation
+        // Give appUrlOpen / loopback event a brief moment to deliver the redirect before assuming cancellation
         window.setTimeout(() => {
-          finish({ success: false, error: 'Google sign-in was cancelled.' });
-        }, 1200);
+          if (!handlingCallback) {
+            finish({ success: false, error: 'Google sign-in was cancelled.' });
+          }
+        }, 1500);
       }),
     ])
       .then(([uHandle, bHandle]) => {
@@ -431,24 +498,45 @@ export async function signInWithGoogleOAuth(
 
   // Native Android path (Capacitor)
   if (Capacitor.isNativePlatform()) {
-    const effectiveAndroidId =
-      extractGoogleClientId(options?.androidClientId || '') ||
-      options?.androidClientId?.trim() ||
-      extractGoogleClientId(clientId) ||
-      clientId?.trim();
+    const rawAndroidInput = options?.androidClientId?.trim() || '';
+    const rawWebInput = clientId?.trim() || '';
 
-    if (!effectiveAndroidId) {
+    if (rawAndroidInput) {
+      const cleanedAndroidId = extractGoogleClientId(rawAndroidInput) || rawAndroidInput;
+      if (!isValidGoogleClientId(cleanedAndroidId)) {
+        return {
+          success: false,
+          error:
+            'Android OAuth Client ID looks invalid (must end with .apps.googleusercontent.com). Clear it to use your Web Client ID, or paste a valid Android OAuth Client ID.',
+        };
+      }
+      return signInWithGoogleNativeAndroid({
+        clientId: cleanedAndroidId,
+        clientSecret: undefined,
+        useLoopbackRedirect: false,
+        scopes,
+      });
+    }
+
+    const cleanedWebId = extractGoogleClientId(rawWebInput) || rawWebInput;
+    if (!cleanedWebId) {
       return {
         success: false,
-        error: 'Enter your Google Android OAuth Client ID (or Web Client ID + Secret) in Settings.',
+        error: 'Enter your Google OAuth Client ID in Settings first.',
+      };
+    }
+    if (!isValidGoogleClientId(cleanedWebId)) {
+      return {
+        success: false,
+        error:
+          'Google OAuth Client ID looks invalid (must look like 123456-abc.apps.googleusercontent.com). Please copy the full Client ID from Google Cloud Console.',
       };
     }
 
-    // Only pass clientSecret if falling back to the Web Client ID (native Android OAuth clients have no secret)
-    const usingDedicatedAndroidId = Boolean(options?.androidClientId?.trim());
     return signInWithGoogleNativeAndroid({
-      clientId: effectiveAndroidId,
-      clientSecret: usingDedicatedAndroidId ? undefined : options?.clientSecret,
+      clientId: cleanedWebId,
+      clientSecret: options?.clientSecret,
+      useLoopbackRedirect: true,
       scopes,
     });
   }
@@ -458,6 +546,13 @@ export async function signInWithGoogleOAuth(
     return {
       success: false,
       error: 'Google Client ID is missing. Please enter your OAuth 2.0 Web Client ID in Settings.',
+    };
+  }
+  if (!isValidGoogleClientId(cleanClientId)) {
+    return {
+      success: false,
+      error:
+        'Google OAuth Client ID looks invalid (must end with .apps.googleusercontent.com). Please verify the full Client ID in Google Cloud Console.',
     };
   }
 

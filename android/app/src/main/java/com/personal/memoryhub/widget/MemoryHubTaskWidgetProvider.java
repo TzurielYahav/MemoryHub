@@ -26,6 +26,7 @@ public class MemoryHubTaskWidgetProvider extends AppWidgetProvider {
     public static final String PREFS_NAME = "CapacitorStorage";
     public static final String SNAPSHOT_KEY = "memoryhub_android_widget_snapshot";
     public static final String COMPLETED_IDS_KEY = "memoryhub_widget_completed_ids";
+    public static final String PENDING_TASKS_KEY = "memoryhub_widget_pending_tasks";
     public static final String ACTION_WIDGET_ROW_CLICK = "com.personal.memoryhub.widget.ACTION_WIDGET_ROW_CLICK";
     public static final String EXTRA_TASK_ID = "extra_task_id";
     public static final String EXTRA_ROW_ACTION = "extra_row_action";
@@ -85,7 +86,7 @@ public class MemoryHubTaskWidgetProvider extends AppWidgetProvider {
         // 3 Top Icon Buttons
         views.setOnClickPendingIntent(
             R.id.btn_quick_add_task,
-            buildDeepLinkPendingIntent(context, "memoryhub://quick-capture?mode=quick-task", 101)
+            buildQuickAddTaskPendingIntent(context, 101)
         );
         views.setOnClickPendingIntent(
             R.id.btn_quick_text_agent,
@@ -119,6 +120,20 @@ public class MemoryHubTaskWidgetProvider extends AppWidgetProvider {
         views.setPendingIntentTemplate(R.id.list_widget_tasks, rowPendingIntent);
 
         appWidgetManager.updateAppWidget(appWidgetId, views);
+    }
+
+    private PendingIntent buildQuickAddTaskPendingIntent(Context context, int requestCode) {
+        Intent intent = new Intent(context, QuickAddTaskActivity.class);
+        intent.setFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TASK
+                | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        );
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getActivity(context, requestCode, intent, flags);
     }
 
     private PendingIntent buildDeepLinkPendingIntent(

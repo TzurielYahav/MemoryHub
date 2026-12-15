@@ -60,6 +60,7 @@ export interface GeminiLiveCallbacks {
   onModelResolved?: (modelId: string) => void;
   onLiveTranscript?: (info: { userText: string; assistantText: string }) => void;
   onToolActivity?: (label: string) => void;
+  onAudioLevel?: (level: number, source: 'user' | 'assistant') => void;
   onTurnComplete: (turn: GeminiLiveTurnPayload) => void;
   onError: (message: string, kind?: GeminiLiveErrorKind) => void;
 }
@@ -784,9 +785,25 @@ LIVE VOICE MODE INSTRUCTIONS:
 
     this.inputProcessor.onaudioprocess = (ev) => {
       if (this.isStopped || this.isMuted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (this.isMuted) {
+          this.callbacks.onAudioLevel?.(0, 'user');
+        }
         return;
       }
       const inputData = ev.inputBuffer.getChannelData(0);
+
+      // Compute normalized RMS voice activity level (0..1) for the Live Voice glow indicator
+      if (this.callbacks.onAudioLevel && this.activePlaybackSources.size === 0) {
+        let sumSq = 0;
+        for (let i = 0; i < inputData.length; i += 4) {
+          const s = inputData[i];
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / (inputData.length / 4));
+        const normalized = Math.min(1, Math.max(0, (rms - 0.008) * 7.5));
+        this.callbacks.onAudioLevel(normalized, 'user');
+      }
+
       const base64Pcm = downsampleTo16kPcmBase64(inputData, this.inputAudioCtx!.sampleRate);
 
       try {
@@ -817,6 +834,17 @@ LIVE VOICE MODE INSTRUCTIONS:
 
     const floatSamples = decodeBase64Pcm24kToFloat32(base64Pcm);
     if (floatSamples.length === 0) return;
+
+    if (this.callbacks.onAudioLevel) {
+      let sumSq = 0;
+      for (let i = 0; i < floatSamples.length; i += 4) {
+        const s = floatSamples[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / (floatSamples.length / 4));
+      const normalized = Math.min(1, Math.max(0.18, rms * 4.5));
+      this.callbacks.onAudioLevel(normalized, 'assistant');
+    }
 
     const buffer = ctx.createBuffer(1, floatSamples.length, 24000);
     buffer.getChannelData(0).set(floatSamples);

@@ -15,6 +15,7 @@
 
 import {
   AIProviderId,
+  AgentChatAttachment,
   AgentConversation,
   AgentEditProposal,
   AgentMemoryItem,
@@ -188,7 +189,7 @@ ${foldersText}
 === WORKSPACE ITEM COUNTS (QUERY VIA TOOLS) ===
 - Open Tasks: ${openTasksCount} (Completed: ${completedTasksCount}) -> use list_tasks
 - Pages (Documents): ${pagesCount} | Uploaded Files: ${filesCount} -> use list_pages_and_files / read_page / read_file
-- Meeting Notes: ${meetingsCount} -> use list_meetings / read_meeting
+- Meeting Notes: ${meetingsCount} -> use list_meetings / search_meetings / read_meeting / update_meeting_notes / rename_meeting_speaker / apply_meeting_task_suggestion / retranscribe_meeting
 - Calendar Events: ${eventsCount} -> use list_events
 - Allowed Gmail Messages: ${allowedEmailsCount} -> use list_emails / read_email
 
@@ -252,6 +253,8 @@ function describeRunningTool(name: string, args: Record<string, any>): string {
       return 'Listing pages & files...';
     case 'list_meetings':
       return 'Listing meeting notes...';
+    case 'search_meetings':
+      return `Searching meetings for "${String(args.query || '')}"...`;
     case 'list_emails':
       return 'Checking allowlisted emails...';
     case 'search_workspace':
@@ -294,6 +297,16 @@ function describeRunningTool(name: string, args: Record<string, any>): string {
       return `Creating canvas "${String(args.title || '')}"...`;
     case 'propose_canvas_edit':
       return 'Preparing visual canvas diff proposal...';
+    case 'rename_meeting_speaker':
+      return `Renaming speaker to "${String(args.newName || '')}"...`;
+    case 'update_meeting_notes':
+      return 'Updating meeting notes...';
+    case 'apply_meeting_task_suggestion':
+      return args.decision === 'reject'
+        ? 'Dismissing meeting action item...'
+        : 'Adding meeting action item to tasks...';
+    case 'retranscribe_meeting':
+      return 'Transcribing meeting with Gemini Native Audio...';
     default:
       return `Running ${name}...`;
   }
@@ -328,6 +341,30 @@ function supportsGeminiThinkingConfig(modelId: string): boolean {
   return !lower.startsWith('gemini-1.5') && !lower.startsWith('gemini-2.0');
 }
 
+function splitBase64DataUrl(dataUrl: string): { mimeType: string; data: string } | null {
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl);
+  if (!m) return null;
+  return { mimeType: m[1], data: m[2] };
+}
+
+function buildTextWithAttachments(
+  userPrompt: string,
+  attachments?: AgentChatAttachment[]
+): string {
+  if (!attachments || attachments.length === 0) return userPrompt;
+  const notes: string[] = [];
+  for (const att of attachments) {
+    if (att.textContent && att.textContent.trim()) {
+      notes.push(
+        `[Attached file: ${att.name} (${att.mimeType})]\n${att.textContent.slice(0, 12000)}`
+      );
+    } else {
+      notes.push(`[Attached file: ${att.name} (${att.mimeType})]`);
+    }
+  }
+  return `${userPrompt}\n\n${notes.join('\n\n')}`;
+}
+
 async function runGeminiGraph(
   apiKey: string,
   modelId: string,
@@ -336,13 +373,27 @@ async function runGeminiGraph(
   userPrompt: string,
   executeBatch: BatchExecutorFn,
   lifecycle: GraphLifecycleCallbacks,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  attachments?: AgentChatAttachment[]
 ): Promise<{ reply: string; modelUsed: string; error?: string }> {
   const contents: any[] = recentMessages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
-  contents.push({ role: 'user', parts: [{ text: userPrompt }] });
+  const userParts: any[] = [{ text: buildTextWithAttachments(userPrompt, attachments) }];
+  for (const att of attachments || []) {
+    if (!att.dataUrl) continue;
+    const isBinarySupported =
+      att.mimeType.startsWith('image/') ||
+      att.mimeType === 'application/pdf' ||
+      att.mimeType.startsWith('audio/');
+    if (!isBinarySupported) continue;
+    const parsed = splitBase64DataUrl(att.dataUrl);
+    if (parsed) {
+      userParts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+    }
+  }
+  contents.push({ role: 'user', parts: userParts });
 
   const tools = [
     {
@@ -483,15 +534,31 @@ async function runOpenAIGraph(
   recentMessages: AgentMessage[],
   userPrompt: string,
   executeBatch: BatchExecutorFn,
-  lifecycle: GraphLifecycleCallbacks
+  lifecycle: GraphLifecycleCallbacks,
+  attachments?: AgentChatAttachment[]
 ): Promise<{ reply: string; modelUsed: string; error?: string }> {
+  const promptWithText = buildTextWithAttachments(userPrompt, attachments);
+  const imageAttachments = (attachments || []).filter(
+    (att) => att.dataUrl && att.mimeType.startsWith('image/')
+  );
+  const userContent: any =
+    imageAttachments.length > 0
+      ? [
+          { type: 'text', text: promptWithText },
+          ...imageAttachments.map((img) => ({
+            type: 'image_url',
+            image_url: { url: img.dataUrl },
+          })),
+        ]
+      : promptWithText;
+
   const messages: any[] = [
     { role: 'system', content: systemPrompt },
     ...recentMessages.map((m) => ({
       role: m.role,
       content: m.content,
     })),
-    { role: 'user', content: userPrompt },
+    { role: 'user', content: userContent },
   ];
 
   const tools = AGENT_TOOL_DEFINITIONS.map((t) => ({
@@ -593,14 +660,32 @@ async function runClaudeGraph(
   recentMessages: AgentMessage[],
   userPrompt: string,
   executeBatch: BatchExecutorFn,
-  lifecycle: GraphLifecycleCallbacks
+  lifecycle: GraphLifecycleCallbacks,
+  attachments?: AgentChatAttachment[]
 ): Promise<{ reply: string; modelUsed: string; error?: string }> {
+  const promptWithText = buildTextWithAttachments(userPrompt, attachments);
+  const imageBlocks: any[] = [];
+  for (const att of attachments || []) {
+    if (!att.dataUrl || !att.mimeType.startsWith('image/')) continue;
+    const parsed = splitBase64DataUrl(att.dataUrl);
+    if (parsed) {
+      imageBlocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: parsed.mimeType, data: parsed.data },
+      });
+    }
+  }
+  const userContent: any =
+    imageBlocks.length > 0
+      ? [...imageBlocks, { type: 'text', text: promptWithText }]
+      : promptWithText;
+
   const messages: any[] = [
     ...recentMessages.map((m) => ({
       role: m.role,
       content: m.content,
     })),
-    { role: 'user', content: userPrompt },
+    { role: 'user', content: userContent },
   ];
 
   const tools = AGENT_TOOL_DEFINITIONS.map((t) => ({
@@ -695,7 +780,8 @@ export async function runAgentTurn(
   executors: AgentToolExecutors,
   conversation?: AgentConversation,
   onProgress?: (progress: LiveAgentProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  attachments?: AgentChatAttachment[]
 ): Promise<AgentTurnResult> {
   const isHebrew = /[\u0590-\u05FF]/.test(userPrompt);
   const { rollingSummary, recentMessages } = buildConversationWindow(conversation);
@@ -955,7 +1041,8 @@ export async function runAgentTurn(
         userPrompt,
         executeBatch,
         lifecycle,
-        signal
+        signal,
+        attachments
       );
     } else if (selectedProvider === 'openai') {
       loopRes = await runOpenAIGraph(
@@ -965,7 +1052,8 @@ export async function runAgentTurn(
         recentMessages,
         userPrompt,
         executeBatch,
-        lifecycle
+        lifecycle,
+        attachments
       );
     } else {
       loopRes = await runClaudeGraph(
@@ -975,7 +1063,8 @@ export async function runAgentTurn(
         recentMessages,
         userPrompt,
         executeBatch,
-        lifecycle
+        lifecycle,
+        attachments
       );
     }
 
