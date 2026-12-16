@@ -64,6 +64,7 @@ const VALID_SHAPES: CanvasShapeType[] = [
   'rounded_rect',
   'circle',
   'diamond',
+  'line',
   'sticky_note',
   'text',
   'image',
@@ -83,6 +84,7 @@ export function getDefaultDimensionsForShape(shape: CanvasShapeType, text: strin
   const len = text.length;
   if (shape === 'diamond') return { width: 170, height: 110 };
   if (shape === 'circle') return { width: 130, height: 130 };
+  if (shape === 'line') return { width: 220, height: 24 };
   if (shape === 'sticky_note') return { width: 200, height: 140 };
   if (shape === 'text') return { width: Math.max(160, Math.min(300, len * 8 + 40)), height: 52 };
   const width = len > 45 ? 240 : 200;
@@ -113,19 +115,30 @@ export function createStyledCanvasNode(
     x: typeof input.x === 'number' && Number.isFinite(input.x) ? input.x : 120,
     y: typeof input.y === 'number' && Number.isFinite(input.y) ? input.y : 120,
     width:
-      typeof input.width === 'number' && input.width >= 60 ? input.width : dims.width,
+      typeof input.width === 'number' && input.width >= (type === 'line' ? 24 : 60)
+        ? input.width
+        : dims.width,
     height:
-      typeof input.height === 'number' && input.height >= 40 ? input.height : dims.height,
-    text: String(input.text || ''),
-    fillColor: input.fillColor || (type === 'text' ? 'transparent' : theme.fill),
+      typeof input.height === 'number' && input.height >= (type === 'line' ? 24 : 40)
+        ? input.height
+        : dims.height,
+    text: type === 'line' ? '' : String(input.text || ''),
+    fillColor:
+      input.fillColor || (type === 'text' || type === 'line' ? 'transparent' : theme.fill),
     borderColor: input.borderColor || (type === 'text' ? 'transparent' : theme.border),
     borderStyle: type === 'text' ? 'none' : 'solid',
-    borderWidth: type === 'text' ? 0 : 2,
+    borderWidth: type === 'text' ? 0 : type === 'line' ? 3 : 2,
     textColor: input.textColor || theme.text,
     fontSize: typeof input.fontSize === 'number' ? input.fontSize : 14,
     textAlign: 'center',
     verticalAlign: 'center',
     bold: input.bold ?? (type === 'diamond' || zIndex === 1),
+    ...(type === 'line'
+      ? {
+          lineStart: { rx: 0, ry: 0.5 },
+          lineEnd: { rx: 1, ry: 0.5 },
+        }
+      : {}),
     zIndex,
   };
 }

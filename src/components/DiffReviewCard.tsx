@@ -146,6 +146,23 @@ const CanvasSvgPreview: React.FC<{
                 stroke={node.borderColor || '#F59E0B'}
                 strokeWidth={node.borderWidth || 2}
               />
+            ) : node.type === 'line' ? (
+              <line
+                x1={node.x + (node.lineStart?.rx ?? 0) * node.width}
+                y1={node.y + (node.lineStart?.ry ?? 0.5) * node.height}
+                x2={node.x + (node.lineEnd?.rx ?? 1) * node.width}
+                y2={node.y + (node.lineEnd?.ry ?? 0.5) * node.height}
+                stroke={node.borderColor || '#4F46E5'}
+                strokeWidth={Math.max(2, node.borderWidth || 3)}
+                strokeLinecap="round"
+                strokeDasharray={
+                  node.borderStyle === 'dashed'
+                    ? '8 5'
+                    : node.borderStyle === 'dotted'
+                    ? '2 5'
+                    : undefined
+                }
+              />
             ) : (
               <rect
                 x={node.x}

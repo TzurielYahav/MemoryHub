@@ -34,6 +34,8 @@ import {
   RotateCcw,
   ArrowLeftRight,
   History,
+  AlignHorizontalSpaceAround,
+  AlignVerticalSpaceAround,
 } from 'lucide-react';
 import {
   AnchorSide,
@@ -44,6 +46,18 @@ import {
 } from '../types/domain';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { detectTextDirection, useTranslations } from '../i18n/translations';
+import {
+  CanvasGuide,
+  ResizeHandle,
+  buildLineBoundsFromEndpoints,
+  computeDragSnapAndGuides,
+  computeResizedNodeRect,
+  distributeNodesEvenly,
+  getLineWorldEndpoints,
+  getNextFrontZIndex,
+  snapLineEndpoint,
+} from '../services/canvasGeometry';
+import { CanvasColorPickerButton } from './CanvasColorPickerPopover';
 
 interface CanvasEditorViewProps {
   projectId: string;
@@ -69,13 +83,6 @@ interface ContextMenuState {
   worldY: number;
   targetType: 'node' | 'connector' | 'canvas';
   targetId?: string;
-}
-
-interface AlignmentGuide {
-  type: 'vertical' | 'horizontal';
-  pos: number; // x for vertical, y for horizontal
-  start: number; // minY for vertical, minX for horizontal
-  end: number; // maxY for vertical, maxX for horizontal
 }
 
 const SHAPE_COLORS = [
@@ -360,8 +367,15 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
   const [canvasTool, setCanvasTool] = useState<'pan' | 'select'>('pan');
   const [isSpacePressed, setIsSpacePressed] = useState(false);
 
-  // Smart Alignment Guides State (Requirement 4)
-  const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
+  // Smart Alignment & Equal-Spacing Guides State
+  const [alignmentGuides, setAlignmentGuides] = useState<CanvasGuide[]>([]);
+  const [recentColors, setRecentColors] = useState<string[]>([]);
+
+  const recordRecentColor = useCallback((color: string) => {
+    const upper = color.toUpperCase();
+    if (!upper || upper === 'TRANSPARENT') return;
+    setRecentColors((prev) => [upper, ...prev.filter((c) => c !== upper)].slice(0, 10));
+  }, []);
 
   // Undo / Redo Stacks
   const [undoStack, setUndoStack] = useState<HistorySnapshot[]>([]);
@@ -382,13 +396,23 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
     initialPositions: Record<string, { x: number; y: number }>;
   } | null>(null);
 
-  // Resizing Node State
+  // Resizing Node State (supports all 4 corners and 4 sides)
   const [resizingNode, setResizingNode] = useState<{
     nodeId: string;
+    handle: ResizeHandle;
     startX: number;
     startY: number;
+    initX: number;
+    initY: number;
     initW: number;
     initH: number;
+  } | null>(null);
+
+  // Dragging either endpoint of a 'line' shape
+  const [draggingLineEndpoint, setDraggingLineEndpoint] = useState<{
+    nodeId: string;
+    end: 'start' | 'end';
+    fixedPt: { x: number; y: number };
   } | null>(null);
 
   // Panning Canvas State
@@ -519,6 +543,8 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
       const width =
         type === 'circle' || type === 'diamond'
           ? 160
+          : type === 'line'
+          ? 220
           : type === 'sticky_note'
           ? 200
           : type === 'image'
@@ -527,6 +553,8 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
       const height =
         type === 'circle' || type === 'diamond'
           ? 160
+          : type === 'line'
+          ? 24
           : type === 'sticky_note'
           ? 160
           : type === 'image'
@@ -535,6 +563,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
 
       const defaultX = Math.round(140 + ((activeCanvas.nodes.length * 35) % 350));
       const defaultY = Math.round(120 + ((activeCanvas.nodes.length * 30) % 240));
+      const nextZIndex = getNextFrontZIndex(activeCanvas.nodes);
 
       const newNode: CanvasNode = {
         id: `node-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -544,17 +573,22 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
         width,
         height,
         text:
-          type === 'image'
+          type === 'image' || type === 'line'
             ? ''
             : type === 'sticky_note'
             ? 'פתקית חדשה / Sticky Note'
             : type === 'text'
             ? 'Label / כותרת'
             : 'New Shape / צורה חדשה',
-        fillColor: type === 'text' ? 'transparent' : type === 'image' ? '#FFFFFF' : palette.fill,
+        fillColor:
+          type === 'text' || type === 'line'
+            ? 'transparent'
+            : type === 'image'
+            ? '#FFFFFF'
+            : palette.fill,
         borderColor: type === 'text' ? 'transparent' : palette.border,
         borderStyle: 'solid',
-        borderWidth: type === 'text' ? 0 : 2,
+        borderWidth: type === 'text' ? 0 : type === 'line' ? 3 : 2,
         textColor: palette.text,
         fontSize: 14,
         textAlign: 'center',
@@ -565,7 +599,13 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
           type === 'image'
             ? 'https://images.unsplash.com/photo-1555066931-4365d14bab8c?auto=format&fit=crop&w=500&q=80'
             : undefined,
-        zIndex: activeCanvas.nodes.length + 1,
+        ...(type === 'line'
+          ? {
+              lineStart: { rx: 0, ry: 0.5 },
+              lineEnd: { rx: 1, ry: 0.5 },
+            }
+          : {}),
+        zIndex: nextZIndex,
       };
 
       updateCanvas(activeCanvas.id, {
@@ -779,16 +819,32 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
     (direction: 'front' | 'back' | 'forward' | 'backward') => {
       if (!activeCanvas || selectedNodeIds.length === 0) return;
       pushUndoSnapshot(activeCanvas);
-      const maxZ = Math.max(1, ...activeCanvas.nodes.map((n) => n.zIndex));
-      const minZ = Math.min(1, ...activeCanvas.nodes.map((n) => n.zIndex));
+      const maxZ = Math.max(0, ...activeCanvas.nodes.map((n) => n.zIndex || 0));
+      const minZ = Math.min(...activeCanvas.nodes.map((n) => n.zIndex || 0));
       updateCanvas(activeCanvas.id, {
         nodes: activeCanvas.nodes.map((n) => {
-          if (!selectedNodeIds.includes(n.id)) return n;
+          if (!selectedNodeIds.includes(n.id)) {
+            if (direction === 'back' && minZ <= 1) {
+              return { ...n, zIndex: (n.zIndex || 0) + 1 };
+            }
+            return n;
+          }
           if (direction === 'front') return { ...n, zIndex: maxZ + 1 };
-          if (direction === 'back') return { ...n, zIndex: Math.max(0, minZ - 1) };
-          if (direction === 'forward') return { ...n, zIndex: n.zIndex + 1 };
-          return { ...n, zIndex: Math.max(0, n.zIndex - 1) };
+          if (direction === 'back') return { ...n, zIndex: minZ <= 1 ? 1 : minZ - 1 };
+          if (direction === 'forward') return { ...n, zIndex: (n.zIndex || 0) + 1 };
+          return { ...n, zIndex: Math.max(0, (n.zIndex || 0) - 1) };
         }),
+      });
+    },
+    [activeCanvas, selectedNodeIds, pushUndoSnapshot, updateCanvas]
+  );
+
+  const distributeSelection = useCallback(
+    (axis: 'horizontal' | 'vertical') => {
+      if (!activeCanvas || selectedNodeIds.length < 3) return;
+      pushUndoSnapshot(activeCanvas);
+      updateCanvas(activeCanvas.id, {
+        nodes: distributeNodesEvenly(activeCanvas.nodes, selectedNodeIds, axis),
       });
     },
     [activeCanvas, selectedNodeIds, pushUndoSnapshot, updateCanvas]
@@ -888,6 +944,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
         setDraggingConnector(null);
         setReconnectingConnector(null);
         setBendingConnector(null);
+        setDraggingLineEndpoint(null);
         setSelectionBox(null);
         setAlignmentGuides([]);
         if (!isEditingText) {
@@ -1210,6 +1267,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
 
     for (const otherNode of activeCanvas.nodes) {
       if (excludeNodeId && otherNode.id === excludeNodeId) continue;
+      if (otherNode.type === 'line') continue;
       for (const side of ANCHOR_SIDES) {
         const anchorPt = getAnchorCoordinates(otherNode, side);
         const d = Math.hypot(worldPt.x - anchorPt.x, worldPt.y - anchorPt.y);
@@ -1289,134 +1347,136 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
       return;
     }
 
-    // 4. Dragging Shape(s) + Smart Alignment Guide Lines (Requirement 4)
+    // 3b. Dragging either endpoint of a 'line' shape (free resize + angle + axis/edge snap)
+    if (draggingLineEndpoint) {
+      const rawWorldPt = screenToWorld(e.clientX, e.clientY);
+      const snappedAnglePt = snapLineEndpoint(
+        draggingLineEndpoint.fixedPt,
+        rawWorldPt,
+        e.shiftKey,
+        7
+      );
+
+      let nextPt = snappedAnglePt;
+      const activeGuides: CanvasGuide[] = [];
+
+      if (!e.altKey) {
+        const SNAP_THRESHOLD = 6;
+        const otherNodes = activeCanvas.nodes.filter(
+          (n) => n.id !== draggingLineEndpoint.nodeId
+        );
+        let bestXDiff = SNAP_THRESHOLD + 1;
+        let snapX: number | null = null;
+        let bestYDiff = SNAP_THRESHOLD + 1;
+        let snapY: number | null = null;
+
+        for (const other of otherNodes) {
+          for (const ox of [other.x, other.x + other.width / 2, other.x + other.width]) {
+            const d = Math.abs(nextPt.x - ox);
+            if (d <= SNAP_THRESHOLD && d < bestXDiff) {
+              bestXDiff = d;
+              snapX = ox;
+            }
+          }
+          for (const oy of [other.y, other.y + other.height / 2, other.y + other.height]) {
+            const d = Math.abs(nextPt.y - oy);
+            if (d <= SNAP_THRESHOLD && d < bestYDiff) {
+              bestYDiff = d;
+              snapY = oy;
+            }
+          }
+        }
+
+        if (snapX !== null) nextPt = { ...nextPt, x: Math.round(snapX) };
+        if (snapY !== null) nextPt = { ...nextPt, y: Math.round(snapY) };
+
+        for (const other of otherNodes) {
+          for (const ox of [other.x, other.x + other.width / 2, other.x + other.width]) {
+            if (Math.abs(nextPt.x - ox) <= 1) {
+              activeGuides.push({
+                type: 'vertical',
+                pos: ox,
+                start: Math.min(nextPt.y, other.y) - 20,
+                end: Math.max(nextPt.y, other.y + other.height) + 20,
+              });
+            }
+          }
+          for (const oy of [other.y, other.y + other.height / 2, other.y + other.height]) {
+            if (Math.abs(nextPt.y - oy) <= 1) {
+              activeGuides.push({
+                type: 'horizontal',
+                pos: oy,
+                start: Math.min(nextPt.x, other.x) - 20,
+                end: Math.max(nextPt.x, other.x + other.width) + 20,
+              });
+            }
+          }
+        }
+      }
+
+      const p1 =
+        draggingLineEndpoint.end === 'start' ? nextPt : draggingLineEndpoint.fixedPt;
+      const p2 =
+        draggingLineEndpoint.end === 'end' ? nextPt : draggingLineEndpoint.fixedPt;
+      const bounds = buildLineBoundsFromEndpoints(p1, p2);
+
+      setAlignmentGuides(activeGuides);
+      updateCanvas(activeCanvas.id, {
+        nodes: activeCanvas.nodes.map((n) =>
+          n.id === draggingLineEndpoint.nodeId ? { ...n, ...bounds } : n
+        ),
+      });
+      return;
+    }
+
+    // 4. Dragging Shape(s) + Smart Alignment & Equal-Spacing Guide Lines
     if (draggingNode) {
       const rawDx = (e.clientX - draggingNode.startX) / zoom;
       const rawDy = (e.clientY - draggingNode.startY) / zoom;
 
       let finalDx = rawDx;
       let finalDy = rawDy;
-      const activeGuides: AlignmentGuide[] = [];
+      let activeGuides: CanvasGuide[] = [];
 
-      const primaryInit = draggingNode.initialPositions[draggingNode.nodeId];
-      const primaryNode = activeCanvas.nodes.find((n) => n.id === draggingNode.nodeId);
+      const draggedNodes = activeCanvas.nodes.filter(
+        (n) => Boolean(draggingNode.initialPositions[n.id])
+      );
 
-      if (primaryInit && primaryNode && !e.altKey) {
-        const SNAP_THRESHOLD = 6;
-        const proposedX = primaryInit.x + rawDx;
-        const proposedY = primaryInit.y + rawDy;
-        const w = primaryNode.width;
-        const h = primaryNode.height;
+      if (draggedNodes.length > 0) {
+        const minInitX = Math.min(
+          ...draggedNodes.map((n) => draggingNode.initialPositions[n.id].x)
+        );
+        const minInitY = Math.min(
+          ...draggedNodes.map((n) => draggingNode.initialPositions[n.id].y)
+        );
+        const maxInitRight = Math.max(
+          ...draggedNodes.map((n) => draggingNode.initialPositions[n.id].x + n.width)
+        );
+        const maxInitBottom = Math.max(
+          ...draggedNodes.map((n) => draggingNode.initialPositions[n.id].y + n.height)
+        );
+
+        const draggedInitBox = {
+          x: minInitX,
+          y: minInitY,
+          width: maxInitRight - minInitX,
+          height: maxInitBottom - minInitY,
+        };
 
         const otherNodes = activeCanvas.nodes.filter(
           (n) => !draggingNode.initialPositions[n.id]
         );
 
-        // Find best Vertical Guide (X alignment: left, center, right)
-        let bestXDiff = SNAP_THRESHOLD + 1;
-        let snapDeltaX = 0;
-
-        const myXPoints = [
-          { val: proposedX, offset: 0 },
-          { val: proposedX + w / 2, offset: w / 2 },
-          { val: proposedX + w, offset: w },
-        ];
-
-        for (const other of otherNodes) {
-          const otherXPoints = [
-            other.x,
-            other.x + other.width / 2,
-            other.x + other.width,
-          ];
-          for (const myPt of myXPoints) {
-            for (const otherX of otherXPoints) {
-              const diff = Math.abs(myPt.val - otherX);
-              if (diff <= SNAP_THRESHOLD && diff < bestXDiff) {
-                bestXDiff = diff;
-                snapDeltaX = otherX - myPt.val;
-              }
-            }
-          }
-        }
-
-        if (bestXDiff <= SNAP_THRESHOLD) {
-          finalDx = rawDx + snapDeltaX;
-        }
-
-        // Find best Horizontal Guide (Y alignment: top, center, bottom)
-        let bestYDiff = SNAP_THRESHOLD + 1;
-        let snapDeltaY = 0;
-
-        const myYPoints = [
-          { val: proposedY, offset: 0 },
-          { val: proposedY + h / 2, offset: h / 2 },
-          { val: proposedY + h, offset: h },
-        ];
-
-        for (const other of otherNodes) {
-          const otherYPoints = [
-            other.y,
-            other.y + other.height / 2,
-            other.y + other.height,
-          ];
-          for (const myPt of myYPoints) {
-            for (const otherY of otherYPoints) {
-              const diff = Math.abs(myPt.val - otherY);
-              if (diff <= SNAP_THRESHOLD && diff < bestYDiff) {
-                bestYDiff = diff;
-                snapDeltaY = otherY - myPt.val;
-              }
-            }
-          }
-        }
-
-        if (bestYDiff <= SNAP_THRESHOLD) {
-          finalDy = rawDy + snapDeltaY;
-        }
-
-        // Collect all aligned vertical & horizontal guide lines at the snapped position
-        const snappedX = Math.round(primaryInit.x + finalDx);
-        const snappedY = Math.round(primaryInit.y + finalDy);
-        const snappedXEdges = [snappedX, snappedX + w / 2, snappedX + w];
-        const snappedYEdges = [snappedY, snappedY + h / 2, snappedY + h];
-
-        for (const other of otherNodes) {
-          const otherXEdges = [other.x, other.x + other.width / 2, other.x + other.width];
-          for (const sx of snappedXEdges) {
-            for (const ox of otherXEdges) {
-              if (Math.abs(sx - ox) <= 1) {
-                const minY = Math.min(snappedY, other.y) - 20;
-                const maxY = Math.max(snappedY + h, other.y + other.height) + 20;
-                activeGuides.push({
-                  type: 'vertical',
-                  pos: ox,
-                  start: minY,
-                  end: maxY,
-                });
-              }
-            }
-          }
-
-          const otherYEdges = [
-            other.y,
-            other.y + other.height / 2,
-            other.y + other.height,
-          ];
-          for (const sy of snappedYEdges) {
-            for (const oy of otherYEdges) {
-              if (Math.abs(sy - oy) <= 1) {
-                const minX = Math.min(snappedX, other.x) - 20;
-                const maxX = Math.max(snappedX + w, other.x + other.width) + 20;
-                activeGuides.push({
-                  type: 'horizontal',
-                  pos: oy,
-                  start: minX,
-                  end: maxX,
-                });
-              }
-            }
-          }
-        }
+        const snapResult = computeDragSnapAndGuides(
+          draggedInitBox,
+          rawDx,
+          rawDy,
+          otherNodes,
+          { snapThreshold: 6, disableSnap: e.altKey }
+        );
+        finalDx = snapResult.finalDx;
+        finalDy = snapResult.finalDy;
+        activeGuides = snapResult.guides;
       }
 
       setAlignmentGuides(activeGuides);
@@ -1435,63 +1495,44 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
       return;
     }
 
-    // 5. Resizing Shape (with alignment guides)
+    // 5. Resizing Shape from any corner or side (with smart alignment guides)
     if (resizingNode) {
       const dx = (e.clientX - resizingNode.startX) / zoom;
       const dy = (e.clientY - resizingNode.startY) / zoom;
-      let nextW = Math.max(70, Math.round(resizingNode.initW + dx));
-      let nextH = Math.max(50, Math.round(resizingNode.initH + dy));
-
       const targetNode = activeCanvas.nodes.find((n) => n.id === resizingNode.nodeId);
-      const activeGuides: AlignmentGuide[] = [];
+      const otherNodes = activeCanvas.nodes.filter((n) => n.id !== resizingNode.nodeId);
 
-      if (targetNode && !e.altKey) {
-        const SNAP_THRESHOLD = 6;
-        const rightEdge = targetNode.x + nextW;
-        const bottomEdge = targetNode.y + nextH;
-
-        for (const other of activeCanvas.nodes) {
-          if (other.id === targetNode.id) continue;
-          const otherXEdges = [other.x, other.x + other.width / 2, other.x + other.width];
-          for (const ox of otherXEdges) {
-            if (Math.abs(rightEdge - ox) <= SNAP_THRESHOLD) {
-              nextW = Math.max(70, Math.round(ox - targetNode.x));
-              activeGuides.push({
-                type: 'vertical',
-                pos: ox,
-                start: Math.min(targetNode.y, other.y) - 20,
-                end: Math.max(targetNode.y + nextH, other.y + other.height) + 20,
-              });
-            }
-          }
-          const otherYEdges = [
-            other.y,
-            other.y + other.height / 2,
-            other.y + other.height,
-          ];
-          for (const oy of otherYEdges) {
-            if (Math.abs(bottomEdge - oy) <= SNAP_THRESHOLD) {
-              nextH = Math.max(50, Math.round(oy - targetNode.y));
-              activeGuides.push({
-                type: 'horizontal',
-                pos: oy,
-                start: Math.min(targetNode.x, other.x) - 20,
-                end: Math.max(targetNode.x + nextW, other.x + other.width) + 20,
-              });
-            }
-          }
+      const resized = computeResizedNodeRect(
+        {
+          x: resizingNode.initX,
+          y: resizingNode.initY,
+          width: resizingNode.initW,
+          height: resizingNode.initH,
+        },
+        resizingNode.handle,
+        dx,
+        dy,
+        otherNodes,
+        {
+          minWidth: targetNode?.type === 'line' ? 24 : 50,
+          minHeight: targetNode?.type === 'line' ? 24 : 36,
+          snapThreshold: 6,
+          disableSnap: e.altKey,
+          keepAspectRatio: e.shiftKey,
         }
-      }
+      );
 
-      setAlignmentGuides(activeGuides);
+      setAlignmentGuides(resized.guides);
 
       updateCanvas(activeCanvas.id, {
         nodes: activeCanvas.nodes.map((n) =>
           n.id === resizingNode.nodeId
             ? {
                 ...n,
-                width: nextW,
-                height: nextH,
+                x: resized.x,
+                y: resized.y,
+                width: resized.width,
+                height: resized.height,
               }
             : n
         ),
@@ -1616,6 +1657,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
     }
 
     setBendingConnector(null);
+    setDraggingLineEndpoint(null);
     setDraggingNode(null);
     setResizingNode(null);
     setIsPanning(null);
@@ -1749,6 +1791,26 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
               title="Add Decision Diamond"
             >
               <Diamond className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => addShape('line')}
+              className="p-1.5 rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-200"
+              title="Add Line"
+            >
+              <svg viewBox="0 0 16 16" className="w-4 h-4" fill="none">
+                <line
+                  x1="2.5"
+                  y1="13.5"
+                  x2="13.5"
+                  y2="2.5"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                />
+                <circle cx="2.5" cy="13.5" r="1.4" fill="currentColor" />
+                <circle cx="13.5" cy="2.5" r="1.4" fill="currentColor" />
+              </svg>
             </button>
             <button
               type="button"
@@ -1903,33 +1965,65 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
         )}
       </div>
 
-      {/* Requirement 1: Static Single-Line Design Toolbar (Always rendered at fixed height; empty when no shape or arrow is selected) */}
+      {/* Static Single-Line Design Toolbar (Always rendered at fixed height; empty when no shape or arrow is selected) */}
       {activeCanvas && (
         <div className="h-11 shrink-0 flex items-center gap-2 px-3 bg-slate-50/50 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800 text-xs whitespace-nowrap overflow-x-auto">
           {primarySelectedNode && (
             <>
-              <span className="font-semibold text-slate-600 dark:text-slate-300">
-                Shape Style ({selectedNodeIds.length}):
-              </span>
-
-              {/* Color Swatches */}
-              <div className="flex items-center gap-1">
-                {SHAPE_COLORS.map((c) => (
-                  <button
-                    key={c.label}
-                    type="button"
-                    onClick={() =>
-                      updateSelectedNodesStyle({
-                        fillColor: c.fill,
-                        borderColor: c.border,
-                        textColor: c.text,
-                      })
-                    }
-                    className="w-5 h-5 rounded-full border-2 transition hover:scale-110"
-                    style={{ backgroundColor: c.fill, borderColor: c.border }}
-                    title={c.label}
+              {/* Advanced Independent Color Pickers: Fill, Border/Line, and Text */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {primarySelectedNode.type !== 'line' && (
+                  <CanvasColorPickerButton
+                    mode="fill"
+                    label="Fill"
+                    value={primarySelectedNode.fillColor}
+                    onChange={(fillColor) => updateSelectedNodesStyle({ fillColor })}
+                    allowTransparent
+                    recentColors={recentColors}
+                    onRecordRecentColor={recordRecentColor}
+                    title="Choose shape fill color (55 shades + custom hex + transparent)"
                   />
-                ))}
+                )}
+
+                <CanvasColorPickerButton
+                  mode="border"
+                  label={primarySelectedNode.type === 'line' ? 'Line' : 'Border'}
+                  value={primarySelectedNode.borderColor}
+                  onChange={(borderColor) =>
+                    updateSelectedNodesStyle({
+                      borderColor,
+                      ...(borderColor !== 'transparent' &&
+                      primarySelectedNode.borderStyle === 'none'
+                        ? {
+                            borderStyle: 'solid',
+                            borderWidth: Math.max(2, primarySelectedNode.borderWidth || 2),
+                          }
+                        : {}),
+                    })
+                  }
+                  allowTransparent={primarySelectedNode.type !== 'line'}
+                  recentColors={recentColors}
+                  onRecordRecentColor={recordRecentColor}
+                  title={
+                    primarySelectedNode.type === 'line'
+                      ? 'Choose line color'
+                      : 'Choose shape border color (independent from fill)'
+                  }
+                />
+
+                {primarySelectedNode.type !== 'image' &&
+                  primarySelectedNode.type !== 'line' && (
+                    <CanvasColorPickerButton
+                      mode="text"
+                      label="Text"
+                      value={primarySelectedNode.textColor}
+                      onChange={(textColor) => updateSelectedNodesStyle({ textColor })}
+                      allowTransparent={false}
+                      recentColors={recentColors}
+                      onRecordRecentColor={recordRecentColor}
+                      title="Choose text color"
+                    />
+                  )}
               </div>
 
               <select
@@ -1941,10 +2035,38 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 }
                 className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
               >
-                <option value="solid">Solid Border</option>
-                <option value="dashed">Dashed Border</option>
-                <option value="dotted">Dotted Border</option>
-                <option value="none">No Border</option>
+                <option value="solid">
+                  {primarySelectedNode.type === 'line' ? 'Solid Line' : 'Solid Border'}
+                </option>
+                <option value="dashed">
+                  {primarySelectedNode.type === 'line' ? 'Dashed Line' : 'Dashed Border'}
+                </option>
+                <option value="dotted">
+                  {primarySelectedNode.type === 'line' ? 'Dotted Line' : 'Dotted Border'}
+                </option>
+                {primarySelectedNode.type !== 'line' && (
+                  <option value="none">No Border</option>
+                )}
+              </select>
+
+              <select
+                value={primarySelectedNode.borderWidth || 2}
+                onChange={(e) =>
+                  updateSelectedNodesStyle({ borderWidth: Number(e.target.value) })
+                }
+                title={
+                  primarySelectedNode.type === 'line'
+                    ? 'Line thickness'
+                    : 'Border thickness'
+                }
+                className="px-1.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              >
+                <option value={1}>1px</option>
+                <option value={2}>2px</option>
+                <option value={3}>3px</option>
+                <option value={4}>4px</option>
+                <option value={6}>6px</option>
+                <option value={8}>8px</option>
               </select>
 
               {/* Image Shape specific controls */}
@@ -1991,7 +2113,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                     className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 w-48"
                   />
                 </div>
-              ) : (
+              ) : primarySelectedNode.type !== 'line' ? (
                 /* Text formatting (Bold, Italics, Font Size, Horizontal & Vertical Align Top/Center/Bottom) */
                 <>
                   <select
@@ -2102,6 +2224,28 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                     </button>
                   </div>
                 </>
+              ) : null}
+
+              {/* Equal Distance Distribution when 3+ shapes are selected */}
+              {selectedNodeIds.length >= 3 && (
+                <div className="flex items-center gap-0.5 bg-white dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700 p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => distributeSelection('horizontal')}
+                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                    title="Distribute selected shapes with equal horizontal distance"
+                  >
+                    <AlignHorizontalSpaceAround className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => distributeSelection('vertical')}
+                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                    title="Distribute selected shapes with equal vertical distance"
+                  >
+                    <AlignVerticalSpaceAround className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               )}
             </>
           )}
@@ -2183,23 +2327,17 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 <option value="dashed">Dashed</option>
               </select>
 
-              {/* Arrow Color Swatches */}
-              <div className="flex items-center gap-1 shrink-0">
-                {SHAPE_COLORS.map((c) => (
-                  <button
-                    key={c.label}
-                    type="button"
-                    onClick={() => updateActiveConnector({ color: c.border }, true)}
-                    className={`w-4 h-4 rounded-full border transition hover:scale-110 ${
-                      activeConnector.color === c.border
-                        ? 'ring-2 ring-offset-1 ring-indigo-500'
-                        : ''
-                    }`}
-                    style={{ backgroundColor: c.border, borderColor: c.border }}
-                    title={`Arrow Color: ${c.label}`}
-                  />
-                ))}
-              </div>
+              {/* Arrow Color Picker */}
+              <CanvasColorPickerButton
+                mode="border"
+                label="Color"
+                value={activeConnector.color || '#4F46E5'}
+                onChange={(color) => updateActiveConnector({ color }, true)}
+                allowTransparent={false}
+                recentColors={recentColors}
+                onRecordRecentColor={recordRecentColor}
+                title="Choose arrow color"
+              />
 
               {/* Label Input */}
               <input
@@ -2355,34 +2493,180 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 const textDir = detectTextDirection(node.text);
                 const isDiamond = node.type === 'diamond';
                 const isImageShape = node.type === 'image';
+                const isLine = node.type === 'line';
                 const vAlign = node.verticalAlign || 'center';
+
+                const openNodeContextMenu = (e: React.MouseEvent) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!selectedNodeIds.includes(node.id)) {
+                    const groupPeers = node.groupId
+                      ? activeCanvas.nodes
+                          .filter((n) => n.groupId === node.groupId)
+                          .map((n) => n.id)
+                      : [node.id];
+                    setSelectedNodeIds(groupPeers);
+                  }
+                  setSelectedConnectorId(null);
+                  const worldPt = screenToWorld(e.clientX, e.clientY);
+                  setContextMenu({
+                    x: Math.min(e.clientX, window.innerWidth - 240),
+                    y: Math.min(e.clientY, window.innerHeight - 360),
+                    worldX: worldPt.x,
+                    worldY: worldPt.y,
+                    targetType: 'node',
+                    targetId: node.id,
+                  });
+                };
+
+                const startResize = (handle: ResizeHandle, e: React.MouseEvent) => {
+                  if (e.button !== 0) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setContextMenu(null);
+                  pushUndoSnapshot(activeCanvas);
+                  setResizingNode({
+                    nodeId: node.id,
+                    handle,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    initX: node.x,
+                    initY: node.y,
+                    initW: node.width,
+                    initH: node.height,
+                  });
+                };
+
+                // Dedicated crisp SVG rendering & endpoint handles for 'line' shape
+                if (isLine) {
+                  const s = node.lineStart ?? { rx: 0, ry: 0.5 };
+                  const ePt = node.lineEnd ?? { rx: 1, ry: 0.5 };
+                  const x1 = s.rx * node.width;
+                  const y1 = s.ry * node.height;
+                  const x2 = ePt.rx * node.width;
+                  const y2 = ePt.ry * node.height;
+                  const strokeWidth = Math.max(1, node.borderWidth || 3);
+                  const dashArray =
+                    node.borderStyle === 'dashed'
+                      ? `${strokeWidth * 3.5} ${strokeWidth * 2.2}`
+                      : node.borderStyle === 'dotted'
+                      ? `${Math.max(1.5, strokeWidth * 0.8)} ${strokeWidth * 2.4}`
+                      : undefined;
+
+                  return (
+                    <div
+                      key={node.id}
+                      style={{
+                        position: 'absolute',
+                        left: node.x,
+                        top: node.y,
+                        width: node.width,
+                        height: node.height,
+                        zIndex: node.zIndex,
+                      }}
+                      className="pointer-events-none group"
+                    >
+                      <svg
+                        width={node.width}
+                        height={node.height}
+                        className="absolute inset-0 overflow-visible pointer-events-none"
+                      >
+                        {/* Selection highlight halo */}
+                        {isSelected && (
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={x2}
+                            y2={y2}
+                            stroke="rgba(79, 70, 229, 0.25)"
+                            strokeWidth={strokeWidth + 8}
+                            strokeLinecap="round"
+                          />
+                        )}
+                        {/* Wide transparent hit target so selecting & dragging the line is effortless */}
+                        <line
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke="transparent"
+                          strokeWidth={Math.max(18, strokeWidth + 14)}
+                          strokeLinecap="round"
+                          className="pointer-events-auto cursor-move"
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          onContextMenu={openNodeContextMenu}
+                        />
+                        {/* Visible line stroke */}
+                        <line
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={node.borderColor || '#4F46E5'}
+                          strokeWidth={strokeWidth}
+                          strokeLinecap="round"
+                          strokeDasharray={dashArray}
+                          className="pointer-events-none"
+                        />
+                      </svg>
+
+                      {/* Group Badge */}
+                      {node.groupId && (
+                        <span className="absolute -top-5 left-1 text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 font-medium pointer-events-none">
+                          Grouped
+                        </span>
+                      )}
+
+                      {/* Draggable Start & End Endpoint Handles when selected */}
+                      {isSelected && (
+                        <>
+                          <div
+                            onMouseDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              e.preventDefault();
+                              setContextMenu(null);
+                              pushUndoSnapshot(activeCanvas);
+                              const { p2 } = getLineWorldEndpoints(node);
+                              setDraggingLineEndpoint({
+                                nodeId: node.id,
+                                end: 'start',
+                                fixedPt: p2,
+                              });
+                            }}
+                            style={{ left: x1, top: y1 }}
+                            className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 z-40 w-4 h-4 rounded-full bg-white border-2 border-indigo-600 shadow cursor-crosshair hover:scale-125 transition-transform"
+                            title="Drag start point to resize or angle line (Hold Shift for 45° snap)"
+                          />
+                          <div
+                            onMouseDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              e.preventDefault();
+                              setContextMenu(null);
+                              pushUndoSnapshot(activeCanvas);
+                              const { p1 } = getLineWorldEndpoints(node);
+                              setDraggingLineEndpoint({
+                                nodeId: node.id,
+                                end: 'end',
+                                fixedPt: p1,
+                              });
+                            }}
+                            style={{ left: x2, top: y2 }}
+                            className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 z-40 w-4 h-4 rounded-full bg-white border-2 border-indigo-600 shadow cursor-crosshair hover:scale-125 transition-transform"
+                            title="Drag end point to resize or angle line (Hold Shift for 45° snap)"
+                          />
+                        </>
+                      )}
+                    </div>
+                  );
+                }
 
                 return (
                   <div
                     key={node.id}
                     onMouseDown={(e) => startNodeDrag(e, node)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (!selectedNodeIds.includes(node.id)) {
-                        const groupPeers = node.groupId
-                          ? activeCanvas.nodes
-                              .filter((n) => n.groupId === node.groupId)
-                              .map((n) => n.id)
-                          : [node.id];
-                        setSelectedNodeIds(groupPeers);
-                      }
-                      setSelectedConnectorId(null);
-                      const worldPt = screenToWorld(e.clientX, e.clientY);
-                      setContextMenu({
-                        x: Math.min(e.clientX, window.innerWidth - 240),
-                        y: Math.min(e.clientY, window.innerHeight - 360),
-                        worldX: worldPt.x,
-                        worldY: worldPt.y,
-                        targetType: 'node',
-                        targetId: node.id,
-                      });
-                    }}
+                    onContextMenu={openNodeContextMenu}
                     onDragOver={(e) => {
                       if (isImageShape) {
                         e.preventDefault();
@@ -2431,8 +2715,8 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       backgroundColor: isDiamond ? 'transparent' : node.fillColor,
                       borderColor: isDiamond
                         ? 'transparent'
-                        : isSelected
-                        ? '#4F46E5'
+                        : node.borderStyle === 'none'
+                        ? 'transparent'
                         : node.borderColor,
                       borderStyle: isDiamond ? 'none' : node.borderStyle,
                       borderWidth:
@@ -2449,10 +2733,10 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       zIndex: node.zIndex,
                       boxShadow: isDiamond
                         ? undefined
+                        : isSelected
+                        ? '0 0 0 2px #4F46E5, 0 0 0 5px rgba(79, 70, 229, 0.18)'
                         : node.type === 'sticky_note'
                         ? '0 8px 20px -4px rgba(0,0,0,0.12)'
-                        : isSelected
-                        ? '0 0 0 3px rgba(79, 70, 229, 0.25)'
                         : undefined,
                     }}
                     className={`pointer-events-auto group flex flex-col transition-shadow ${
@@ -2465,27 +2749,54 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                         : 'justify-center'
                     }`}
                   >
-                    {/* Widened Draggable Border Zone (-12px outside to +14px inside all 4 edges) */}
-                    <div
-                      onMouseDown={(e) => startNodeDrag(e, node)}
-                      title="Drag border to move shape (Ctrl+Drag to duplicate)"
-                      className="absolute -top-3 -left-3 -right-3 h-[26px] cursor-move z-10"
-                    />
-                    <div
-                      onMouseDown={(e) => startNodeDrag(e, node)}
-                      title="Drag border to move shape (Ctrl+Drag to duplicate)"
-                      className="absolute -bottom-3 -left-3 -right-3 h-[26px] cursor-move z-10"
-                    />
-                    <div
-                      onMouseDown={(e) => startNodeDrag(e, node)}
-                      title="Drag border to move shape (Ctrl+Drag to duplicate)"
-                      className="absolute -top-3 -bottom-3 -left-3 w-[26px] cursor-move z-10"
-                    />
-                    <div
-                      onMouseDown={(e) => startNodeDrag(e, node)}
-                      title="Drag border to move shape (Ctrl+Drag to duplicate)"
-                      className="absolute -top-3 -bottom-3 -right-3 w-[26px] cursor-move z-10"
-                    />
+                    {/* Draggable Border Move Zones (full rim when unselected; inner rim when selected so outer rim & corners resize cleanly) */}
+                    {isSelected ? (
+                      <>
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute top-1.5 left-2.5 right-2.5 h-[14px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute bottom-1.5 left-2.5 right-2.5 h-[14px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute top-2.5 bottom-2.5 left-1.5 w-[14px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute top-2.5 bottom-2.5 right-1.5 w-[14px] cursor-move z-10"
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag border to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute -top-3 -left-3 -right-3 h-[26px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag border to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute -bottom-3 -left-3 -right-3 h-[26px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag border to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute -top-3 -bottom-3 -left-3 w-[26px] cursor-move z-10"
+                        />
+                        <div
+                          onMouseDown={(e) => startNodeDrag(e, node)}
+                          title="Drag border to move shape (Ctrl+Drag to duplicate)"
+                          className="absolute -top-3 -bottom-3 -right-3 w-[26px] cursor-move z-10"
+                        />
+                      </>
+                    )}
 
                     {/* True SVG Diamond Polygon for 'diamond' shape */}
                     {isDiamond && (
@@ -2494,14 +2805,25 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                         preserveAspectRatio="none"
                         className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
                       >
+                        {isSelected && (
+                          <rect
+                            x="0"
+                            y="0"
+                            width="100"
+                            height="100"
+                            fill="none"
+                            stroke="#4F46E5"
+                            strokeWidth="1.2"
+                            strokeDasharray="4 3"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        )}
                         <polygon
                           points="50,2 98,50 50,98 2,50"
                           fill={node.fillColor}
-                          stroke={isSelected ? '#4F46E5' : node.borderColor}
+                          stroke={node.borderColor}
                           strokeWidth={
-                            node.borderStyle === 'none'
-                              ? 0
-                              : node.borderWidth + (isSelected ? 1 : 0)
+                            node.borderStyle === 'none' ? 0 : node.borderWidth
                           }
                           strokeDasharray={
                             node.borderStyle === 'dashed'
@@ -2577,17 +2899,8 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       </span>
                     )}
 
-                    {/* Connection Anchor Dots (Drag from an anchor dot to pull out an arrow) */}
+                    {/* Connection Anchor Dots (offset slightly outside when selected so they never collide with side resize handles) */}
                     {ANCHOR_SIDES.map((anchor) => {
-                      const posClass =
-                        anchor === 'top'
-                          ? '-top-2 left-1/2 -translate-x-1/2'
-                          : anchor === 'right'
-                          ? 'top-1/2 -right-2 -translate-y-1/2'
-                          : anchor === 'bottom'
-                          ? '-bottom-2 left-1/2 -translate-x-1/2'
-                          : 'top-1/2 -left-2 -translate-y-1/2';
-
                       const activeHoverTarget =
                         draggingConnector?.hoveredTarget ||
                         reconnectingConnector?.hoveredTarget;
@@ -2597,12 +2910,22 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       const isDraggingAnyArrow =
                         !!draggingConnector || !!reconnectingConnector;
 
+                      const offsetOut = isSelected && !isDraggingAnyArrow;
+                      const posClass =
+                        anchor === 'top'
+                          ? `${offsetOut ? '-top-6' : '-top-2'} left-1/2 -translate-x-1/2`
+                          : anchor === 'right'
+                          ? `top-1/2 ${offsetOut ? '-right-6' : '-right-2'} -translate-y-1/2`
+                          : anchor === 'bottom'
+                          ? `${offsetOut ? '-bottom-6' : '-bottom-2'} left-1/2 -translate-x-1/2`
+                          : `top-1/2 ${offsetOut ? '-left-6' : '-left-2'} -translate-y-1/2`;
+
                       return (
                         <div
                           key={anchor}
                           onMouseDown={(e) => handleAnchorMouseDown(node, anchor, e)}
                           title="Drag this anchor dot to pull an arrow to another shape"
-                          className={`absolute ${posClass} z-40 w-4 h-4 rounded-full border-2 cursor-crosshair transition ${
+                          className={`absolute ${posClass} z-40 w-3.5 h-3.5 rounded-full border-2 cursor-crosshair transition ${
                             isSnapTarget
                               ? 'bg-emerald-500 border-white scale-150 opacity-100 shadow-md'
                               : isDraggingAnyArrow
@@ -2613,23 +2936,61 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                       );
                     })}
 
-                    {/* Bottom-Right Resize Handle */}
+                    {/* 8-Way Resize Handles: 4 Side Edges + 4 Corners */}
                     {isSelected && (
-                      <div
-                        onMouseDown={(e) => {
-                          e.stopPropagation();
-                          pushUndoSnapshot(activeCanvas);
-                          setResizingNode({
-                            nodeId: node.id,
-                            startX: e.clientX,
-                            startY: e.clientY,
-                            initW: node.width,
-                            initH: node.height,
-                          });
-                        }}
-                        className="absolute -bottom-2 -right-2 z-40 w-4 h-4 bg-indigo-600 border-2 border-white rounded-xs cursor-nwse-resize shadow-xs"
-                        title="Drag to resize shape"
-                      />
+                      <>
+                        {/* Side Edge Resize Strips + Midpoint Pill Handles */}
+                        <div
+                          onMouseDown={(e) => startResize('n', e)}
+                          className="absolute -top-1.5 left-2.5 right-2.5 h-3 z-30 cursor-ns-resize flex items-center justify-center group/edge"
+                          title="Drag top edge to resize"
+                        >
+                          <span className="w-6 h-1.5 rounded-full bg-white border-[1.5px] border-indigo-600 shadow-2xs group-hover/edge:bg-indigo-600 transition-colors" />
+                        </div>
+                        <div
+                          onMouseDown={(e) => startResize('s', e)}
+                          className="absolute -bottom-1.5 left-2.5 right-2.5 h-3 z-30 cursor-ns-resize flex items-center justify-center group/edge"
+                          title="Drag bottom edge to resize"
+                        >
+                          <span className="w-6 h-1.5 rounded-full bg-white border-[1.5px] border-indigo-600 shadow-2xs group-hover/edge:bg-indigo-600 transition-colors" />
+                        </div>
+                        <div
+                          onMouseDown={(e) => startResize('w', e)}
+                          className="absolute -left-1.5 top-2.5 bottom-2.5 w-3 z-30 cursor-ew-resize flex items-center justify-center group/edge"
+                          title="Drag left edge to resize"
+                        >
+                          <span className="w-1.5 h-6 rounded-full bg-white border-[1.5px] border-indigo-600 shadow-2xs group-hover/edge:bg-indigo-600 transition-colors" />
+                        </div>
+                        <div
+                          onMouseDown={(e) => startResize('e', e)}
+                          className="absolute -right-1.5 top-2.5 bottom-2.5 w-3 z-30 cursor-ew-resize flex items-center justify-center group/edge"
+                          title="Drag right edge to resize"
+                        >
+                          <span className="w-1.5 h-6 rounded-full bg-white border-[1.5px] border-indigo-600 shadow-2xs group-hover/edge:bg-indigo-600 transition-colors" />
+                        </div>
+
+                        {/* 4 Corner Resize Handles */}
+                        <div
+                          onMouseDown={(e) => startResize('nw', e)}
+                          className="absolute -top-2 -left-2 z-40 w-3.5 h-3.5 bg-white border-2 border-indigo-600 rounded-[3px] cursor-nwse-resize shadow-xs hover:bg-indigo-600 hover:scale-125 transition"
+                          title="Drag top-left corner to resize (Hold Shift to keep proportions)"
+                        />
+                        <div
+                          onMouseDown={(e) => startResize('ne', e)}
+                          className="absolute -top-2 -right-2 z-40 w-3.5 h-3.5 bg-white border-2 border-indigo-600 rounded-[3px] cursor-nesw-resize shadow-xs hover:bg-indigo-600 hover:scale-125 transition"
+                          title="Drag top-right corner to resize (Hold Shift to keep proportions)"
+                        />
+                        <div
+                          onMouseDown={(e) => startResize('sw', e)}
+                          className="absolute -bottom-2 -left-2 z-40 w-3.5 h-3.5 bg-white border-2 border-indigo-600 rounded-[3px] cursor-nesw-resize shadow-xs hover:bg-indigo-600 hover:scale-125 transition"
+                          title="Drag bottom-left corner to resize (Hold Shift to keep proportions)"
+                        />
+                        <div
+                          onMouseDown={(e) => startResize('se', e)}
+                          className="absolute -bottom-2 -right-2 z-40 w-3.5 h-3.5 bg-white border-2 border-indigo-600 rounded-[3px] cursor-nwse-resize shadow-xs hover:bg-indigo-600 hover:scale-125 transition"
+                          title="Drag bottom-right corner to resize (Hold Shift to keep proportions)"
+                        />
+                      </>
                     )}
                   </div>
                 );
@@ -2665,38 +3026,154 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 </marker>
               </defs>
 
-              {/* Requirement 4: Smart Alignment Guide Lines when moving/resizing shapes */}
-              {alignmentGuides.map((g, idx) =>
-                g.type === 'vertical' ? (
-                  <g key={`vguide-${idx}`} className="pointer-events-none">
-                    <line
-                      x1={g.pos}
-                      y1={g.start}
-                      x2={g.pos}
-                      y2={g.end}
-                      stroke="#F43F5E"
-                      strokeWidth={1.5}
-                      strokeDasharray="5 3"
-                    />
-                    <circle cx={g.pos} cy={g.start + 12} r={3} fill="#F43F5E" />
-                    <circle cx={g.pos} cy={g.end - 12} r={3} fill="#F43F5E" />
-                  </g>
-                ) : (
-                  <g key={`hguide-${idx}`} className="pointer-events-none">
-                    <line
-                      x1={g.start}
-                      y1={g.pos}
-                      x2={g.end}
-                      y2={g.pos}
-                      stroke="#F43F5E"
-                      strokeWidth={1.5}
-                      strokeDasharray="5 3"
-                    />
-                    <circle cx={g.start + 12} cy={g.pos} r={3} fill="#F43F5E" />
-                    <circle cx={g.end - 12} cy={g.pos} r={3} fill="#F43F5E" />
-                  </g>
-                )
-              )}
+              {/* Smart Edge Alignment & Equal-Distance Spacing Guide Lines */}
+              {alignmentGuides.map((g, idx) => {
+                if (g.type === 'vertical') {
+                  return (
+                    <g key={`vguide-${idx}`} className="pointer-events-none">
+                      <line
+                        x1={g.pos}
+                        y1={g.start}
+                        x2={g.pos}
+                        y2={g.end}
+                        stroke="#F43F5E"
+                        strokeWidth={1.5}
+                        strokeDasharray="5 3"
+                      />
+                      <circle cx={g.pos} cy={g.start + 12} r={3} fill="#F43F5E" />
+                      <circle cx={g.pos} cy={g.end - 12} r={3} fill="#F43F5E" />
+                    </g>
+                  );
+                }
+                if (g.type === 'horizontal') {
+                  return (
+                    <g key={`hguide-${idx}`} className="pointer-events-none">
+                      <line
+                        x1={g.start}
+                        y1={g.pos}
+                        x2={g.end}
+                        y2={g.pos}
+                        stroke="#F43F5E"
+                        strokeWidth={1.5}
+                        strokeDasharray="5 3"
+                      />
+                      <circle cx={g.start + 12} cy={g.pos} r={3} fill="#F43F5E" />
+                      <circle cx={g.end - 12} cy={g.pos} r={3} fill="#F43F5E" />
+                    </g>
+                  );
+                }
+                if (g.type === 'spacing-horizontal') {
+                  const midX = (g.start + g.end) / 2;
+                  const label = `${g.distance}px`;
+                  const pillW = Math.max(30, label.length * 6.5 + 10);
+                  return (
+                    <g key={`shguide-${idx}`} className="pointer-events-none">
+                      {/* Dimension line */}
+                      <line
+                        x1={g.start}
+                        y1={g.crossPos}
+                        x2={g.end}
+                        y2={g.crossPos}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      {/* End-cap ticks */}
+                      <line
+                        x1={g.start}
+                        y1={g.crossPos - 7}
+                        x2={g.start}
+                        y2={g.crossPos + 7}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      <line
+                        x1={g.end}
+                        y1={g.crossPos - 7}
+                        x2={g.end}
+                        y2={g.crossPos + 7}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      {/* Distance badge */}
+                      <rect
+                        x={midX - pillW / 2}
+                        y={g.crossPos - 19}
+                        width={pillW}
+                        height={15}
+                        rx={4}
+                        fill="#F43F5E"
+                      />
+                      <text
+                        x={midX}
+                        y={g.crossPos - 9}
+                        textAnchor="middle"
+                        fill="#FFFFFF"
+                        fontSize={10}
+                        fontWeight={600}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      >
+                        {label}
+                      </text>
+                    </g>
+                  );
+                }
+                if (g.type === 'spacing-vertical') {
+                  const midY = (g.start + g.end) / 2;
+                  const label = `${g.distance}px`;
+                  const pillW = Math.max(30, label.length * 6.5 + 10);
+                  return (
+                    <g key={`svguide-${idx}`} className="pointer-events-none">
+                      {/* Dimension line */}
+                      <line
+                        x1={g.crossPos}
+                        y1={g.start}
+                        x2={g.crossPos}
+                        y2={g.end}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      {/* End-cap ticks */}
+                      <line
+                        x1={g.crossPos - 7}
+                        y1={g.start}
+                        x2={g.crossPos + 7}
+                        y2={g.start}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      <line
+                        x1={g.crossPos - 7}
+                        y1={g.end}
+                        x2={g.crossPos + 7}
+                        y2={g.end}
+                        stroke="#F43F5E"
+                        strokeWidth={1.75}
+                      />
+                      {/* Distance badge */}
+                      <rect
+                        x={g.crossPos + 8}
+                        y={midY - 7.5}
+                        width={pillW}
+                        height={15}
+                        rx={4}
+                        fill="#F43F5E"
+                      />
+                      <text
+                        x={g.crossPos + 8 + pillW / 2}
+                        y={midY + 3}
+                        textAnchor="middle"
+                        fill="#FFFFFF"
+                        fontSize={10}
+                        fontWeight={600}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      >
+                        {label}
+                      </text>
+                    </g>
+                  );
+                }
+                return null;
+              })}
 
               {/* Existing Connectors */}
               {activeCanvas.connectors.map((conn) => {
@@ -3153,6 +3630,34 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                 <kbd className="text-[10px] text-slate-400">Ctrl+Shift+G</kbd>
               </button>
 
+              {selectedNodeIds.length >= 3 && (
+                <>
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      distributeSelection('horizontal');
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <AlignHorizontalSpaceAround className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Equal Horizontal Spacing</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      distributeSelection('vertical');
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <AlignVerticalSpaceAround className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Equal Vertical Spacing</span>
+                  </button>
+                </>
+              )}
+
               {primarySelectedNode?.type === 'image' ? (
                 <>
                   <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
@@ -3168,7 +3673,8 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                   </button>
                 </>
               ) : (
-                primarySelectedNode && (
+                primarySelectedNode &&
+                primarySelectedNode.type !== 'line' && (
                   <>
                     <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
                     <div className="px-2.5 py-1 flex items-center justify-between gap-1">
@@ -3445,6 +3951,7 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                   { type: 'rounded_rect', label: 'Rounded Box', icon: Square },
                   { type: 'circle', label: 'Circle', icon: Circle },
                   { type: 'diamond', label: 'Decision Diamond', icon: Diamond },
+                  { type: 'line', label: 'Line', icon: null },
                   { type: 'sticky_note', label: 'Sticky Note', icon: StickyNote },
                   { type: 'text', label: 'Text Label', icon: Type },
                   { type: 'image', label: 'Image Card', icon: ImageIcon },
@@ -3464,7 +3971,27 @@ export const CanvasEditorView: React.FC<CanvasEditorViewProps> = ({
                     }}
                     className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <Icon className="w-3.5 h-3.5 text-indigo-500" />
+                    {Icon ? (
+                      <Icon className="w-3.5 h-3.5 text-indigo-500" />
+                    ) : (
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="w-3.5 h-3.5 text-indigo-500"
+                        fill="none"
+                      >
+                        <line
+                          x1="2.5"
+                          y1="13.5"
+                          x2="13.5"
+                          y2="2.5"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                        />
+                        <circle cx="2.5" cy="13.5" r="1.4" fill="currentColor" />
+                        <circle cx="13.5" cy="2.5" r="1.4" fill="currentColor" />
+                      </svg>
+                    )}
                     <span>{item.label}</span>
                   </button>
                 );

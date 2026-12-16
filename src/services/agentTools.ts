@@ -755,7 +755,7 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
               id: { type: 'string', description: 'Short reference ID (e.g. "n1", "auth") used by connectors.' },
               type: {
                 type: 'string',
-                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'sticky_note', 'text'],
+                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'line', 'sticky_note', 'text'],
               },
               text: { type: 'string', description: 'Label text inside the shape.' },
               colorTheme: {
@@ -829,7 +829,7 @@ export const AGENT_TOOL_DEFINITIONS: ToolSchemaDef[] = [
               connectorId: { type: 'string', description: 'Target connector ID (for update/delete_connector).' },
               type: {
                 type: 'string',
-                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'sticky_note', 'text'],
+                enum: ['rectangle', 'rounded_rect', 'circle', 'diamond', 'line', 'sticky_note', 'text'],
               },
               text: { type: 'string' },
               colorTheme: {

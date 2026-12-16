@@ -187,6 +187,7 @@ export type CanvasShapeType =
   | 'rounded_rect'
   | 'circle'
   | 'diamond'
+  | 'line'
   | 'sticky_note'
   | 'text'
   | 'image';
@@ -212,6 +213,9 @@ export interface CanvasNode {
   bold?: boolean;
   italic?: boolean;
   imageUrl?: string;
+  /** Relative [0..1] start/end coordinates within the node box for 'line' shapes */
+  lineStart?: { rx: number; ry: number };
+  lineEnd?: { rx: number; ry: number };
   groupId?: string | null;
   zIndex: number;
 }
